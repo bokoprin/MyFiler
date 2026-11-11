@@ -26,7 +26,10 @@ internal static class IconCache
     public static int ForEntry(FileEntry e)
     {
         if (e.IsDir) return FolderIndex;
-        return Get("ext:" + e.Ext, "x" + e.Ext, FILE_ATTRIBUTE_NORMAL, true);
+        var ext = Path.GetExtension(e.Name.AsSpan());
+        if (iconMap.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(ext, out int index)) return index;
+        var key = ext.ToString();
+        return Get(key, "x" + key, FILE_ATTRIBUTE_NORMAL, true);
     }
 
     /// <summary>ドライブや特殊フォルダーなど、実パスからアイコンを取得。</summary>
@@ -35,8 +38,9 @@ internal static class IconCache
     public static string TypeName(FileEntry e)
     {
         if (e.IsDir) return "ファイル フォルダー";
-        var ext = e.Ext;
-        if (typeMap.TryGetValue(ext, out var name)) return name;
+        var extension = Path.GetExtension(e.Name.AsSpan());
+        if (typeMap.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(extension, out var name)) return name;
+        var ext = extension.ToString();
         var info = new SHFILEINFO();
         SHGetFileInfo("x" + ext, FILE_ATTRIBUTE_NORMAL, ref info, (uint)Marshal.SizeOf<SHFILEINFO>(),
             SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES);

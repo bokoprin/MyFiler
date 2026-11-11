@@ -43,6 +43,10 @@ internal sealed class FilePane : UserControl
     private readonly ContextMenuStrip menu = new();
     private readonly ToolTip tip = new();
     private readonly System.Windows.Forms.Timer reloadTimer = new() { Interval = 500 };
+    private readonly System.Windows.Forms.Timer filterTimer = new() { Interval = 150 };
+    private readonly Dictionary<int, ListViewItem> rowCache = new();
+    private bool sortDirty = true;
+    private int fsNotificationPending;
 
     private FileSystemWatcher? watcher;
     private CancellationTokenSource? loadCts;
@@ -129,7 +133,13 @@ internal sealed class FilePane : UserControl
         menu.Opening += OnMenuOpening;
 
         txtAddress.KeyDown += OnAddressKeyDown;
-        txtFilter.TextChanged += (s, e) => { if (!suppressFilter) ApplyView(); };
+        txtFilter.TextChanged += (s, e) =>
+        {
+            if (suppressFilter) return;
+            filterTimer.Stop();
+            filterTimer.Start();
+        };
+        filterTimer.Tick += (s, e) => { filterTimer.Stop(); ApplyView(); };
         txtFilter.KeyDown += OnFilterKeyDown;
 
         reloadTimer.Tick += (s, e) => { reloadTimer.Stop(); Reload(); };
@@ -198,6 +208,7 @@ internal sealed class FilePane : UserControl
     {
         SortColumn = Math.Clamp(column, 0, ColumnTitles.Length - 1);
         SortAscending = ascending;
+        sortDirty = true;
         UpdateHeaders();
         if (refresh)
         {
@@ -272,6 +283,8 @@ internal sealed class FilePane : UserControl
         var cts = new CancellationTokenSource();
         loadCts = cts;
         bool hidden = showHidden;
+        int sortColumn = SortColumn;
+        bool sortAscending = SortAscending;
         lblStatus.Text = "読み込み中...";
 
         (List<FileEntry> Entries, string? Zip) loaded;
@@ -279,9 +292,19 @@ internal sealed class FilePane : UserControl
         {
             loaded = await Task.Run(() =>
             {
+                List<FileEntry> entries;
+                string? archive = null;
                 if (ZipSupport.TrySplit(path, out var zip, out var inner))
-                    return (ZipSupport.Enumerate(zip, inner, cts.Token), (string?)zip);
-                return (Enumerate(path, hidden, cts.Token), (string?)null);
+                {
+                    entries = ZipSupport.Enumerate(zip, inner, cts.Token);
+                    archive = zip;
+                }
+                else entries = DirectoryReader.Read(path, hidden, cts.Token);
+                // Shell の種類名取得を伴わないソートは UI を止めずに実行。
+                if (sortColumn != ColType)
+                    entries.Sort((a, b) => CompareEntries(a, b, sortColumn, sortAscending));
+                cts.Token.ThrowIfCancellationRequested();
+                return (entries, archive);
             }, cts.Token);
         }
         catch (OperationCanceledException) { return false; }
@@ -293,12 +316,18 @@ internal sealed class FilePane : UserControl
             else if (FileOps.PathEquals(path, CurrentPath)) lblStatus.Text = $"読み込みエラー: {ex.Message}";
             return false;
         }
+        finally
+        {
+            if (loadCts == cts) loadCts = null;
+            cts.Dispose();
+        }
         if (cts.IsCancellationRequested || IsDisposed) return false;
 
         bool changed = !FileOps.PathEquals(CurrentPath, path);
         CurrentPath = path;
         zipFile = loaded.Zip;
         allEntries = loaded.Entries;
+        sortDirty = sortColumn == ColType || sortColumn != SortColumn || sortAscending != SortAscending;
         pendingPath = null;
         if (changed)
         {
@@ -313,35 +342,6 @@ internal sealed class FilePane : UserControl
         UpdateButtons();
         if (changed) PathChanged?.Invoke(this, EventArgs.Empty);
         return true;
-    }
-
-    private static List<FileEntry> Enumerate(string path, bool showHidden, CancellationToken ct)
-    {
-        var opts = new EnumerationOptions
-        {
-            IgnoreInaccessible = false,
-            RecurseSubdirectories = false,
-            AttributesToSkip = 0,
-            ReturnSpecialDirectories = false,
-        };
-        var result = new List<FileEntry>();
-        foreach (var fsi in new DirectoryInfo(path).EnumerateFileSystemInfos("*", opts))
-        {
-            if ((result.Count & 511) == 0) ct.ThrowIfCancellationRequested();
-            var attr = fsi.Attributes;
-            if (!showHidden && (attr & FileAttributes.Hidden) != 0) continue;
-            bool isDir = (attr & FileAttributes.Directory) != 0;
-            result.Add(new FileEntry
-            {
-                Name = fsi.Name,
-                FullPath = fsi.FullName,
-                IsDir = isDir,
-                Size = isDir ? 0 : ((FileInfo)fsi).Length,
-                Modified = fsi.LastWriteTime,
-                Attributes = attr,
-            });
-        }
-        return result;
     }
 
     private void StopWatcher()
@@ -376,22 +376,31 @@ internal sealed class FilePane : UserControl
     private void OnFsChanged(object? sender, EventArgs e)
     {
         if (!IsHandleCreated || IsDisposed) return;
+        if (Interlocked.Exchange(ref fsNotificationPending, 1) != 0) return;
         try
         {
             // 連続した変更は 0.5 秒ごとに1回の再読み込みにまとめる。裏のタブは印を付けるだけ。
             BeginInvoke(() =>
             {
+                Interlocked.Exchange(ref fsNotificationPending, 0);
+                if (IsDisposed) return;
                 if (suspended) dirty = true;
                 else if (!reloadTimer.Enabled) reloadTimer.Start();
             });
         }
-        catch (InvalidOperationException) { }
+        catch (InvalidOperationException) { Interlocked.Exchange(ref fsNotificationPending, 0); }
     }
 
     // ================= 表示（絞り込み・並べ替え） =================
 
     private void ApplyView(ICollection<string>? selectNames = null, int topIndex = -1, bool scrollToTop = false)
     {
+        filterTimer.Stop();
+        if (sortDirty)
+        {
+            allEntries.Sort(Compare);
+            sortDirty = false;
+        }
         IEnumerable<FileEntry> q = allEntries;
         var filter = txtFilter.Text.Trim();
         if (filter.Length > 0)
@@ -399,9 +408,9 @@ internal sealed class FilePane : UserControl
             var match = BuildMatcher(filter);
             q = q.Where(e => match(e.Name));
         }
-        var newView = q.ToList();
-        newView.Sort(Compare);
-        view = newView;
+        // 絞り込みはソート済み一覧の順序を保つ。未絞り込み時は配列も共有する。
+        view = filter.Length == 0 ? allEntries : q.ToList();
+        rowCache.Clear();
 
         list.BeginUpdate();
         try
@@ -445,13 +454,20 @@ internal sealed class FilePane : UserControl
             }
             return n => n.Contains(term, StringComparison.OrdinalIgnoreCase);
         }).ToArray();
-        return name => preds.All(p => p(name));
+        return name =>
+        {
+            foreach (var predicate in preds)
+                if (!predicate(name)) return false;
+            return true;
+        };
     }
 
-    private int Compare(FileEntry a, FileEntry b)
+    private int Compare(FileEntry a, FileEntry b) => CompareEntries(a, b, SortColumn, SortAscending);
+
+    private static int CompareEntries(FileEntry a, FileEntry b, int column, bool ascending)
     {
         if (a.IsDir != b.IsDir) return a.IsDir ? -1 : 1; // フォルダーは常に先頭
-        int r = SortColumn switch
+        int r = column switch
         {
             ColModified => a.Modified.CompareTo(b.Modified),
             ColType => string.Compare(IconCache.TypeName(a), IconCache.TypeName(b), StringComparison.CurrentCultureIgnoreCase),
@@ -459,7 +475,7 @@ internal sealed class FilePane : UserControl
             _ => 0,
         };
         if (r == 0) r = NativeMethods.StrCmpLogicalW(a.Name, b.Name);
-        return SortAscending ? r : -r;
+        return ascending ? r : -r;
     }
 
     private void UpdateHeaders()
@@ -476,12 +492,20 @@ internal sealed class FilePane : UserControl
             return;
         }
         var f = view[e.ItemIndex];
+        if (rowCache.TryGetValue(e.ItemIndex, out var cached))
+        {
+            e.Item = cached;
+            return;
+        }
         var item = new ListViewItem(f.Name, IconCache.ForEntry(f));
         item.SubItems.Add(f.Modified.ToString("yyyy/MM/dd HH:mm"));
         item.SubItems.Add(IconCache.TypeName(f));
         item.SubItems.Add(f.IsDir ? "" : $"{(f.Size + 1023) / 1024:N0} KB");
         if (f.IsHidden) item.ForeColor = SystemColors.GrayText;
         e.Item = item;
+        // 再描画による行・文字列の再生成を減らし、巨大一覧でも保持数は固定上限。
+        if (rowCache.Count >= 256) rowCache.Clear();
+        rowCache[e.ItemIndex] = item;
     }
 
     /// <summary>キー入力で名前の先頭一致へジャンプ。</summary>
@@ -626,11 +650,13 @@ internal sealed class FilePane : UserControl
         {
             e.SuppressKeyPress = true;
             txtFilter.Text = "";
+            ApplyView();
             FocusList();
         }
         else if (e.KeyCode is Keys.Enter or Keys.Down)
         {
             e.SuppressKeyPress = true;
+            if (filterTimer.Enabled) ApplyView();
             FocusList();
         }
     }
@@ -1138,6 +1164,9 @@ internal sealed class FilePane : UserControl
             loadCts?.Cancel();
             watcher?.Dispose();
             reloadTimer.Dispose();
+            filterTimer.Dispose();
+            menu.Dispose();
+            rowCache.Clear();
             tip.Dispose();
         }
         base.Dispose(disposing);

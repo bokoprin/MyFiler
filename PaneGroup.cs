@@ -205,4 +205,10 @@ internal sealed class PaneGroup : UserControl
         tabs.SelectedIndex = Math.Clamp(selectedIndex, 0, tabs.TabCount - 1);
         ActivateSelected();
     }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) tabMenu.Dispose();
+        base.Dispose(disposing);
+    }
 }

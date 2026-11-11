@@ -4,7 +4,9 @@ namespace MyFiler;
 internal sealed class FileEntry
 {
     public required string Name { get; init; }
-    public required string FullPath { get; init; }
+    // 同じ一覧の親パスを共有し、操作時だけフルパスを組み立てる。
+    public required string ParentPath { get; init; }
+    public string FullPath => Path.Combine(ParentPath, Name);
     public bool IsDir { get; init; }
     public long Size { get; init; }
     public DateTime Modified { get; init; }
