@@ -57,34 +57,54 @@ internal static class ZipSupport
 
     // ---------- 目録のキャッシュ（同じ ZIP 内でフォルダー移動するたびに読み直さない） ----------
     private sealed record Item(string Name, bool IsDir, long Size, DateTime Modified);
-    private sealed record Index(DateTime Stamp, long Length, DateTime ZipTime, List<Item> Items);
-    private static readonly Dictionary<string, Index> cache = new(StringComparer.OrdinalIgnoreCase);
-
-    private static Index GetIndex(string zipFile)
+    private sealed record Index(DateTime Stamp, long Length, DateTime ZipTime, List<Item> Items, long EstimatedBytes)
     {
+        public long LastUse { get; set; }
+    }
+    private static readonly Dictionary<string, Index> cache = new(StringComparer.OrdinalIgnoreCase);
+    private const long CacheBudget = 8 * 1024 * 1024;
+    private static long cacheClock;
+
+    private static Index GetIndex(string zipFile, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
         var fi = new FileInfo(zipFile);
         lock (cache)
         {
             if (cache.TryGetValue(zipFile, out var c) && c.Stamp == fi.LastWriteTimeUtc && c.Length == fi.Length)
+            {
+                c.LastUse = ++cacheClock;
                 return c;
+            }
+            cache.Remove(zipFile);
         }
         var items = new List<Item>();
+        long estimatedBytes = 0;
         using (var za = ZipFile.Open(zipFile, ZipArchiveMode.Read, NameEncoding))
         {
             foreach (var e in za.Entries)
             {
+                ct.ThrowIfCancellationRequested();
                 var name = e.FullName.Replace('\\', '/');
                 bool isDir = name.EndsWith('/');
                 name = name.Trim('/');
                 if (name.Length == 0) continue;
                 items.Add(new Item(name, isDir, e.Length, e.LastWriteTime.DateTime));
+                estimatedBytes += 96L + name.Length * 2L;
             }
         }
-        var index = new Index(fi.LastWriteTimeUtc, fi.Length, fi.LastWriteTime, items);
+        var index = new Index(fi.LastWriteTimeUtc, fi.Length, fi.LastWriteTime, items, estimatedBytes);
         lock (cache)
         {
-            if (cache.Count >= 8) cache.Clear();
-            cache[zipFile] = index;
+            ct.ThrowIfCancellationRequested();
+            if (estimatedBytes <= CacheBudget)
+            {
+                cache.Remove(zipFile);
+                while (cache.Count > 0 && (cache.Count >= 8 || cache.Values.Sum(x => x.EstimatedBytes) + estimatedBytes > CacheBudget))
+                    cache.Remove(cache.MinBy(x => x.Value.LastUse).Key);
+                index.LastUse = ++cacheClock;
+                cache[zipFile] = index;
+            }
         }
         return index;
     }
@@ -92,7 +112,7 @@ internal static class ZipSupport
     /// <summary>ZIP 内のフォルダー（inner = "" ならルート）の直下の項目を返す。</summary>
     public static List<FileEntry> Enumerate(string zipFile, string inner, CancellationToken ct)
     {
-        var index = GetIndex(zipFile);
+        var index = GetIndex(zipFile, ct);
         string prefix = inner.Length == 0 ? "" : inner + "/";
         string basePath = inner.Length == 0 ? zipFile : zipFile + "\\" + inner.Replace('/', '\\');
         var dirs = new Dictionary<string, (DateTime Time, bool Explicit)>(StringComparer.OrdinalIgnoreCase);
@@ -101,6 +121,7 @@ internal static class ZipSupport
 
         foreach (var it in index.Items)
         {
+            ct.ThrowIfCancellationRequested();
             if (inner.Length > 0 && it.Name.Equals(inner, StringComparison.OrdinalIgnoreCase) && it.IsDir)
             {
                 found = true;
@@ -108,12 +129,12 @@ internal static class ZipSupport
             }
             if (!it.Name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
             found = true;
-            var rest = it.Name[prefix.Length..];
+            var rest = it.Name.AsSpan(prefix.Length);
             int slash = rest.IndexOf('/');
             if (slash >= 0 || it.IsDir)
             {
                 // サブフォルダー（明示的なフォルダー項目が無い ZIP もあるので、ファイルのパスからも作る）
-                var dn = slash >= 0 ? rest[..slash] : rest;
+                var dn = (slash >= 0 ? rest[..slash] : rest).ToString();
                 bool isExplicit = slash < 0;
                 if (!dirs.TryGetValue(dn, out var d) || (isExplicit && !d.Explicit))
                     dirs[dn] = (isExplicit ? it.Modified : index.ZipTime, isExplicit);
@@ -122,8 +143,8 @@ internal static class ZipSupport
             {
                 result.Add(new FileEntry
                 {
-                    Name = rest,
-                    FullPath = basePath + "\\" + rest,
+                    Name = rest.ToString(),
+                    ParentPath = basePath,
                     Size = it.Size,
                     Modified = it.Modified,
                     Attributes = FileAttributes.Normal,
@@ -139,7 +160,7 @@ internal static class ZipSupport
             result.Add(new FileEntry
             {
                 Name = name,
-                FullPath = basePath + "\\" + name,
+                ParentPath = basePath,
                 IsDir = true,
                 Modified = d.Time,
                 Attributes = FileAttributes.Directory,
