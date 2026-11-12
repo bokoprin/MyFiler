@@ -75,6 +75,18 @@ powershell -ExecutionPolicy Bypass -File uninstall-default.ps1
 - もう一方のペインへのコピー / 移動（右クリックメニュー）
 - フォルダーを監視して自動で更新
 - ウィンドウ位置・タブ・並べ替え・お気に入りを保存
+- **右クリックメニューはエクスプローラーと同じ**（下記）
+
+## 右クリックメニュー
+
+- 項目を右クリックすると、エクスプローラーと同じ Windows 標準のメニューが出る（開く・プログラムから開く・送る・7-Zip・TortoiseGit など、インストール済みアプリの項目も含む）。
+- 何もない所を右クリックすると、フォルダーの背景メニュー（新規作成・貼り付け・プロパティなど）が出る。
+- Shift+右クリックで拡張メニュー（「パスのコピー」など）。メニューキーや Shift+F10 でも開ける。
+- フォルダーや ZIP の「開く」はこのタブ内で開き、「新しいタブで開く」は MyFiler のタブで開く。「名前の変更」は MyFiler の名前変更画面を使う。
+- MyFiler 独自の項目（新しいタブで開く・もう一方のペインへコピー/移動・パスをコピー・お気に入りに追加など）は、メニュー末尾の「MyFiler」の中にある。
+- ZIP の中では Windows のメニューが使えないため、MyFiler 独自のメニューになる。
+- Windows 11 の簡易メニューではなく、「その他のオプションを表示」で出る従来の全項目メニューを出す（アプリから呼び出せるのはこちらのみ）。
+- **注意**: 標準メニューでは、他のアプリが追加したメニュー拡張が MyFiler の中で動く。拡張に不具合があると MyFiler が落ちたり、右クリックが遅くなったりすることがある（標準エクスプローラーが落ちていたのと同じ原因）。そのときは **表示 →「エクスプローラーと同じ右クリックメニュー」をオフ**にすると、軽い独自メニューに戻る（Shift+右クリックで標準メニューも引き続き使える）。
 
 キー操作の一覧はアプリ内で **F1** を押すと出る。主なもの：
 
@@ -87,7 +99,7 @@ powershell -ExecutionPolicy Bypass -File uninstall-default.ps1
 | タブを中クリック | タブを閉じる |
 | Tab | もう一方のペインへ |
 | Backspace / Alt+↑ | 上のフォルダー |
-| Shift+右クリック | Windows 標準の右クリックメニュー |
+| Shift+右クリック | 拡張メニュー（エクスプローラーと同じ） |
 
 ## 軽さ・安定性のための設計
 
@@ -100,7 +112,7 @@ powershell -ExecutionPolicy Bypass -File uninstall-default.ps1
 | 多重起動しない（2回目以降の起動は約0.2秒でパスを渡して終了） | `SingleInstance.cs` |
 | アイコンは拡張子ごとに1回だけ取得する（実ファイルは読まない） | `IconCache.cs` |
 | ネットワークドライブや光学ドライブのラベルは読まない（待たされるため） | `MainForm.cs` `BuildTree` |
-| Windows 標準の右クリックメニューは **Shift+右クリック時だけ**使う（他社のシェル拡張が読み込まれ、標準エクスプローラーが落ちる原因になりやすいため） | `ShellContextMenu.cs` |
+| Windows 標準の右クリックメニュー（他社のシェル拡張が読み込まれる）は、表示メニューからオフにできる。オフにすると軽い独自メニューになる | `ShellContextMenu.cs`、`FilePane.UseExplorerMenu` |
 | 想定外のエラーでも落ちずにメッセージを出し、`%APPDATA%\MyFiler\error.log` に記録する | `Program.cs` |
 | コピー・移動・削除は Windows 標準の処理（進捗表示・上書き確認・ごみ箱）を使う | `FileOps.cs` |
 
@@ -125,7 +137,8 @@ powershell -ExecutionPolicy Bypass -File uninstall-default.ps1
 ## 改造するときの目安
 
 - **キー操作を変える / 追加する** → `FilePane.cs` の `ProcessCmdKey`（一覧上のキー）、`MainForm.cs` の `ProcessCmdKey`（タブ操作など画面全体のキー）
-- **右クリックメニューに項目を足す** → `FilePane.cs` の `OnMenuOpening`（タブの右クリックは `PaneGroup.cs` の `OnTabsMouseUp`）
+- **右クリックメニューに項目を足す** → 標準メニュー末尾の「MyFiler」の中身は `FilePane.cs` の `BuildMyFilerExtras`、独自メニュー（ZIP の中・標準メニューオフ時）は `OnMenuOpening`（タブの右クリックは `PaneGroup.cs` の `OnTabsMouseUp`）
+- **標準メニューのコマンドを MyFiler 側で処理する**（例：「開く」をタブ内で開く） → `FilePane.cs` の `InterceptShellVerb`
 - **一覧の列を変える** → `FilePane.cs` の `ColumnTitles` と `OnRetrieveVirtualItem`、並べ替えは `Compare`
 - **ツリーに項目を足す** → `MainForm.cs` の `BuildTree`
 - **設定項目を足す** → `Settings.cs` にプロパティを追加すると自動で保存される

@@ -3,16 +3,27 @@ using System.Runtime.InteropServices;
 namespace MyFiler;
 
 /// <summary>
-/// Windows 標準の右クリックメニュー（Shift+右クリック時のみ使用）。
-/// 他社製のシェル拡張がここで読み込まれるため、標準エクスプローラーが落ちる原因になりやすい。
-/// 通常の右クリックでは使わず、明示的に呼んだときだけ使う。
+/// エクスプローラーと同じ Windows 標準の右クリックメニュー。
+///  - 項目を右クリック → その項目のメニュー（開く・送る・プログラムから開く・各種アプリの追加項目など）
+///  - 何もない所を右クリック → フォルダーの背景メニュー（新規作成・貼り付け・プロパティなど）
+/// 末尾に MyFiler 独自の項目をサブメニューとして追加できる。
+///
+/// 注意: 他社製のシェル拡張がこのプロセス内に読み込まれる。拡張に不具合があると MyFiler ごと落ちることがあるため、
+/// 表示メニューの「エクスプローラーと同じ右クリックメニュー」をオフにすると MyFiler 独自のメニューに戻せる。
 /// </summary>
 internal static class ShellContextMenu
 {
+    /// <summary>MyFiler 独自の追加項目。Text が "-" なら区切り線。</summary>
+    public sealed record MenuExtra(string Text, Action? Action, bool Enabled = true)
+    {
+        public static MenuExtra Separator => new("-", null);
+    }
+
+    private const int ExtraBase = 0x8000; // シェルのコマンド番号（1～0x7FFF）と重ならない番号
     private static IContextMenu2? activeCm2;
     private static IContextMenu3? activeCm3;
 
-    /// <summary>メニュー表示中、サブメニュー（送る・プログラムから開く等）の描画メッセージを転送する。</summary>
+    /// <summary>メニュー表示中、サブメニュー（新規作成・送る・プログラムから開く等）の描画メッセージを転送する。</summary>
     public static bool HandleMessage(ref Message m)
     {
         if (activeCm2 == null && activeCm3 == null) return false;
@@ -35,47 +46,70 @@ internal static class ShellContextMenu
         return false;
     }
 
-    /// <summary>メニューを表示して実行する。"rename" が選ばれたときは実行せず "rename" を返す。</summary>
-    public static string? Show(IWin32Window owner, IReadOnlyList<string> paths, Point screenPos, bool extended)
+    /// <summary>
+    /// メニューを表示して、選ばれたコマンドを実行する。
+    /// </summary>
+    /// <param name="folder">表示中のフォルダー（背景メニューの対象）</param>
+    /// <param name="items">右クリックした項目（空なら背景メニュー）。すべて folder 直下であること。</param>
+    /// <param name="interceptVerb">シェルのコマンドを MyFiler 側で処理したいとき true を返す（"open" "rename" など）</param>
+    /// <returns>メニューを表示できなかったとき false（呼び出し側で代わりのメニューを出す）</returns>
+    public static bool Show(IWin32Window owner, string folder, IReadOnlyList<string> items, Point screenPos,
+        bool extended, IReadOnlyList<MenuExtra> extras, Func<string, bool>? interceptVerb)
     {
         var pidls = new List<IntPtr>();
-        IntPtr parentPtr = IntPtr.Zero, cmPtr = IntPtr.Zero, hMenu = IntPtr.Zero;
-        object? parentObj = null, cmObj = null;
+        var comObjects = new List<object>();
+        var rawPtrs = new List<IntPtr>();
+        IntPtr hMenu = IntPtr.Zero;
+        bool shown = false;
         try
         {
-            foreach (var p in paths)
-            {
-                if (SHParseDisplayName(p, IntPtr.Zero, out var pidl, 0, out _) != 0 || pidl == IntPtr.Zero) return null;
-                pidls.Add(pidl);
-            }
-            if (pidls.Count == 0) return null;
-
-            var iidFolder = typeof(IShellFolder).GUID;
-            if (SHBindToParent(pidls[0], ref iidFolder, out parentPtr, out _) != 0) return null;
-            parentObj = Marshal.GetObjectForIUnknown(parentPtr);
-            var parent = (IShellFolder)parentObj;
-
-            var children = pidls.Select(ILFindLastID).ToArray();
-            var iidCm = typeof(IContextMenu).GUID;
-            if (parent.GetUIObjectOf(owner.Handle, (uint)children.Length, children, ref iidCm, IntPtr.Zero, out cmPtr) != 0)
-                return null;
-            cmObj = Marshal.GetObjectForIUnknown(cmPtr);
-            var cm = (IContextMenu)cmObj;
+            var cm = items.Count > 0
+                ? GetItemMenu(owner, items, pidls, comObjects, rawPtrs)
+                : GetBackgroundMenu(owner, folder, pidls, comObjects, rawPtrs);
+            if (cm == null) return false;
 
             hMenu = CreatePopupMenu();
-            const uint CMF_NORMAL = 0, CMF_EXTENDEDVERBS = 0x100, CMF_CANRENAME = 0x10;
-            cm.QueryContextMenu(hMenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_CANRENAME | (extended ? CMF_EXTENDEDVERBS : 0));
+            const uint CMF_NORMAL = 0, CMF_CANRENAME = 0x10, CMF_ITEMMENU = 0x80, CMF_EXTENDEDVERBS = 0x100;
+            uint flags = CMF_NORMAL | CMF_CANRENAME
+                       | (items.Count > 0 ? CMF_ITEMMENU : 0)
+                       | (extended ? CMF_EXTENDEDVERBS : 0);
+            if (cm.QueryContextMenu(hMenu, 0, 1, 0x7FFF, flags) < 0) return false;
 
-            activeCm2 = cmObj as IContextMenu2;
-            activeCm3 = cmObj as IContextMenu3;
+            // MyFiler 独自の項目を末尾にサブメニューとして追加（サブメニューは hMenu と一緒に破棄される）
+            if (extras.Count > 0)
+            {
+                const uint MF_STRING = 0, MF_GRAYED = 0x1, MF_POPUP = 0x10, MF_SEPARATOR = 0x800;
+                var sub = CreatePopupMenu();
+                for (int i = 0; i < extras.Count; i++)
+                {
+                    var x = extras[i];
+                    if (x.Text == "-") AppendMenu(sub, MF_SEPARATOR, UIntPtr.Zero, null);
+                    else AppendMenu(sub, MF_STRING | (x.Enabled ? 0 : MF_GRAYED), (UIntPtr)(uint)(ExtraBase + i), x.Text);
+                }
+                AppendMenu(hMenu, MF_SEPARATOR, UIntPtr.Zero, null);
+                AppendMenu(hMenu, MF_POPUP, (UIntPtr)(ulong)sub.ToInt64(), "MyFiler");
+            }
+
+            activeCm2 = cm as IContextMenu2;
+            activeCm3 = cm as IContextMenu3;
             const uint TPM_RETURNCMD = 0x100, TPM_RIGHTBUTTON = 0x2;
+            // 所有ウィンドウが前面でないと、メニューがすぐ閉じたり外側クリックで閉じなかったりする
+            SetForegroundWindow(owner.Handle);
             int cmd = TrackPopupMenuEx(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPos.X, screenPos.Y, owner.Handle, IntPtr.Zero);
+            shown = true;
             activeCm2 = null;
             activeCm3 = null;
-            if (cmd <= 0) return null;
+            if (cmd <= 0) return true;
+
+            if (cmd >= ExtraBase)
+            {
+                int i = cmd - ExtraBase;
+                if (i < extras.Count) extras[i].Action?.Invoke();
+                return true;
+            }
 
             var verb = GetVerb(cm, (uint)(cmd - 1));
-            if (string.Equals(verb, "rename", StringComparison.OrdinalIgnoreCase)) return "rename";
+            if (verb != null && interceptVerb != null && interceptVerb(verb)) return true;
 
             var info = new CMINVOKECOMMANDINFOEX
             {
@@ -84,29 +118,81 @@ internal static class ShellContextMenu
                 hwnd = owner.Handle,
                 lpVerb = (IntPtr)(cmd - 1),
                 lpVerbW = (IntPtr)(cmd - 1),
-                lpDirectoryW = Path.GetDirectoryName(paths[0]),
+                lpDirectoryW = folder,
                 nShow = 1,
                 ptInvoke = new POINT { X = screenPos.X, Y = screenPos.Y },
             };
+            if ((Control.ModifierKeys & Keys.Control) != 0) info.fMask |= 0x40000000; // CMIC_MASK_CONTROL_DOWN
+            if ((Control.ModifierKeys & Keys.Shift) != 0) info.fMask |= 0x10000000;   // CMIC_MASK_SHIFT_DOWN
             cm.InvokeCommand(ref info);
-            return verb;
+            return true;
         }
         catch (Exception ex)
         {
             Program.Log(ex);
-            return null;
+            return shown;
         }
         finally
         {
             activeCm2 = null;
             activeCm3 = null;
             if (hMenu != IntPtr.Zero) DestroyMenu(hMenu);
-            if (cmObj != null) Marshal.ReleaseComObject(cmObj);
-            if (parentObj != null) Marshal.ReleaseComObject(parentObj);
-            if (cmPtr != IntPtr.Zero) Marshal.Release(cmPtr);
-            if (parentPtr != IntPtr.Zero) Marshal.Release(parentPtr);
+            foreach (var o in comObjects)
+            {
+                try { Marshal.ReleaseComObject(o); } catch { }
+            }
+            foreach (var p in rawPtrs) Marshal.Release(p);
             foreach (var p in pidls) Marshal.FreeCoTaskMem(p);
         }
+    }
+
+    /// <summary>選択項目のメニュー。</summary>
+    private static IContextMenu? GetItemMenu(IWin32Window owner, IReadOnlyList<string> paths,
+        List<IntPtr> pidls, List<object> comObjects, List<IntPtr> rawPtrs)
+    {
+        foreach (var p in paths)
+        {
+            if (SHParseDisplayName(p, IntPtr.Zero, out var pidl, 0, out _) != 0 || pidl == IntPtr.Zero) return null;
+            pidls.Add(pidl);
+        }
+        var iidFolder = typeof(IShellFolder).GUID;
+        if (SHBindToParent(pidls[0], ref iidFolder, out var parentPtr, out _) != 0) return null;
+        rawPtrs.Add(parentPtr);
+        var parent = (IShellFolder)Track(Marshal.GetObjectForIUnknown(parentPtr), comObjects);
+
+        var children = pidls.Select(ILFindLastID).ToArray();
+        var iidCm = typeof(IContextMenu).GUID;
+        if (parent.GetUIObjectOf(owner.Handle, (uint)children.Length, children, ref iidCm, IntPtr.Zero, out var cmPtr) != 0)
+            return null;
+        rawPtrs.Add(cmPtr);
+        return (IContextMenu)Track(Marshal.GetObjectForIUnknown(cmPtr), comObjects);
+    }
+
+    /// <summary>フォルダーの背景（何もない所）のメニュー。</summary>
+    private static IContextMenu? GetBackgroundMenu(IWin32Window owner, string folder,
+        List<IntPtr> pidls, List<object> comObjects, List<IntPtr> rawPtrs)
+    {
+        if (SHParseDisplayName(folder, IntPtr.Zero, out var pidl, 0, out _) != 0 || pidl == IntPtr.Zero) return null;
+        pidls.Add(pidl);
+        var iidFolder = typeof(IShellFolder).GUID;
+        if (SHBindToParent(pidl, ref iidFolder, out var parentPtr, out var last) != 0) return null;
+        rawPtrs.Add(parentPtr);
+        var parent = (IShellFolder)Track(Marshal.GetObjectForIUnknown(parentPtr), comObjects);
+
+        if (parent.BindToObject(last, IntPtr.Zero, ref iidFolder, out var folderPtr) != 0) return null;
+        rawPtrs.Add(folderPtr);
+        var shellFolder = (IShellFolder)Track(Marshal.GetObjectForIUnknown(folderPtr), comObjects);
+
+        var iidCm = typeof(IContextMenu).GUID;
+        if (shellFolder.CreateViewObject(owner.Handle, ref iidCm, out var cmPtr) != 0) return null;
+        rawPtrs.Add(cmPtr);
+        return (IContextMenu)Track(Marshal.GetObjectForIUnknown(cmPtr), comObjects);
+    }
+
+    private static object Track(object o, List<object> list)
+    {
+        list.Add(o);
+        return o;
     }
 
     private static string? GetVerb(IContextMenu cm, uint id)
@@ -139,6 +225,12 @@ internal static class ShellContextMenu
 
     [DllImport("user32.dll")]
     private static extern bool DestroyMenu(IntPtr hMenu);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool AppendMenu(IntPtr hMenu, uint uFlags, UIntPtr uIDNewItem, string? lpNewItem);
 
     [DllImport("user32.dll")]
     private static extern int TrackPopupMenuEx(IntPtr hmenu, uint fuFlags, int x, int y, IntPtr hwnd, IntPtr lptpm);

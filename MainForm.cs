@@ -22,6 +22,7 @@ internal sealed class MainForm : Form
     private readonly TreeNode favRoot = new("お気に入り");
     private PaneGroup activeGroup;
     private ToolStripMenuItem miDual = null!, miHorizontal = null!, miHidden = null!, miTree = null!, miFavorites = null!;
+    private ToolStripMenuItem miExplorerMenu = null!;
     private static readonly object DummyTag = new();
 
     private static string Home => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -54,8 +55,12 @@ internal sealed class MainForm : Form
         "  ZIP を右クリック →「フォルダーに展開」で丸ごと展開\n\n" +
         "【表示】\n" +
         "  F5 … 最新の情報に更新    Ctrl+H … 隠しファイル表示\n" +
-        "  Ctrl+D … お気に入りに追加\n" +
-        "  Shift+右クリック … Windows 標準の右クリックメニュー";
+        "  Ctrl+D … お気に入りに追加\n\n" +
+        "【右クリックメニュー】\n" +
+        "  エクスプローラーと同じメニュー（Shift+右クリックで拡張メニュー）\n" +
+        "  MyFiler 独自の項目は、メニュー末尾の「MyFiler」の中\n" +
+        "  表示 →「エクスプローラーと同じ右クリックメニュー」をオフにすると軽い独自メニューになる\n" +
+        "  （ZIP の中では常に独自メニュー）";
 
     public MainForm(string? startupPath, bool isPrimary)
     {
@@ -123,6 +128,8 @@ internal sealed class MainForm : Form
         mainSplit.Panel1Collapsed = !settings.ShowTree;
         miTree.Checked = settings.ShowTree;
         miHidden.Checked = settings.ShowHidden;
+        miExplorerMenu.Checked = settings.ExplorerContextMenu;
+        FilePane.UseExplorerMenu = settings.ExplorerContextMenu;
         SetHorizontal(settings.Horizontal);
         SetDual(settings.DualPane);
         BuildTree();
@@ -323,7 +330,16 @@ internal sealed class MainForm : Form
             group1.SetShowHidden(miHidden.Checked);
             group2.SetShowHidden(miHidden.Checked);
         }) { ShortcutKeys = Keys.Control | Keys.H };
-        viewMenu.DropDownItems.AddRange(new ToolStripItem[] { miDual, miHorizontal, miTree, new ToolStripSeparator(), miHidden });
+        miExplorerMenu = new ToolStripMenuItem("エクスプローラーと同じ右クリックメニュー(&M)", null, (s, e) =>
+        {
+            miExplorerMenu.Checked = !miExplorerMenu.Checked;
+            settings.ExplorerContextMenu = miExplorerMenu.Checked;
+            FilePane.UseExplorerMenu = miExplorerMenu.Checked;
+        });
+        viewMenu.DropDownItems.AddRange(new ToolStripItem[]
+        {
+            miDual, miHorizontal, miTree, new ToolStripSeparator(), miHidden, new ToolStripSeparator(), miExplorerMenu,
+        });
 
         miFavorites = new ToolStripMenuItem("お気に入り(&A)");
         miFavorites.DropDownOpening += (s, e) => RebuildFavoritesMenu();

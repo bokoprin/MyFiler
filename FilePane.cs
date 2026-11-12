@@ -72,6 +72,12 @@ internal sealed class FilePane : UserControl
     public bool ListFocused => list.Focused;
     public bool InZip => zipFile != null;
 
+    /// <summary>
+    /// true: 右クリックでエクスプローラーと同じ Windows 標準のメニューを出す。
+    /// false: MyFiler 独自の軽いメニュー（Shift+右クリックで標準メニュー）。MainForm が設定する。
+    /// </summary>
+    public static bool UseExplorerMenu = true;
+
     public FilePane()
     {
         btnBack = NavButton("←", "戻る (Alt+←)", (s, e) => GoBack());
@@ -97,7 +103,7 @@ internal sealed class FilePane : UserControl
         list.AllowDrop = true;
         list.BorderStyle = BorderStyle.None;
         list.SmallImageList = IconCache.Images;
-        list.ContextMenuStrip = menu;
+        list.ContextMenuRequested += OnContextMenuRequested;
         int[] widths = { 300, 130, 150, 90 };
         for (int i = 0; i < ColumnTitles.Length; i++)
         {
@@ -891,13 +897,122 @@ internal sealed class FilePane : UserControl
         _ = LoadAsync(CurrentPath, names, names == null || names.Count == 0 ? top : -1, quiet: true);
     }
 
-    private void ShowShellMenu(Point screenPos)
+    // ================= 右クリックメニュー（エクスプローラーと同じ標準メニュー） =================
+
+    /// <summary>右クリック・メニューキー・Shift+F10 のとき。</summary>
+    private void OnContextMenuRequested(Point screenPos, bool keyboard)
     {
-        if (InZip) return;
-        var paths = SelectedPaths();
-        if (paths.Count == 0) return;
-        var verb = ShellContextMenu.Show(Owner, paths, screenPos, extended: true);
-        if (verb == "rename") RenameSelected();
+        if (keyboard) screenPos = KeyboardMenuPosition();
+        bool shift = (ModifierKeys & Keys.Shift) != 0;
+        bool hasSelection = list.SelectedIndices.Count > 0;
+        // ZIP の中は Windows のメニューが使えないので、常に MyFiler のメニュー
+        if (!InZip && CurrentPath != "" && (UseExplorerMenu || (shift && hasSelection)))
+        {
+            if (ShowExplorerMenu(screenPos, extended: shift && !keyboard)) return;
+        }
+        menu.Show(list, list.PointToClient(screenPos));
+    }
+
+    private Point KeyboardMenuPosition()
+    {
+        ListViewItem? item = null;
+        try
+        {
+            item = list.FocusedItem;
+            if (item == null && list.SelectedIndices.Count > 0) item = list.Items[list.SelectedIndices[0]];
+        }
+        catch { }
+        if (item != null)
+        {
+            var r = item.Bounds;
+            return list.PointToScreen(new Point(r.Left + LogicalToDeviceUnits(16), r.Bottom));
+        }
+        return list.PointToScreen(new Point(LogicalToDeviceUnits(8), LogicalToDeviceUnits(8)));
+    }
+
+    /// <summary>Windows 標準のメニューを出す。出せなかったら false。</summary>
+    private bool ShowExplorerMenu(Point screenPos, bool extended)
+    {
+        if (InZip || CurrentPath == "") return false;
+        var sel = SelectedEntries();
+        var paths = sel.Select(e => e.FullPath).ToList();
+        return ShellContextMenu.Show(Owner, CurrentPath, paths, screenPos, extended,
+            BuildMyFilerExtras(sel), verb => InterceptShellVerb(verb, sel));
+    }
+
+    /// <summary>
+    /// 標準メニューのコマンドのうち、MyFiler 内で処理した方が自然なもの。
+    /// （フォルダーの「開く」を新しいウィンドウではなくこのタブで開く、など）
+    /// </summary>
+    private bool InterceptShellVerb(string verb, List<FileEntry> sel)
+    {
+        bool Enterable(FileEntry e) => e.IsDir || ZipSupport.IsZip(e.Name);
+        switch (verb.ToLowerInvariant())
+        {
+            case "rename":
+                RenameSelected();
+                return true;
+            case "open":
+            case "explore":
+            case "myfiler":
+                // フォルダー・ZIP・フォルダーへのショートカットは、このタブ内で開く
+                if (sel.Count == 1 && (Enterable(sel[0]) || sel[0].Ext.Equals(".lnk", StringComparison.OrdinalIgnoreCase)))
+                {
+                    OpenSelected();
+                    return true;
+                }
+                if (sel.Count > 1 && sel.All(Enterable))
+                {
+                    foreach (var e in sel) OpenInNewTab?.Invoke(e.FullPath);
+                    return true;
+                }
+                return false;
+            case "opennewwindow":
+            case "opennewtab":
+            case "opennewprocess":
+                var targets = sel.Where(Enterable).ToList();
+                if (targets.Count == 0) return false;
+                foreach (var e in targets) OpenInNewTab?.Invoke(e.FullPath);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>標準メニューの末尾に付ける「MyFiler」サブメニューの中身。</summary>
+    private List<ShellContextMenu.MenuExtra> BuildMyFilerExtras(List<FileEntry> sel)
+    {
+        var x = new List<ShellContextMenu.MenuExtra>();
+        var other = GetOtherPane?.Invoke();
+        var single = sel.Count == 1 ? sel[0] : null;
+        if (single != null && (single.IsDir || ZipSupport.IsZip(single.Name)))
+        {
+            x.Add(new("新しいタブで開く", () => OpenInNewTab?.Invoke(single.FullPath)));
+            if (other != null) x.Add(new("もう一方のペインで開く", () => other.Navigate(single.FullPath)));
+        }
+        if (sel.Count == 0)
+        {
+            var here = CurrentPath;
+            x.Add(new("このフォルダーを新しいタブで開く", () => OpenInNewTab?.Invoke(here)));
+            if (other != null) x.Add(new("このフォルダーをもう一方のペインで開く", () => other.Navigate(here)));
+        }
+        if (sel.Count > 0 && other != null && !other.InZip)
+        {
+            x.Add(new("もう一方のペインへコピー", () => TransferToOther(false)));
+            x.Add(new("もう一方のペインへ移動", () => TransferToOther(true)));
+        }
+        if (single != null && ZipSupport.IsZip(single.Name))
+            x.Add(new("フォルダーに展開", () => ExtractZipToFolder(single)));
+        if (x.Count > 0) x.Add(ShellContextMenu.MenuExtra.Separator);
+        x.Add(new("パスをコピー\tCtrl+Shift+C", CopyPaths));
+        var favTarget = single is { IsDir: true } ? single.FullPath : CurrentPath;
+        x.Add(new("お気に入りに追加", () => AddFavorite?.Invoke(favTarget)));
+        if (sel.Count == 0)
+        {
+            x.Add(new("新しいフォルダー（名前を付けて作成）\tCtrl+Shift+N", NewFolder));
+            x.Add(new("最新の情報に更新\tF5", Reload));
+        }
+        return x;
     }
 
     private void ShowError(string message) =>
@@ -907,16 +1022,8 @@ internal sealed class FilePane : UserControl
 
     private void OnMenuOpening(object? sender, CancelEventArgs e)
     {
+        // MyFiler 独自のメニュー（ZIP の中、または標準メニューをオフにしているとき）
         var sel = SelectedEntries();
-        // Shift+右クリック → Windows 標準のメニュー
-        if ((ModifierKeys & Keys.Shift) != 0 && sel.Count > 0 && !InZip)
-        {
-            e.Cancel = true;
-            var pos = Cursor.Position;
-            BeginInvoke(() => ShowShellMenu(pos));
-            return;
-        }
-
         menu.Items.Clear();
         bool has = sel.Count > 0;
         bool zip = InZip;
@@ -969,10 +1076,10 @@ internal sealed class FilePane : UserControl
             Add("お気に入りに追加", () => AddFavorite?.Invoke(favTarget));
         }
         menu.Items.Add(new ToolStripSeparator());
-        if (has && !zip)
+        if (!zip)
         {
             var pos = Cursor.Position;
-            Add("Windows のメニュー...（Shift+右クリック）", () => BeginInvoke(() => ShowShellMenu(pos)));
+            Add("Windows のメニュー...（Shift+右クリック）", () => BeginInvoke(() => ShowExplorerMenu(pos, extended: false)));
         }
         Add(zip ? "プロパティ（ZIP ファイル）" : "プロパティ", ShowProperties, "Alt+Enter");
         e.Cancel = false;
@@ -1176,7 +1283,25 @@ internal sealed class FilePane : UserControl
 /// <summary>ちらつき防止＋エクスプローラー風の見た目の ListView。</summary>
 internal sealed class FileListView : ListView
 {
+    /// <summary>右クリック・メニューキー・Shift+F10。引数は (画面座標, キーボード操作か)。</summary>
+    public event Action<Point, bool>? ContextMenuRequested;
+
     public FileListView() => DoubleBuffered = true;
+
+    protected override void WndProc(ref Message m)
+    {
+        const int WM_CONTEXTMENU = 0x7B;
+        // 列見出しの右クリック（wParam が見出しのハンドル）は対象外
+        if (m.Msg == WM_CONTEXTMENU && m.WParam == Handle && ContextMenuRequested != null)
+        {
+            int lp = unchecked((int)(long)m.LParam);
+            bool keyboard = lp == -1;
+            var pt = keyboard ? Point.Empty : new Point((short)(lp & 0xFFFF), (short)((lp >> 16) & 0xFFFF));
+            ContextMenuRequested(pt, keyboard);
+            return;
+        }
+        base.WndProc(ref m);
+    }
 
     protected override void OnHandleCreated(EventArgs e)
     {

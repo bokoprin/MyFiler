@@ -19,6 +19,8 @@ internal sealed class Settings
     public bool Horizontal { get; set; }
     public bool ShowHidden { get; set; }
     public bool ShowTree { get; set; } = true;
+    /// <summary>右クリックでエクスプローラーと同じ Windows 標準のメニューを出す。</summary>
+    public bool ExplorerContextMenu { get; set; } = true;
     public int[]? WindowBounds { get; set; }
     public bool Maximized { get; set; }
     public int TreeWidth { get; set; } = 220;
