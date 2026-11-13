@@ -29,12 +29,32 @@ internal static class Checks
     [STAThread]
     private static void Main(string[] args)
     {
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException, threadScope: false);
+        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        if (SystemFonts.MessageBoxFont is { } messageFont) Application.SetDefaultFont(messageFont);
         var root = Path.Combine(Path.GetTempPath(), "MyFiler-checks-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try
         {
+            if (args.Contains("--appearance-restart")) { AppearanceRestartChecks.Run(root); return; }
+            if (args.Contains("--appearance-process")) { AppearanceRestartChecks.Child(root, args[1], int.Parse(args[2])); return; }
+            if (args.Contains("--focus-widths")) { FocusWidthChecks.Run(root); return; }
+            if (args.Contains("--zoom")) { ZoomChecks.Run(root); return; }
+            if (args.Contains("--undo-tabs")) { UndoTabChecks.Run(root); return; }
+            if (args.Contains("--tab-memory")) { TabMemory.Run(args[1], root); return; }
+            if (args.Contains("--lifecycle")) { LifecycleChecks.Run(root); return; }
+            if (args.Contains("--shortcuts"))
+            {
+                ShortcutChecks.Run(root, args.Contains("--everything"));
+                return;
+            }
+            if (args.Contains("--windows"))
+            {
+                WindowChecks.Run(root);
+                return;
+            }
             var data = Path.Combine(root, "一覧テスト");
             Directory.CreateDirectory(data);
             File.WriteAllText(Path.Combine(data, "file2.txt"), "abc");
@@ -71,6 +91,7 @@ internal static class Checks
                 Apply(pane);
                 Check(Field<List<FileEntry>>(pane, "view").Select(e => e.Name).SequenceEqual(["file2.txt", "file10.txt"]), "wildcard AND filter");
                 pane.SetSort(3, false, true);
+                Pump(Field<Task>(pane, "viewTask"));
                 Check(Field<List<FileEntry>>(pane, "view")[0].Name == "file10.txt", "size descending");
                 filter.Text = "";
                 Apply(pane);
@@ -82,6 +103,7 @@ internal static class Checks
                 retrieve.Invoke(pane, [null, second]);
                 Check(ReferenceEquals(first.Item, second.Item), "row reuse");
                 pane.SetSort(0, true, true);
+                Pump(Field<Task>(pane, "viewTask"));
                 retrieve.Invoke(pane, [null, second]);
                 Check(!ReferenceEquals(first.Item, second.Item), "row invalidation");
                 filter.Text = "file2";

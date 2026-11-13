@@ -1,214 +1,256 @@
 namespace MyFiler;
 
 /// <summary>
-/// タブの集まり（左右それぞれに1つ）。各タブが1つの FilePane。
+/// タブは状態だけ保持し、表示用 FilePane はペインごとに1つだけ生成する。
 ///
-/// 軽さのための工夫:
-///  - 起動時に復元したタブは、選択されるまでフォルダーを読み込まない。
-///  - 裏にあるタブはフォルダー監視による再読み込みを止め、表に出たときに必要なら1回だけ読み直す。
+/// タブ（TabControl）は見出しとしてだけ使い、FilePane は見出しの下の固定の置き場所（host）に置いたままにする。
+/// タブページへ載せ替えると、そのたびに Windows が DPI の違う場所へ移ったと判断して
+/// 文字サイズと列幅を作り直す（拡大率の高いモニターで重い）ため。
 /// </summary>
 internal sealed class PaneGroup : UserControl
 {
     public event EventHandler? GroupActivated;
     public event EventHandler? CurrentPathChanged;
-    /// <summary>新しいタブ（FilePane）を作ったときの追加設定。MainForm が設定する。</summary>
     public Action<FilePane>? ConfigurePane;
-
-    private readonly TabControl tabs = new() { Dock = DockStyle.Fill, ShowToolTips = true };
+    public Func<string, string>? ShortcutLabel;
+    private readonly HeaderTabControl tabs = new() { Dock = DockStyle.Top, ShowToolTips = true };
+    private readonly Panel host = new() { Dock = DockStyle.Fill };
     private readonly ContextMenuStrip tabMenu = new();
     private readonly List<string> closedPaths = new();
-    private bool showHidden;
-    private bool isActive;
+    private FilePane? pane;
+    private TabPage? displayed;
+    private TabPage? dragPage;
+    private Point dragStart;
+    private readonly string dragToken = Guid.NewGuid().ToString("N");
+    private TabPage? draggedPage;
+    private bool showHidden, isActive, enabled = true, restoring;
+    public int TabCount => tabs.TabCount;
+    public int SelectedIndex => Math.Max(0, tabs.SelectedIndex);
+    public IEnumerable<FilePane> Panes => pane == null ? [] : [pane];
+    public FilePane Current { get { if (pane == null || displayed != tabs.SelectedTab || pane.IsPaused) ActivateSelected(); return pane!; } }
 
     public PaneGroup()
     {
+        // Dock は後に追加したものが外側になる（見出しを上に、一覧をその下全体に）
+        Controls.Add(host);
         Controls.Add(tabs);
-        tabs.SelectedIndexChanged += (s, e) =>
-        {
-            ActivateSelected();
-            if (tabs.Focused) BeginInvoke(() => Current.FocusList());
-            CurrentPathChanged?.Invoke(this, EventArgs.Empty);
-        };
+        tabs.SelectedIndexChanged += (s, e) => { if (!restoring) ActivateSelected(); };
         tabs.MouseUp += OnTabsMouseUp;
-    }
-
-    public FilePane Current => PaneOf(tabs.SelectedTab ?? tabs.TabPages[0]);
-    public int SelectedIndex => Math.Max(0, tabs.SelectedIndex);
-    public IEnumerable<FilePane> Panes => tabs.TabPages.Cast<TabPage>().Select(PaneOf);
-
-    private static FilePane PaneOf(TabPage page) => (FilePane)page.Controls[0];
-
-    protected override void OnEnter(EventArgs e)
-    {
-        base.OnEnter(e);
-        GroupActivated?.Invoke(this, EventArgs.Empty);
-    }
-
-    // ================= タブ操作 =================
-
-    /// <summary>タブを追加する。select = false のタブは選択されるまで読み込まない。</summary>
-    public FilePane AddTab(string? path, bool select, int sortColumn = 0, bool sortAscending = true)
-    {
-        var pane = new FilePane { Dock = DockStyle.Fill };
-        pane.SetSort(sortColumn, sortAscending);
-        pane.SetShowHidden(showHidden);
-        pane.SetSuspended(true);
-        if (path != null) pane.SetPendingPath(path);
-        pane.OpenInNewTab = p => AddTab(p, select: false, pane.SortColumn, pane.SortAscending);
-        ConfigurePane?.Invoke(pane);
-
-        var page = new TabPage { UseVisualStyleBackColor = true };
-        page.Controls.Add(pane);
-        pane.PaneActivated += (s, e) => GroupActivated?.Invoke(this, EventArgs.Empty);
-        pane.PathChanged += (s, e) =>
+        tabs.AllowDrop = true;
+        tabs.MouseDown += (s, e) =>
         {
-            UpdateTabText(page);
-            if (tabs.SelectedTab == page) CurrentPathChanged?.Invoke(this, EventArgs.Empty);
+            dragPage = e.Button == MouseButtons.Left ? TabAt(e.Location) : null;
+            dragStart = e.Location;
         };
-        UpdateTabText(page);
+        tabs.MouseMove += (s, e) =>
+        {
+            if (e.Button != MouseButtons.Left || dragPage == null) return;
+            var threshold = new Rectangle(dragStart.X - SystemInformation.DragSize.Width / 2,
+                dragStart.Y - SystemInformation.DragSize.Height / 2, SystemInformation.DragSize.Width, SystemInformation.DragSize.Height);
+            if (threshold.Contains(e.Location)) return;
+            var page = dragPage; dragPage = null;
+            draggedPage = page;
+            try { tabs.DoDragDrop(new DataObject("MyFiler.Tab", dragToken), DragDropEffects.Move); }
+            finally { draggedPage = null; }
+        };
+        tabs.DragEnter += OnTabDragOver;
+        tabs.DragOver += OnTabDragOver;
+        tabs.DragDrop += OnTabDragDrop;
+    }
+    private TabPage? TabAt(Point point) => tabs.TabPages.Cast<TabPage>()
+        .FirstOrDefault(page => tabs.GetTabRect(tabs.TabPages.IndexOf(page)).Contains(point));
+    private bool IsTabDrag(IDataObject? data) => draggedPage != null &&
+        data?.GetData("MyFiler.Tab") is string token && token == dragToken;
+    private void OnTabDragOver(object? sender, DragEventArgs e)
+    {
+        e.Effect = IsTabDrag(e.Data) && TabAt(tabs.PointToClient(new Point(e.X, e.Y))) != null
+            ? DragDropEffects.Move : DragDropEffects.None;
+    }
+    private void OnTabDragDrop(object? sender, DragEventArgs e)
+    {
+        if (!IsTabDrag(e.Data)) return;
+        var point = tabs.PointToClient(new Point(e.X, e.Y));
+        var target = TabAt(point);
+        if (target == null) return;
+        int from = tabs.TabPages.IndexOf(draggedPage!), insertion = tabs.TabPages.IndexOf(target);
+        var rect = tabs.GetTabRect(insertion);
+        if (point.X > rect.Left + rect.Width / 2) insertion++;
+        if (insertion > from) insertion--;
+        MoveTab(from, insertion);
+    }
+    internal void MoveTab(int from, int to)
+    {
+        if (from == to || from < 0 || to < 0 || from >= tabs.TabCount || to >= tabs.TabCount) return;
+        var selected = tabs.SelectedTab;
+        var page = tabs.TabPages[from];
+        restoring = true;
+        try
+        {
+            tabs.TabPages.Remove(page);
+            tabs.TabPages.Insert(to, page);
+            tabs.SelectedTab = selected;
+        }
+        finally { restoring = false; }
+    }
 
-        // 現在のタブの右隣に追加（ハンドル作成前の Insert は不安定なので末尾に追加）
+    protected override void OnEnter(EventArgs e) { base.OnEnter(e); GroupActivated?.Invoke(this, EventArgs.Empty); }
+    private static FilePane.Session State(TabPage page) => (FilePane.Session)page.Tag!;
+    public void AddTab(string? path, bool select, int sortColumn = 0, bool sortAscending = true)
+    {
+        var page = new TabPage { UseVisualStyleBackColor = true, Tag = new FilePane.Session
+            { Path = path ?? "", Column = sortColumn, Ascending = sortAscending } };
+        UpdateText(page);
         if (tabs.IsHandleCreated && tabs.TabCount > 0) tabs.TabPages.Insert(tabs.SelectedIndex + 1, page);
         else tabs.TabPages.Add(page);
-
-        if (select)
-        {
-            tabs.SelectedTab = page;
-            ActivateSelected();
-        }
-        return pane;
+        if (select) tabs.SelectedTab = page;
+        if (!restoring) ActivateSelected();
+        if (select && !restoring && enabled) pane?.FocusList();
     }
-
     public void DuplicateCurrent(string fallback)
     {
-        var cur = Current;
-        var path = cur.DisplayPath == "" ? fallback : cur.DisplayPath;
-        AddTab(path, select: true, cur.SortColumn, cur.SortAscending);
+        var current = Current;
+        AddTab(current.DisplayPath == "" ? fallback : current.DisplayPath, true, current.SortColumn, current.SortAscending);
         Current.FocusList();
     }
-
-    public void CloseTab(FilePane pane)
+    public void CloseTab(FilePane unused) { if (tabs.SelectedTab is { } page) Close(page); }
+    private void Close(TabPage page)
     {
-        if (tabs.TabCount <= 1 || pane.Parent is not TabPage page) return;
-        int i = tabs.TabPages.IndexOf(page);
-        if (pane.DisplayPath != "")
-        {
-            closedPaths.Add(pane.DisplayPath);
-            if (closedPaths.Count > 20) closedPaths.RemoveAt(0);
-        }
-        if (tabs.SelectedTab == page) tabs.SelectedIndex = i > 0 ? i - 1 : 1;
+        if (tabs.TabCount <= 1) return;
+        SaveDisplayed();
+        var path = State(page).Path;
+        if (path != "") { closedPaths.Add(path); if (closedPaths.Count > 20) closedPaths.RemoveAt(0); }
+        if (displayed == page) displayed = null;
         tabs.TabPages.Remove(page);
         page.Dispose();
         ActivateSelected();
-        Current.FocusList();
+        pane?.FocusList();
     }
-
-    public void CloseOthers(FilePane keep)
-    {
-        foreach (var pane in Panes.Where(p => p != keep).ToList()) CloseTab(pane);
-    }
-
+    private void CloseOthers(TabPage keep)
+    { foreach (var page in tabs.TabPages.Cast<TabPage>().Where(x => x != keep).ToArray()) Close(page); }
     public void ReopenClosed()
     {
         if (closedPaths.Count == 0) return;
-        var path = closedPaths[^1];
-        closedPaths.RemoveAt(closedPaths.Count - 1);
-        AddTab(path, select: true);
-        Current.FocusList();
+        var path = closedPaths[^1]; closedPaths.RemoveAt(closedPaths.Count - 1);
+        AddTab(path, true); Current.FocusList();
     }
-
     public void SelectNext(int direction)
     {
-        int n = tabs.TabCount;
-        if (n <= 1) return;
-        tabs.SelectedIndex = ((tabs.SelectedIndex + direction) % n + n) % n;
+        if (tabs.TabCount <= 1) return;
+        tabs.SelectedIndex = (tabs.SelectedIndex + direction + tabs.TabCount) % tabs.TabCount;
         Current.FocusList();
     }
-
-    /// <summary>選択中のタブだけを動かし、裏のタブは休ませる。</summary>
+    private void SaveDisplayed()
+    {
+        if (pane == null || displayed == null) return;
+        displayed.Tag = pane.CaptureSession(); UpdateText(displayed);
+    }
+    public void SetVisiblePane(bool visible)
+    {
+        if (enabled == visible) return;
+        enabled = visible;
+        if (visible) ActivateSelected();
+        else if (pane != null) { SaveDisplayed(); pane.Parent = null; pane.Dispose(); pane = null; displayed = null; }
+    }
     public void ActivateSelected()
     {
-        var cur = tabs.SelectedTab;
-        foreach (TabPage p in tabs.TabPages)
+        if (!enabled || restoring || tabs.SelectedTab == null) return;
+        if (pane == null)
         {
-            var pane = PaneOf(p);
-            pane.SetSuspended(p != cur);
-            pane.SetActive(isActive && p == cur);
+            pane = new FilePane { Dock = DockStyle.Fill };
+            host.Controls.Add(pane); // 以後、タブを切り替えても載せ替えない
+            pane.SetShowHidden(showHidden);
+            pane.OpenInNewTab = p => AddTab(p, false, pane.SortColumn, pane.SortAscending);
+            ConfigurePane?.Invoke(pane);
+            pane.PaneActivated += (s, e) => GroupActivated?.Invoke(this, EventArgs.Empty);
+            pane.PathChanged += (s, e) => { if (displayed != null) { UpdateText(displayed, pane.DisplayPath); CurrentPathChanged?.Invoke(this, EventArgs.Empty); } };
         }
+        if (displayed != tabs.SelectedTab)
+        {
+            SaveDisplayed();
+            displayed = tabs.SelectedTab;
+            pane.RestoreSession(State(displayed));
+            State(displayed).DropData();
+            // 裏タブの一覧キャッシュはペイン全体で8MiBまで。容量を超えた分は表示時に再読込。
+            long budget = 8 * 1024 * 1024;
+            foreach (var page in tabs.TabPages.Cast<TabPage>().Where(p => p != displayed).OrderByDescending(p => State(p).LastUse))
+            {
+                var state = State(page);
+                if (state.EstimatedBytes <= budget) budget -= state.EstimatedBytes;
+                else state.DropData();
+            }
+        }
+        else if (pane.IsPaused) pane.RestoreSession(State(displayed));
+        pane.SetActive(isActive);
+        CurrentPathChanged?.Invoke(this, EventArgs.Empty);
     }
-
-    public void SetActive(bool active)
-    {
-        isActive = active;
-        foreach (TabPage p in tabs.TabPages) PaneOf(p).SetActive(active && p == tabs.SelectedTab);
-    }
-
+    public void SetActive(bool active) { isActive = active; pane?.SetActive(active); }
     public void SetShowHidden(bool value)
     {
+        if (showHidden == value) return;
         showHidden = value;
-        foreach (var pane in Panes) pane.SetShowHidden(value);
+        foreach (TabPage page in tabs.TabPages) State(page).DropData();
+        pane?.SetShowHidden(value);
     }
-
-    private static void UpdateTabText(TabPage page)
+    private static void UpdateText(TabPage page, string? path = null)
     {
-        var path = PaneOf(page).DisplayPath;
-        var name = Path.GetFileName(path.TrimEnd('\\'));
+        path ??= State(page).Path;
+        var name = System.IO.Path.GetFileName(path.TrimEnd('\\'));
         if (name == "") name = path;
-        if (name.Length > 24) name = name[..23] + "…";
-        page.Text = name == "" ? "(新しいタブ)" : name;
+        page.Text = name == "" ? "(新しいタブ)" : name.Length > 24 ? name[..23] + "…" : name;
         page.ToolTipText = path;
     }
-
     private void OnTabsMouseUp(object? sender, MouseEventArgs e)
     {
-        int index = -1;
-        for (int i = 0; i < tabs.TabCount; i++)
-        {
-            if (tabs.GetTabRect(i).Contains(e.Location)) { index = i; break; }
-        }
-        if (index < 0) return;
-        var pane = PaneOf(tabs.TabPages[index]);
-
-        if (e.Button == MouseButtons.Middle)
-        {
-            CloseTab(pane);
-        }
+        var page = tabs.TabPages.Cast<TabPage>().FirstOrDefault(p => tabs.GetTabRect(tabs.TabPages.IndexOf(p)).Contains(e.Location));
+        if (page == null) return;
+        if (e.Button == MouseButtons.Left) pane?.FocusList();
+        else if (e.Button == MouseButtons.Middle) Close(page);
         else if (e.Button == MouseButtons.Right)
         {
+            SaveDisplayed();
+            foreach (ToolStripItem item in tabMenu.Items.Cast<ToolStripItem>().ToArray()) item.Dispose();
             tabMenu.Items.Clear();
-            tabMenu.Items.Add(new ToolStripMenuItem("タブを閉じる", null, (s, a) => CloseTab(pane)) { ShortcutKeyDisplayString = "Ctrl+W", Enabled = tabs.TabCount > 1 });
-            tabMenu.Items.Add(new ToolStripMenuItem("他のタブを閉じる", null, (s, a) => CloseOthers(pane)) { Enabled = tabs.TabCount > 1 });
-            tabMenu.Items.Add(new ToolStripMenuItem("タブを複製", null, (s, a) =>
-                AddTab(pane.DisplayPath, select: true, pane.SortColumn, pane.SortAscending)));
-            tabMenu.Items.Add(new ToolStripSeparator());
-            tabMenu.Items.Add(new ToolStripMenuItem("閉じたタブを開く", null, (s, a) => ReopenClosed())
-                { ShortcutKeyDisplayString = "Ctrl+Shift+T", Enabled = closedPaths.Count > 0 });
+            tabMenu.Items.Add(new ToolStripMenuItem("タブを閉じる", null, (s, a) => Close(page)) { ShortcutKeyDisplayString = ShortcutLabel?.Invoke("CloseTab"), Enabled = tabs.TabCount > 1 });
+            tabMenu.Items.Add("他のタブを閉じる", null, (s, a) => CloseOthers(page));
+            tabMenu.Items.Add("タブを複製", null, (s, a) => { var state = State(page); AddTab(state.Path, true, state.Column, state.Ascending); });
+            tabMenu.Items.Add(new ToolStripMenuItem("閉じたタブを開く", null, (s, a) => ReopenClosed()) { Enabled = closedPaths.Count > 0 });
             tabMenu.Show(tabs, e.Location);
         }
     }
-
-    // ================= 設定の保存・復元 =================
-
-    public List<Settings.PaneState> GetState() =>
-        Panes.Select(p => new Settings.PaneState
-        {
-            Path = p.DisplayPath,
-            SortColumn = p.SortColumn,
-            SortAscending = p.SortAscending,
-        }).ToList();
-
+    public List<Settings.PaneState> GetState()
+    {
+        SaveDisplayed();
+        return tabs.TabPages.Cast<TabPage>().Select(p => new Settings.PaneState { Path = State(p).Path, SortColumn = State(p).Column, SortAscending = State(p).Ascending }).ToList();
+    }
     public void Restore(IEnumerable<Settings.PaneState> states, int selectedIndex, string home)
     {
-        foreach (var s in states)
-            AddTab(string.IsNullOrEmpty(s.Path) ? home : s.Path, select: false, s.SortColumn, s.SortAscending);
-        if (tabs.TabCount == 0) AddTab(home, select: false);
+        restoring = true;
+        foreach (var state in states) AddTab(string.IsNullOrEmpty(state.Path) ? home : state.Path, false, state.SortColumn, state.SortAscending);
+        if (tabs.TabCount == 0) AddTab(home, false);
         tabs.SelectedIndex = Math.Clamp(selectedIndex, 0, tabs.TabCount - 1);
+        restoring = false;
         ActivateSelected();
     }
-
     protected override void Dispose(bool disposing)
     {
-        if (disposing) tabMenu.Dispose();
+        if (disposing) { tabMenu.Dispose(); pane?.Dispose(); }
         base.Dispose(disposing);
+    }
+}
+
+/// <summary>見出し部分だけを表示する TabControl（高さを見出しの高さに合わせる）。</summary>
+internal sealed class HeaderTabControl : TabControl
+{
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); FitHeight(); }
+    protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); FitHeight(); }
+    protected override void OnDpiChangedAfterParent(EventArgs e) { base.OnDpiChangedAfterParent(e); FitHeight(); }
+    protected override void OnControlAdded(ControlEventArgs e) { base.OnControlAdded(e); if (TabCount == 1) FitHeight(); }
+
+    private void FitHeight()
+    {
+        if (!IsHandleCreated) return;
+        // DisplayRectangle.Top = 見出しの下端（ページ領域の開始位置）
+        int height = Math.Max(1, DisplayRectangle.Top);
+        if (Height != height) Height = height;
     }
 }

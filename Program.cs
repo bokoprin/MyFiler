@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace MyFiler;
 
 internal static class Program
@@ -7,10 +9,6 @@ internal static class Program
     {
         // 引数 = 開くフォルダー（既定のファイラーとして呼ばれたとき等）
         var startPath = CleanArg(string.Join(" ", args));
-
-        // 既に起動していれば、そちらにパスを渡して終了
-        bool primary = SingleInstance.TryBecomePrimary();
-        if (!primary && SingleInstance.SendToPrimary(startPath ?? "")) return;
 
         // 想定外のエラーでアプリごと落ちないようにする（内容は error.log に残す）
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
@@ -23,7 +21,23 @@ internal static class Program
         ApplicationConfiguration.Initialize();
         if (SystemFonts.MessageBoxFont is { } font) Application.SetDefaultFont(font);
         Task.Run(ZipSupport.CleanupTemp);
-        Application.Run(new MainForm(startPath, primary));
+        Application.Run(new MainForm(startPath));
+    }
+
+    /// <summary>現在と同じ実行ファイルで、独立したウィンドウを開く。</summary>
+    public static void OpenNewWindow(string path)
+    {
+        try
+        {
+            var executable = Environment.ProcessPath ?? throw new InvalidOperationException("実行ファイルの場所を取得できません。");
+            var start = new ProcessStartInfo(executable) { UseShellExecute = false };
+            // dotnet MyFiler.dll で起動した場合にも対応する。
+            if (Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+                start.ArgumentList.Add(typeof(Program).Assembly.Location);
+            start.ArgumentList.Add(path);
+            using var process = Process.Start(start);
+        }
+        catch (Exception ex) { ReportError(ex); }
     }
 
     /// <summary>

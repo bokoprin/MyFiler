@@ -7,8 +7,8 @@ using static MyFiler.NativeMethods;
 namespace MyFiler;
 
 /// <summary>
-/// ファイル操作。コピー・移動・削除・名前変更は Windows 標準の処理（SHFileOperation）を使うので、
-/// 進捗ダイアログ・上書き確認・ごみ箱・元に戻す(Ctrl+Z はエクスプローラー側)がそのまま効く。
+/// ファイル操作。コピー・移動・削除・名前変更は Windows 標準の処理（IFileOperation）を使うので、
+/// 進捗ダイアログ・上書き確認・ごみ箱を利用し、成功した操作をMyFilerの履歴に記録する。
 /// </summary>
 internal static class FileOps
 {
@@ -89,17 +89,29 @@ internal static class FileOps
 
     private static bool Run(IWin32Window owner, uint func, IReadOnlyList<string> from, string? to, ushort flags)
     {
-        var op = new SHFILEOPSTRUCT
+        bool collision = func == FO_RENAME ? to != null && !PathEquals(from[0], to) && (File.Exists(to) || Directory.Exists(to)) :
+            to != null && from.Any(path => (File.Exists(Path.Combine(to, Path.GetFileName(path))) || Directory.Exists(Path.Combine(to, Path.GetFileName(path)))) &&
+                !(func == FO_COPY && (flags & FOF_RENAMEONCOLLISION) != 0));
+        var completed = new List<ShellFileOperation.Result>();
+        try
         {
-            hwnd = owner.Handle,
-            wFunc = func,
-            // 複数パスは \0 区切り、末尾は \0\0（マーシャラーが最後の \0 を1つ足す）
-            pFrom = string.Join("\0", from) + "\0",
-            pTo = to == null ? null : to + "\0",
-            fFlags = flags,
-        };
-        int r = SHFileOperation(ref op);
-        return r == 0 && !op.fAnyOperationsAborted;
+            uint shellFlags = flags;
+            if (func == FO_DELETE && (flags & FOF_ALLOWUNDO) != 0) shellFlags |= 0x80000; // recycle
+            bool ok = ShellFileOperation.Run(owner.Handle, func, from, to, shellFlags, out completed);
+            return ok;
+        }
+        catch (Exception ex)
+        {
+            Program.Log(ex);
+            MessageBox.Show(owner, "ファイル操作に失敗しました。\n" + ex.Message, "MyFiler");
+            return false;
+        }
+        finally
+        {
+            // キャンセル前に完了した項目も履歴へ残す。
+            if (func == FO_DELETE && (flags & FOF_ALLOWUNDO) == 0 && completed.Count > 0) UndoHistory.Barrier("完全削除");
+            else UndoHistory.Record(func, completed, collision);
+        }
     }
 
     public static void ShowProperties(IWin32Window owner, string path)

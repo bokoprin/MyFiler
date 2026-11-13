@@ -5,6 +5,11 @@ namespace MyFiler;
 /// <summary>Windows API の呼び出し定義をまとめた場所。</summary>
 internal static class NativeMethods
 {
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetFocus();
+    [DllImport("user32.dll")]
+    public static extern int GetDpiForWindow(IntPtr window);
+
     // ---------- アイコン・種類名 ----------
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     public struct SHFILEINFO
@@ -20,6 +25,17 @@ internal static class NativeMethods
     public const uint SHGFI_TYPENAME = 0x400;
     public const uint SHGFI_USEFILEATTRIBUTES = 0x10;
     public const uint SHGFI_SMALLICON = 0x1;
+    public const uint SHGFI_SYSICONINDEX = 0x4000;
+    public const uint ILD_TRANSPARENT = 0x1;
+
+    /// <summary>システムイメージリスト（16 / 32 / 48 ピクセル）の取得。大きいアイコンを縮小して使うため。</summary>
+    [DllImport("shell32.dll")]
+    public static extern int SHGetImageList(int iImageList, ref Guid riid, out IntPtr ppvObj);
+    public static readonly Guid IID_IImageList = new("46EB5926-582E-4017-9FDF-E8998DAA0950");
+
+    /// <summary>イメージリストの画像をアイコンとして取り出す（状態マーク画像の取得用）。</summary>
+    [DllImport("comctl32.dll")]
+    public static extern IntPtr ImageList_GetIcon(IntPtr himl, int i, uint flags);
     public const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
     public const uint FILE_ATTRIBUTE_NORMAL = 0x80;
 

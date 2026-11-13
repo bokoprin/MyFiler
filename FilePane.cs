@@ -18,6 +18,9 @@ internal sealed class FilePane : UserControl
 {
     public event EventHandler? PaneActivated;
     public event EventHandler? PathChanged;
+    public Action<int[]>? ColumnWidthsChanged;
+    private int[] logicalColumnWidths = [300, 130, 150, 90];
+    private bool applyingColumnWidths, columnRestorePending;
 
     /// <summary>もう一方のペイン（1画面表示中は null）。MainForm が設定する。</summary>
     public Func<FilePane?>? GetOtherPane;
@@ -25,6 +28,22 @@ internal sealed class FilePane : UserControl
     public Action<string>? AddFavorite;
     /// <summary>新しいタブで開く。PaneGroup が設定する。</summary>
     public Action<string>? OpenInNewTab;
+    /// <summary>新しいウィンドウで開く。MainForm が設定する。</summary>
+    public Action<string>? OpenInNewWindow;
+    public Action? UndoFileOperation;
+    public Func<Keys, bool>? HandleShortcut;
+    public Func<string, string>? ShortcutLabel;
+
+    private string KeyLabel(string id) => ShortcutLabel?.Invoke(id) ?? Shortcuts.Label(new Settings(), id);
+
+    public void UpdateShortcutHints()
+    {
+        txtFilter.PlaceholderText = "絞り込み (" + KeyLabel("Filter") + ")";
+        tip.SetToolTip(btnBack, "戻る (" + KeyLabel("Back") + ")");
+        tip.SetToolTip(btnForward, "進む (" + KeyLabel("Forward") + ")");
+        tip.SetToolTip(btnUp, "上のフォルダーへ (" + KeyLabel("Up") + ")");
+        tip.SetToolTip(btnRefresh, "最新の情報に更新 (" + KeyLabel("Refresh") + ")");
+    }
 
     private const int ColName = 0, ColModified = 1, ColType = 2, ColSize = 3;
     private static readonly string[] ColumnTitles = { "名前", "更新日時", "種類", "サイズ" };
@@ -78,6 +97,18 @@ internal sealed class FilePane : UserControl
     /// </summary>
     public static bool UseExplorerMenu = true;
 
+    /// <summary>Git・SVN などの状態マーク（アイコンオーバーレイ）を表示する。MainForm が設定する。</summary>
+    public static bool ShowOverlays = true;
+
+    // 状態マーク：名前 → システムイメージリスト上のマーク画像番号（マークなしは -1）。表示中フォルダーの分だけ持つ。
+    private readonly Dictionary<string, int> overlays = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> overlayPending = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> overlayBatch = new();
+    private readonly System.Windows.Forms.Timer overlayTimer = new() { Interval = 3000 };
+    private string overlayFolder = "";
+    private int overlayToken;
+    private bool overlayFlushScheduled;
+
     public FilePane()
     {
         btnBack = NavButton("←", "戻る (Alt+←)", (s, e) => GoBack());
@@ -115,6 +146,16 @@ internal sealed class FilePane : UserControl
             });
         }
 
+        list.UserColumnWidthsChanged += (s, e) =>
+        {
+            if (applyingColumnWidths || !list.ColumnsReady) return;
+            int dpi = NativeMethods.GetDpiForWindow(list.Handle);
+            logicalColumnWidths = list.Columns.Cast<ColumnHeader>()
+                .Select(c => Math.Clamp((int)Math.Round(c.Width * 96d / Math.Max(96, dpi)), 0, 5000)).ToArray();
+            ColumnWidthsChanged?.Invoke((int[])logicalColumnWidths.Clone());
+        };
+        list.HandleCreated += (s, e) => QueueColumnWidthRestore();
+
         lblStatus.Height = Font.Height + LogicalToDeviceUnits(6);
         lblStatus.Padding = new Padding(LogicalToDeviceUnits(4), 0, 0, 0);
 
@@ -145,14 +186,82 @@ internal sealed class FilePane : UserControl
             filterTimer.Stop();
             filterTimer.Start();
         };
-        filterTimer.Tick += (s, e) => { filterTimer.Stop(); ApplyView(); };
+        filterTimer.Tick += (s, e) => { filterTimer.Stop(); BeginApplyView(); };
         txtFilter.KeyDown += OnFilterKeyDown;
 
         reloadTimer.Tick += (s, e) => { reloadTimer.Stop(); Reload(); };
 
+        IconCache.Changed += OnIconsChanged;
+        // 状態マークの確認し直し（MyFiler が前面にあるときだけ。見えている行のみ）
+        overlayTimer.Tick += (s, e) => { if (Form.ActiveForm != null && Form.ActiveForm == FindForm()) RefreshOverlays(); };
+        overlayTimer.Start();
         SetActive(false);
         UpdateButtons();
         UpdateHeaders();
+    }
+
+    private void OnIconsChanged()
+    {
+        if (IsDisposed || !IsHandleCreated) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(OnIconsChanged); } catch (InvalidOperationException) { }
+            return;
+        }
+        rowCache.Clear(); list.Invalidate();
+    }
+
+    public void SetColumnWidths(int[]? widths)
+    {
+        if (widths is { Length: 4 } && widths.All(w => w is >= 0 and <= 5000)) logicalColumnWidths = (int[])widths.Clone();
+        ApplyColumnWidths();
+        QueueColumnWidthRestore();
+    }
+    private void ApplyColumnWidths()
+    {
+        if (!list.IsHandleCreated || IsDisposed) return;
+        int dpi = Math.Max(96, NativeMethods.GetDpiForWindow(list.Handle));
+        applyingColumnWidths = true;
+        try
+        {
+            for (int i = 0; i < list.Columns.Count; i++)
+            {
+                // 同じ幅の再設定でも見出しの描き直しが起きるので、変わるときだけ設定する
+                int width = (int)Math.Round(logicalColumnWidths[i] * dpi / 96d);
+                if (list.Columns[i].Width != width) list.Columns[i].Width = width;
+            }
+        }
+        finally { applyingColumnWidths = false; }
+    }
+    private void QueueColumnWidthRestore()
+    {
+        if (columnRestorePending || !IsHandleCreated || IsDisposed) return;
+        columnRestorePending = true;
+        BeginInvoke(() =>
+        {
+            columnRestorePending = false;
+            if (!IsDisposed) ApplyColumnWidths();
+        });
+    }
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        QueueColumnWidthRestore();
+    }
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        QueueColumnWidthRestore();
+    }
+
+    protected override void OnFontChanged(EventArgs e)
+    {
+        base.OnFontChanged(e);
+        if (lblStatus != null) lblStatus.Height = Font.Height + LogicalToDeviceUnits(6);
+        foreach (var button in new[] { btnBack, btnForward, btnUp, btnRefresh })
+            if (button != null) button.Width = Math.Max(LogicalToDeviceUnits(30), Font.Height + LogicalToDeviceUnits(12));
+        rowCache?.Clear();
+        if (list?.IsHandleCreated == true) list.Invalidate();
     }
 
     private Button NavButton(string text, string tipText, EventHandler onClick)
@@ -174,6 +283,82 @@ internal sealed class FilePane : UserControl
 
     // ================= 外部から呼ぶ操作 =================
 
+    internal sealed class Session
+    {
+        public string Path = "", Filter = "";
+        public string? Zip;
+        public long Bytes, LastUse;
+        public int Column, Top;
+        public bool Ascending = true;
+        public List<FileEntry>? Entries;
+        public string[] Selected = [], Back = [], Forward = [];
+        public long EstimatedBytes => Entries == null ? 0 : Bytes;
+        public void DropData() => Entries = null;
+    }
+    private long entryBytes;
+    private int navigationVersion, viewVersion;
+    private CancellationTokenSource? viewCts;
+    private Task viewTask = Task.CompletedTask;
+    private static readonly SemaphoreSlim workSlots = new(2);
+    private void BeginApplyView(ICollection<string>? names = null) => viewTask = ApplyViewAsync(names);
+    public bool IsPaused => suspended;
+    public bool UndoTextInput()
+    {
+        foreach (var text in new[] { txtAddress, txtFilter })
+            if (text.Focused) { if (text.CanUndo) text.Undo(); return true; }
+        return false;
+    }
+    public Session CaptureSession() => new()
+    {
+        Path = DisplayPath, Filter = txtFilter.Text, Column = SortColumn, Ascending = SortAscending,
+        Top = list.VirtualListSize > 0 ? list.TopItem?.Index ?? 0 : 0,
+        Entries = allEntries, Bytes = entryBytes, Zip = zipFile, LastUse = Environment.TickCount64, Selected = SelectedEntries().Select(x => x.Name).ToArray(),
+        Back = backStack.ToArray(), Forward = forwardStack.ToArray(),
+    };
+    public void Pause()
+    {
+        suspended = true; navigationVersion++; viewVersion++;
+        viewCts?.Cancel();
+        loadCts?.Cancel(); StopWatcher(); filterTimer.Stop(); reloadTimer.Stop();
+    }
+    public void RestoreSession(Session state)
+    {
+        Pause(); suspended = false; pendingStarted = true; pendingPath = state.Path;
+        CurrentPath = state.Entries == null ? "" : state.Path;
+        zipFile = state.Zip;
+        entryBytes = state.Bytes;
+        backStack.Clear(); backStack.AddRange(state.Back);
+        forwardStack.Clear(); forwardStack.AddRange(state.Forward);
+        SortColumn = state.Column; SortAscending = state.Ascending;
+        suppressFilter = true; txtFilter.Text = state.Filter; suppressFilter = false;
+        txtAddress.Text = state.Path;
+        // コピーしてから並べ替えるため、キャッシュ済み一覧を変更しない。
+        allEntries = state.Entries ?? new(); sortDirty = false;
+        ApplyView(state.Selected, state.Top);
+        UpdateHeaders(); UpdateButtons();
+        // 未表示のコントロールでも、非同期の継続をUIメッセージループへ確実に戻す。
+        // 破棄・タブ変更後に残った復元要求は実行しない。
+        _ = Handle;
+        int restoreVersion = navigationVersion;
+        BeginInvoke(() =>
+        {
+            if (!IsDisposed && !suspended && restoreVersion == navigationVersion)
+                _ = RestorePathAsync(state, navigationVersion + 1);
+        });
+    }
+    private async Task RestorePathAsync(Session state, int version)
+    {
+        if (!await OpenPathAsync(state.Path, quiet: true))
+        {
+            if (version == navigationVersion && CurrentPath == "" && !IsDisposed && !suspended)
+                await NavigateAsync(Home, quiet: true);
+            return;
+        }
+        if (version != navigationVersion || IsDisposed) return;
+        suppressFilter = true; txtFilter.Text = state.Filter; suppressFilter = false;
+        await ApplyViewAsync(state.Selected, state.Top);
+    }
+
     public void SetActive(bool active) =>
         activeBar.BackColor = active ? SystemColors.Highlight : SystemColors.Control;
 
@@ -191,7 +376,7 @@ internal sealed class FilePane : UserControl
     public void SetSuspended(bool value)
     {
         suspended = value;
-        if (value) return;
+        if (value) { Pause(); return; }
         if (CurrentPath == "" && pendingPath != null && !pendingStarted)
         {
             pendingStarted = true;
@@ -207,7 +392,8 @@ internal sealed class FilePane : UserControl
     private async Task OpenPendingAsync(string path)
     {
         if (await OpenPathAsync(path, quiet: true)) return;
-        if (CurrentPath == "") await NavigateAsync(Home, quiet: true);
+        // 起動時の読み込みが別の移動でキャンセルされた場合、その移動を邪魔しない。
+        if (CurrentPath == "" && loadCts == null && !IsDisposed) await NavigateAsync(Home, quiet: true);
     }
 
     public void SetSort(int column, bool ascending, bool refresh = false)
@@ -219,18 +405,16 @@ internal sealed class FilePane : UserControl
         if (refresh)
         {
             var sel = SelectedEntries().Select(x => x.Name).ToList();
-            ApplyView(sel);
+            BeginApplyView(sel);
         }
     }
 
     public void FocusList()
     {
         list.Focus();
-        if (list.VirtualListSize > 0 && list.SelectedIndices.Count == 0 && list.FocusedItem == null)
-        {
-            list.SelectedIndices.Add(0);
-            list.Items[0].Focused = true;
-        }
+        if (list.VirtualListSize == 0) return;
+        if (list.SelectedIndices.Count == 0) { list.SelectedIndices.Add(0); list.Items[0].Focused = true; }
+        if (list.FocusedItem == null) list.Items[list.SelectedIndices[0]].Focused = true;
     }
 
     public void Navigate(string path) => _ = NavigateAsync(path);
@@ -245,6 +429,8 @@ internal sealed class FilePane : UserControl
             if (!quiet) ShowError($"パスが正しくありません:\n{path}\n\n{ex.Message}");
             return false;
         }
+        var focusAtStart = NativeMethods.GetFocus();
+        navigationVersion++;
         var prev = CurrentPath;
         bool ok = await LoadAsync(target, selectName == null ? null : new[] { selectName }, -1, quiet);
         if (ok && pushHistory && prev != "" && !FileOps.PathEquals(prev, target))
@@ -254,6 +440,10 @@ internal sealed class FilePane : UserControl
             forwardStack.Clear();
             UpdateButtons();
         }
+        // ツリーやアドレス欄からの明示的な移動は、読込後に一覧でキー操作できるようにする。
+        // 読込中に別の入力欄・ウィンドウへ移った場合や裏タブの復元ではフォーカスを奪わない。
+        if (ok && !quiet && FindForm()?.ContainsFocus == true && NativeMethods.GetFocus() == focusAtStart)
+            FocusList();
         return ok;
     }
 
@@ -288,15 +478,17 @@ internal sealed class FilePane : UserControl
         loadCts?.Cancel();
         var cts = new CancellationTokenSource();
         loadCts = cts;
+        int version = navigationVersion;
         bool hidden = showHidden;
         int sortColumn = SortColumn;
         bool sortAscending = SortAscending;
         lblStatus.Text = "読み込み中...";
 
-        (List<FileEntry> Entries, string? Zip) loaded;
+        (List<FileEntry> Entries, string? Zip, long Bytes) loaded;
         try
         {
-            loaded = await Task.Run(() =>
+            await workSlots.WaitAsync(cts.Token);
+            try { loaded = await Task.Run(() =>
             {
                 List<FileEntry> entries;
                 string? archive = null;
@@ -310,8 +502,8 @@ internal sealed class FilePane : UserControl
                 if (sortColumn != ColType)
                     entries.Sort((a, b) => CompareEntries(a, b, sortColumn, sortAscending));
                 cts.Token.ThrowIfCancellationRequested();
-                return (entries, archive);
-            }, cts.Token);
+                return (entries, archive, entries.Sum(x => 96L + x.Name.Length * 2L));
+            }, cts.Token); } finally { workSlots.Release(); }
         }
         catch (OperationCanceledException) { return false; }
         catch (Exception ex)
@@ -327,12 +519,13 @@ internal sealed class FilePane : UserControl
             if (loadCts == cts) loadCts = null;
             cts.Dispose();
         }
-        if (cts.IsCancellationRequested || IsDisposed) return false;
+        if (cts.IsCancellationRequested || IsDisposed || version != navigationVersion || suspended) return false;
 
         bool changed = !FileOps.PathEquals(CurrentPath, path);
         CurrentPath = path;
         zipFile = loaded.Zip;
         allEntries = loaded.Entries;
+        entryBytes = loaded.Bytes;
         sortDirty = sortColumn == ColType || sortColumn != SortColumn || sortAscending != SortAscending;
         pendingPath = null;
         if (changed)
@@ -344,9 +537,12 @@ internal sealed class FilePane : UserControl
             else StopWatcher();
         }
         txtAddress.Text = path;
-        ApplyView(select, topIndex, scrollToTop: changed);
+        await ApplyViewAsync(select, topIndex, scrollToTop: changed);
+        if (version != navigationVersion || IsDisposed) return false;
+        if (zipFile == null && watcher == null) StartWatcher(path);
         UpdateButtons();
         if (changed) PathChanged?.Invoke(this, EventArgs.Empty);
+        else RefreshOverlays(); // 同じフォルダーの再読み込み（ファイル変更時など）は状態マークも確認し直す
         return true;
     }
 
@@ -402,6 +598,8 @@ internal sealed class FilePane : UserControl
     private void ApplyView(ICollection<string>? selectNames = null, int topIndex = -1, bool scrollToTop = false)
     {
         filterTimer.Stop();
+        viewVersion++;
+        viewCts?.Cancel();
         if (sortDirty)
         {
             allEntries.Sort(Compare);
@@ -418,6 +616,43 @@ internal sealed class FilePane : UserControl
         view = filter.Length == 0 ? allEntries : q.ToList();
         rowCache.Clear();
 
+        PublishView(selectNames, topIndex, scrollToTop);
+    }
+
+    private async Task ApplyViewAsync(ICollection<string>? selectNames = null, int topIndex = -1, bool scrollToTop = false)
+    {
+        filterTimer.Stop();
+        int request = ++viewVersion;
+        var source = allEntries;
+        int column = SortColumn; bool ascending = SortAscending, sort = sortDirty;
+        string filter = txtFilter.Text.Trim();
+        viewCts?.Cancel();
+        using var cancellation = new CancellationTokenSource();
+        viewCts = cancellation;
+        var token = cancellation.Token;
+        try
+        {
+        await workSlots.WaitAsync(token);
+        (List<FileEntry> ordered, List<FileEntry> filtered) result;
+        try { result = await Task.Run(() =>
+        {
+            var ordered = sort ? new List<FileEntry>(source) : source;
+            if (sort) ordered.Sort((a, b) => { token.ThrowIfCancellationRequested(); return CompareEntries(a, b, column, ascending); });
+            var matcher = filter.Length == 0 ? null : BuildMatcher(filter);
+            var filtered = matcher == null ? ordered : ordered.Where(x => { token.ThrowIfCancellationRequested(); return matcher(x.Name); }).ToList();
+            return (ordered, filtered);
+        }, token); } finally { workSlots.Release(); }
+        if (IsDisposed || suspended || request != viewVersion || source != allEntries) return;
+        allEntries = result.ordered; view = result.filtered; sortDirty = false; rowCache.Clear();
+        PublishView(selectNames, topIndex, scrollToTop);
+        }
+        catch (Exception) when (token.IsCancellationRequested) { }
+        catch (Exception ex) { Program.Log(ex); if (!IsDisposed && request == viewVersion) lblStatus.Text = "表示の更新に失敗しました。F5で再読み込みできます。"; }
+        finally { if (viewCts == cancellation) viewCts = null; }
+    }
+
+    private void PublishView(ICollection<string>? selectNames, int topIndex, bool scrollToTop)
+    {
         list.BeginUpdate();
         try
         {
@@ -437,6 +672,12 @@ internal sealed class FilePane : UserControl
             }
             if (view.Count > 0)
             {
+                if (first < 0)
+                {
+                    first = 0;
+                    list.SelectedIndices.Add(0);
+                    list.Items[0].Focused = true;
+                }
                 if (topIndex >= 0 && topIndex < view.Count) list.TopItem = list.Items[topIndex];
                 else if (first >= 0) list.EnsureVisible(first);
                 else if (scrollToTop) list.EnsureVisible(0);
@@ -487,7 +728,11 @@ internal sealed class FilePane : UserControl
     private void UpdateHeaders()
     {
         for (int i = 0; i < list.Columns.Count; i++)
-            list.Columns[i].Text = ColumnTitles[i] + (i == SortColumn ? (SortAscending ? " ▲" : " ▼") : "");
+        {
+            // 見出しの書き換えは列情報ごと更新され描き直しが起きるので、文字が変わる列だけ書き換える
+            var text = ColumnTitles[i] + (i == SortColumn ? (SortAscending ? " ▲" : " ▼") : "");
+            if (list.Columns[i].Text != text) list.Columns[i].Text = text;
+        }
     }
 
     private void OnRetrieveVirtualItem(object? sender, RetrieveVirtualItemEventArgs e)
@@ -498,12 +743,13 @@ internal sealed class FilePane : UserControl
             return;
         }
         var f = view[e.ItemIndex];
+        int overlay = OverlayFor(f);
         if (rowCache.TryGetValue(e.ItemIndex, out var cached))
         {
             e.Item = cached;
             return;
         }
-        var item = new ListViewItem(f.Name, IconCache.ForEntry(f));
+        var item = new ListViewItem(f.Name, IconCache.WithOverlay(IconCache.ForEntry(f), overlay));
         item.SubItems.Add(f.Modified.ToString("yyyy/MM/dd HH:mm"));
         item.SubItems.Add(IconCache.TypeName(f));
         item.SubItems.Add(f.IsDir ? "" : $"{(f.Size + 1023) / 1024:N0} KB");
@@ -512,6 +758,108 @@ internal sealed class FilePane : UserControl
         // 再描画による行・文字列の再生成を減らし、巨大一覧でも保持数は固定上限。
         if (rowCache.Count >= 256) rowCache.Clear();
         rowCache[e.ItemIndex] = item;
+    }
+
+    // ================= 状態マーク（Git・SVN 等のアイコンオーバーレイ） =================
+
+    /// <summary>描画する行の状態マーク。まだ分からなければ問い合わせを予約して -1（マークなし）を返す。</summary>
+    private int OverlayFor(FileEntry f)
+    {
+        if (!ShowOverlays || zipFile != null || CurrentPath == "") return -1;
+        if (!FileOps.PathEquals(overlayFolder, CurrentPath)) ResetOverlays();
+        if (overlays.TryGetValue(f.Name, out var icon)) return icon;
+        QueueOverlay(f.Name);
+        return -1;
+    }
+
+    private void ResetOverlays()
+    {
+        overlayToken++;
+        overlays.Clear();
+        overlayPending.Clear();
+        overlayBatch.Clear();
+        overlayFolder = CurrentPath;
+    }
+
+    private void QueueOverlay(string name)
+    {
+        if (!overlayPending.Add(name)) return;
+        overlayBatch.Add(name);
+        if (overlayFlushScheduled || !IsHandleCreated) return;
+        overlayFlushScheduled = true;
+        // 1回の描画で必要になった行をまとめて問い合わせる
+        BeginInvoke(FlushOverlays);
+    }
+
+    private void FlushOverlays()
+    {
+        overlayFlushScheduled = false;
+        if (overlayBatch.Count == 0) return;
+        var names = overlayBatch.ToArray();
+        overlayBatch.Clear();
+        if (!ShowOverlays || zipFile != null || CurrentPath == "" || suspended || IsDisposed)
+        {
+            foreach (var n in names) overlayPending.Remove(n);
+            return;
+        }
+        int token = overlayToken;
+        OverlayService.Query(overlayFolder, names,
+            () => Volatile.Read(ref overlayToken) == token && !IsDisposed,
+            results =>
+            {
+                if (IsDisposed || !IsHandleCreated) return;
+                try { BeginInvoke(() => ApplyOverlays(token, names, results)); }
+                catch (InvalidOperationException) { /* 終了中 */ }
+            });
+    }
+
+    private void ApplyOverlays(int token, string[] names, List<(string Name, int Icon)>? results)
+    {
+        if (token != overlayToken || IsDisposed) return;
+        foreach (var n in names) overlayPending.Remove(n);
+        if (results == null) return; // 処理されなかった分は、次に描画されたときに問い合わせ直す
+        bool changed = false;
+        foreach (var (name, icon) in results)
+        {
+            bool known = overlays.TryGetValue(name, out var old);
+            if (known && old == icon) continue;
+            overlays[name] = icon;
+            if (known || icon > 0) changed = true;
+        }
+        // 見た目が変わった行があるときだけ描き直す
+        if (changed)
+        {
+            rowCache.Clear();
+            list.Invalidate();
+        }
+    }
+
+    /// <summary>見えている行の状態マークを確認し直す（コミット後などの変化を反映）。</summary>
+    public void RefreshOverlays()
+    {
+        if (!ShowOverlays || suspended || zipFile != null || CurrentPath == "" || view.Count == 0 || !IsHandleCreated || !Visible) return;
+        if (!FileOps.PathEquals(overlayFolder, CurrentPath))
+        {
+            ResetOverlays();
+            list.Invalidate();
+            return;
+        }
+        try
+        {
+            int top = Math.Clamp(list.TopItem?.Index ?? 0, 0, view.Count - 1);
+            int rowHeight = Math.Max(1, list.GetItemRect(top).Height);
+            int end = Math.Min(view.Count, top + list.ClientSize.Height / rowHeight + 2);
+            for (int i = top; i < end; i++) QueueOverlay(view[i].Name);
+        }
+        catch (Exception ex) { Program.Log(ex); }
+    }
+
+    /// <summary>表示メニューで状態マークのオン・オフを切り替えたとき。</summary>
+    public void OnOverlaySettingChanged()
+    {
+        ResetOverlays();
+        rowCache.Clear();
+        list.Invalidate();
     }
 
     /// <summary>キー入力で名前の先頭一致へジャンプ。</summary>
@@ -656,13 +1004,13 @@ internal sealed class FilePane : UserControl
         {
             e.SuppressKeyPress = true;
             txtFilter.Text = "";
-            ApplyView();
+            if (allEntries.Count <= 2048) ApplyView(); else BeginApplyView();
             FocusList();
         }
         else if (e.KeyCode is Keys.Enter or Keys.Down)
         {
             e.SuppressKeyPress = true;
-            if (filterTimer.Enabled) ApplyView();
+            if (filterTimer.Enabled) { if (allEntries.Count <= 2048) ApplyView(); else BeginApplyView(); }
             FocusList();
         }
     }
@@ -815,6 +1163,7 @@ internal sealed class FilePane : UserControl
             var path = Path.Combine(CurrentPath, name);
             if (Directory.Exists(path)) { ShowError("同じ名前のフォルダーが既にあります。"); return; }
             Directory.CreateDirectory(path);
+            UndoHistory.RecordCreatedFolder(path);
             ReloadAndSelect(new List<string> { name });
         }
         catch (Exception ex) { ShowError($"フォルダーを作成できませんでした。\n\n{ex.Message}"); }
@@ -832,6 +1181,7 @@ internal sealed class FilePane : UserControl
         try
         {
             await Task.Run(() => ZipSupport.ExtractAll(zip.FullPath, dest));
+            UndoHistory.RecordCreatedFolder(dest);
             ReloadAndSelect(new List<string> { Path.GetFileName(dest) });
         }
         catch (Exception ex)
@@ -949,6 +1299,11 @@ internal sealed class FilePane : UserControl
         bool Enterable(FileEntry e) => e.IsDir || ZipSupport.IsZip(e.Name);
         switch (verb.ToLowerInvariant())
         {
+            case "copy": CopySelected(false); return true;
+            case "cut": CopySelected(true); return true;
+            case "paste": Paste(); return true;
+            case "delete": DeleteSelected((ModifierKeys & Keys.Shift) != 0); return true;
+            case "undo": UndoFileOperation?.Invoke(); return true;
             case "rename":
                 RenameSelected();
                 return true;
@@ -968,8 +1323,12 @@ internal sealed class FilePane : UserControl
                 }
                 return false;
             case "opennewwindow":
-            case "opennewtab":
             case "opennewprocess":
+                var windows = sel.Where(Enterable).ToList();
+                if (windows.Count == 0) return false;
+                foreach (var e in windows) OpenInNewWindow?.Invoke(e.FullPath);
+                return true;
+            case "opennewtab":
                 var targets = sel.Where(Enterable).ToList();
                 if (targets.Count == 0) return false;
                 foreach (var e in targets) OpenInNewTab?.Invoke(e.FullPath);
@@ -982,18 +1341,21 @@ internal sealed class FilePane : UserControl
     /// <summary>標準メニューの末尾に付ける「MyFiler」サブメニューの中身。</summary>
     private List<ShellContextMenu.MenuExtra> BuildMyFilerExtras(List<FileEntry> sel)
     {
-        var x = new List<ShellContextMenu.MenuExtra>();
+        var x = new List<ShellContextMenu.MenuExtra>
+        { new(UndoHistory.Description + "\t" + KeyLabel("Undo"), () => UndoFileOperation?.Invoke(), UndoHistory.CanUndo) };
         var other = GetOtherPane?.Invoke();
         var single = sel.Count == 1 ? sel[0] : null;
         if (single != null && (single.IsDir || ZipSupport.IsZip(single.Name)))
         {
             x.Add(new("新しいタブで開く", () => OpenInNewTab?.Invoke(single.FullPath)));
+            x.Add(new("新しいウィンドウで開く", () => OpenInNewWindow?.Invoke(single.FullPath)));
             if (other != null) x.Add(new("もう一方のペインで開く", () => other.Navigate(single.FullPath)));
         }
         if (sel.Count == 0)
         {
             var here = CurrentPath;
             x.Add(new("このフォルダーを新しいタブで開く", () => OpenInNewTab?.Invoke(here)));
+            x.Add(new("新しいウィンドウで開く", () => OpenInNewWindow?.Invoke(here)));
             if (other != null) x.Add(new("このフォルダーをもう一方のペインで開く", () => other.Navigate(here)));
         }
         if (sel.Count > 0 && other != null && !other.InZip)
@@ -1004,13 +1366,13 @@ internal sealed class FilePane : UserControl
         if (single != null && ZipSupport.IsZip(single.Name))
             x.Add(new("フォルダーに展開", () => ExtractZipToFolder(single)));
         if (x.Count > 0) x.Add(ShellContextMenu.MenuExtra.Separator);
-        x.Add(new("パスをコピー\tCtrl+Shift+C", CopyPaths));
+        x.Add(new("パスをコピー\t" + KeyLabel("CopyPaths"), CopyPaths));
         var favTarget = single is { IsDir: true } ? single.FullPath : CurrentPath;
         x.Add(new("お気に入りに追加", () => AddFavorite?.Invoke(favTarget)));
         if (sel.Count == 0)
         {
-            x.Add(new("新しいフォルダー（名前を付けて作成）\tCtrl+Shift+N", NewFolder));
-            x.Add(new("最新の情報に更新\tF5", Reload));
+            x.Add(new("新しいフォルダー（名前を付けて作成）\t" + KeyLabel("NewFolder"), NewFolder));
+            x.Add(new("最新の情報に更新\t" + KeyLabel("Refresh"), Reload));
         }
         return x;
     }
@@ -1042,6 +1404,7 @@ internal sealed class FilePane : UserControl
             if (canEnter)
             {
                 Add("新しいタブで開く", () => OpenInNewTab?.Invoke(single!.FullPath), "中クリック");
+                Add("新しいウィンドウで開く", () => OpenInNewWindow?.Invoke(single!.FullPath));
                 if (other != null) Add("もう一方のペインで開く", () => other.Navigate(single!.FullPath));
             }
             if (!zip && single != null && ZipSupport.IsZip(single.Name))
@@ -1050,10 +1413,11 @@ internal sealed class FilePane : UserControl
                 Add("関連付けられたアプリで開く", () => FileOps.Open(Owner, single.FullPath));
             }
             menu.Items.Add(new ToolStripSeparator());
-            if (!zip) Add("切り取り", () => CopySelected(true), "Ctrl+X");
-            Add("コピー", () => CopySelected(false), "Ctrl+C");
+            if (!zip) Add("切り取り", () => CopySelected(true), KeyLabel("Cut"));
+            Add("コピー", () => CopySelected(false), KeyLabel("Copy"));
         }
-        if (!zip) Add("貼り付け", Paste, "Ctrl+V").Enabled = canPaste;
+        if (!has) Add("新しいウィンドウで開く", () => OpenInNewWindow?.Invoke(CurrentPath));
+        if (!zip) Add("貼り付け", Paste, KeyLabel("Paste")).Enabled = canPaste;
         if (has && other != null && !other.InZip)
         {
             menu.Items.Add(new ToolStripSeparator());
@@ -1063,14 +1427,14 @@ internal sealed class FilePane : UserControl
         if (has && !zip)
         {
             menu.Items.Add(new ToolStripSeparator());
-            Add("削除（ごみ箱へ）", () => DeleteSelected(false), "Delete");
-            Add("名前の変更", RenameSelected, "F2").Enabled = sel.Count == 1;
+            Add("削除（ごみ箱へ）", () => DeleteSelected(false), KeyLabel("Delete"));
+            Add("名前の変更", RenameSelected, KeyLabel("Rename")).Enabled = sel.Count == 1;
         }
         menu.Items.Add(new ToolStripSeparator());
-        Add("パスをコピー", CopyPaths, "Ctrl+Shift+C");
+        Add("パスをコピー", CopyPaths, KeyLabel("CopyPaths"));
         if (!zip)
         {
-            Add("新しいフォルダー", NewFolder, "Ctrl+Shift+N");
+            Add("新しいフォルダー", NewFolder, KeyLabel("NewFolder"));
             Add("ここでターミナルを開く", () => { if (CurrentPath != "") FileOps.OpenTerminal(CurrentPath); });
             var favTarget = single is { IsDir: true } ? single.FullPath : CurrentPath;
             Add("お気に入りに追加", () => AddFavorite?.Invoke(favTarget));
@@ -1081,7 +1445,7 @@ internal sealed class FilePane : UserControl
             var pos = Cursor.Position;
             Add("Windows のメニュー...（Shift+右クリック）", () => BeginInvoke(() => ShowExplorerMenu(pos, extended: false)));
         }
-        Add(zip ? "プロパティ（ZIP ファイル）" : "プロパティ", ShowProperties, "Alt+Enter");
+        Add(zip ? "プロパティ（ZIP ファイル）" : "プロパティ", ShowProperties, KeyLabel("Properties"));
         e.Cancel = false;
 
         ToolStripMenuItem Add(string text, Action action, string? keys = null)
@@ -1233,41 +1597,44 @@ internal sealed class FilePane : UserControl
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
-        switch (keyData)
-        {
-            case Keys.Alt | Keys.Left: GoBack(); return true;
-            case Keys.Alt | Keys.Right: GoForward(); return true;
-            case Keys.Alt | Keys.Up: GoUp(); return true;
-            case Keys.F5: Reload(); return true;
-            case Keys.Control | Keys.L:
-            case Keys.Alt | Keys.D:
-            case Keys.F4: FocusAddress(); return true;
-            case Keys.Control | Keys.F: txtFilter.Focus(); txtFilter.SelectAll(); return true;
-        }
-        if (list.Focused)
-        {
-            switch (keyData)
-            {
-                case Keys.Back: GoUp(); return true;
-                case Keys.F2: RenameSelected(); return true;
-                case Keys.Delete: DeleteSelected(false); return true;
-                case Keys.Shift | Keys.Delete: DeleteSelected(true); return true;
-                case Keys.Control | Keys.C: CopySelected(false); return true;
-                case Keys.Control | Keys.X: CopySelected(true); return true;
-                case Keys.Control | Keys.V: Paste(); return true;
-                case Keys.Control | Keys.A: SelectAll(); return true;
-                case Keys.Control | Keys.Shift | Keys.N: NewFolder(); return true;
-                case Keys.Control | Keys.Shift | Keys.C: CopyPaths(); return true;
-                case Keys.Alt | Keys.Enter: ShowProperties(); return true;
-            }
-        }
+        if (HandleShortcut?.Invoke(keyData) == true) return true;
         return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    public bool ExecuteShortcut(string id)
+    {
+        switch (id)
+        {
+            case "Back": GoBack(); break;
+            case "Forward": GoForward(); break;
+            case "Up": case "UpList": GoUp(); break;
+            case "Refresh": Reload(); break;
+            case "Address": case "AddressAlt": case "AddressF4": FocusAddress(); break;
+            case "Filter": txtFilter.Focus(); txtFilter.SelectAll(); break;
+            case "Rename": RenameSelected(); break;
+            case "Delete": DeleteSelected(false); break;
+            case "DeletePermanently": DeleteSelected(true); break;
+            case "Copy": CopySelected(false); break;
+            case "Cut": CopySelected(true); break;
+            case "Paste": Paste(); break;
+            case "SelectAll": SelectAll(); break;
+            case "NewFolder": NewFolder(); break;
+            case "CopyPaths": CopyPaths(); break;
+            case "Properties": ShowProperties(); break;
+            default: return false;
+        }
+        return true;
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
+            IconCache.Changed -= OnIconsChanged;
+            overlayTimer.Dispose();
+            overlayToken++;
+            navigationVersion++; viewVersion++;
+            viewCts?.Cancel();
             loadCts?.Cancel();
             watcher?.Dispose();
             reloadTimer.Dispose();
@@ -1283,6 +1650,8 @@ internal sealed class FilePane : UserControl
 /// <summary>ちらつき防止＋エクスプローラー風の見た目の ListView。</summary>
 internal sealed class FileListView : ListView
 {
+    internal bool ColumnsReady { get; private set; }
+    internal event EventHandler? UserColumnWidthsChanged;
     /// <summary>右クリック・メニューキー・Shift+F10。引数は (画面座標, キーボード操作か)。</summary>
     public event Action<Point, bool>? ContextMenuRequested;
 
@@ -1300,13 +1669,29 @@ internal sealed class FileListView : ListView
             ContextMenuRequested(pt, keyboard);
             return;
         }
+        // HDN_ENDTRACK / HDN_DIVIDERDBLCLICK (ANSI / Unicode)。自動DPI補正の幅変更は保存しない。
+        bool resized = m.Msg == 0x4e && m.LParam != IntPtr.Zero &&
+            System.Runtime.InteropServices.Marshal.PtrToStructure<HeaderNotify>(m.LParam).Code is -307 or -327 or -305 or -325;
         base.WndProc(ref m);
+        if (resized) UserColumnWidthsChanged?.Invoke(this, EventArgs.Empty);
     }
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct HeaderNotify { public IntPtr From, Id; public int Code; }
 
     protected override void OnHandleCreated(EventArgs e)
     {
+        if (Thread.CurrentThread.GetApartmentState() != ApartmentState.STA)
+        {
+            throw new InvalidOperationException("一覧をUIスレッド以外で生成しようとしました。");
+        }
         base.OnHandleCreated(e);
         NativeMethods.SetWindowTheme(Handle, "Explorer", null);
+        ColumnsReady = true;
+    }
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        ColumnsReady = false;
+        base.OnHandleDestroyed(e);
     }
 }
 

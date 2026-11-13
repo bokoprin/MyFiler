@@ -5,9 +5,15 @@ namespace MyFiler;
 /// <summary>メイン画面：左にフォルダーツリー、右に2つのタブ付きファイル一覧。</summary>
 internal sealed class MainForm : Form
 {
-    private readonly Settings settings = Settings.Load();
+    private readonly Settings settings;
+    private readonly Action<bool, bool, bool> persistSettings;
+    private bool columnWidthsDirty, zoomDirty;
     private readonly string? startupPath;
-    private readonly bool isPrimary;
+    private readonly System.Windows.Forms.Timer appearanceSaveTimer = new() { Interval = 250 };
+    private readonly Font zoomBaseFont;
+    private Font? zoomFont;
+    private ZoomInputRouter? zoomInput;
+    private ToolStripMenuItem zoomValue = null!;
     private readonly MenuStrip menuStrip = new();
     private readonly SplitContainer mainSplit = new() { Dock = DockStyle.Fill, FixedPanel = FixedPanel.Panel1 };
     private readonly SplitContainer paneSplit = new() { Dock = DockStyle.Fill };
@@ -22,56 +28,35 @@ internal sealed class MainForm : Form
     private readonly TreeNode favRoot = new("お気に入り");
     private PaneGroup activeGroup;
     private ToolStripMenuItem miDual = null!, miHorizontal = null!, miHidden = null!, miTree = null!, miFavorites = null!;
-    private ToolStripMenuItem miExplorerMenu = null!;
+    private ToolStripMenuItem miExplorerMenu = null!, miOverlays = null!;
     private static readonly object DummyTag = new();
 
     private static string Home => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     private FilePane ActivePane => activeGroup.Current;
 
-    private const string HelpText =
-        "【移動】\n" +
-        "  Enter / ダブルクリック … 開く（ZIP は中を開く）\n" +
-        "  Backspace / Alt+↑ … 上のフォルダー\n" +
-        "  Alt+← / Alt+→ / マウスの戻る・進む … 戻る・進む\n" +
-        "  Ctrl+L / Alt+D / F4 … アドレスバー\n" +
-        "  Ctrl+F … 絞り込み（* ? 使用可、スペース区切りで AND）\n" +
-        "  Tab … もう一方のペインへ\n" +
-        "  文字キー … その文字で始まる項目へジャンプ\n\n" +
-        "【タブ】\n" +
-        "  Ctrl+T … 新しいタブ    Ctrl+W / タブを中クリック … タブを閉じる\n" +
-        "  Ctrl+Tab / Ctrl+Shift+Tab … 次 / 前のタブ\n" +
-        "  Ctrl+Shift+T … 閉じたタブを開く\n" +
-        "  フォルダーを中クリック … 新しいタブで開く\n\n" +
-        "【ファイル操作】\n" +
-        "  Ctrl+C / Ctrl+X / Ctrl+V … コピー / 切り取り / 貼り付け\n" +
-        "  Delete … ごみ箱へ    Shift+Delete … 完全に削除\n" +
-        "  F2 … 名前の変更    Ctrl+Shift+N … 新しいフォルダー\n" +
-        "  Ctrl+A … すべて選択    Ctrl+Shift+C … パスをコピー\n" +
-        "  Alt+Enter … プロパティ\n" +
-        "  ドラッグ＆ドロップ … 同じドライブは移動、別ドライブはコピー\n" +
-        "                       （Ctrl でコピー、Shift で移動）\n\n" +
-        "【ZIP】\n" +
-        "  ZIP の中は読み取り専用。コピー・ドラッグ・もう一方のペインへ展開ができる\n" +
-        "  ZIP を右クリック →「フォルダーに展開」で丸ごと展開\n\n" +
-        "【表示】\n" +
-        "  F5 … 最新の情報に更新    Ctrl+H … 隠しファイル表示\n" +
-        "  Ctrl+D … お気に入りに追加\n\n" +
-        "【右クリックメニュー】\n" +
-        "  エクスプローラーと同じメニュー（Shift+右クリックで拡張メニュー）\n" +
-        "  MyFiler 独自の項目は、メニュー末尾の「MyFiler」の中\n" +
-        "  表示 →「エクスプローラーと同じ右クリックメニュー」をオフにすると軽い独自メニューになる\n" +
-        "  （ZIP の中では常に独自メニュー）";
-
-    public MainForm(string? startupPath, bool isPrimary)
+    private void ShowHelp()
     {
+        var lines = Shortcuts.All.Select(x => $"{Shortcuts.Label(settings, x.Id), -22} {x.Name}{(x.ListOnly ? "（一覧上）" : "")}");
+        MessageBox.Show(this, string.Join("\n", lines) +
+            "\n\nEnter / ダブルクリック：開く\nフォルダーを中クリック：新しいタブ\nタブを中クリック：閉じる\n\nキーの変更：オプション → ショートカットキーの設定", "キー操作一覧");
+    }
+
+    public MainForm(string? startupPath, Action<Settings, bool, bool, bool>? saveSettings = null, Settings? initialSettings = null)
+    {
+        settings = initialSettings ?? Settings.Load();
         this.startupPath = startupPath;
-        this.isPrimary = isPrimary;
+        persistSettings = saveSettings == null
+            ? (shortcuts, columns, zoom) => settings.Save(shortcuts, columns, zoom)
+            : (shortcuts, columns, zoom) => saveSettings(settings, shortcuts, columns, zoom);
+        zoomBaseFont = Font;
+        AutoScaleMode = AutoScaleMode.Dpi;
         Text = "MyFiler";
         try { Icon = Icon.ExtractAssociatedIcon(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe")); }
         catch { /* アイコンが取れなくても問題なし */ }
         Size = LogicalToDeviceUnits(new Size(1200, 750));
         activeGroup = group1;
 
+        appearanceSaveTimer.Tick += (s, e) => FlushAppearance();
         BuildMenu();
         tree.ImageList = IconCache.Images;
         tree.ContextMenuStrip = treeMenu;
@@ -97,8 +82,15 @@ internal sealed class MainForm : Form
             var group = g;
             group.ConfigurePane = pane =>
             {
+                pane.SetColumnWidths(settings.ListColumnWidths);
+                pane.ColumnWidthsChanged = RememberColumnWidths;
                 pane.GetOtherPane = () => OtherPane(pane);
                 pane.AddFavorite = AddFavorite;
+                pane.OpenInNewWindow = OpenFolderWindow;
+                pane.UndoFileOperation = UndoFileOperation;
+                pane.HandleShortcut = TryShortcut;
+                pane.ShortcutLabel = id => Shortcuts.Label(settings, id);
+                pane.UpdateShortcutHints();
             };
             group.GroupActivated += (s, e) => SetActiveGroup(group);
             group.CurrentPathChanged += (s, e) =>
@@ -119,6 +111,26 @@ internal sealed class MainForm : Form
             }
         }
         if (settings.Maximized) WindowState = FormWindowState.Maximized;
+        ApplyContentZoom(settings.ContentZoomPercent);
+        zoomInput = new ZoomInputRouter(this, TryShortcut, () => settings.ContentZoomPercent, ApplyContentZoom, key => Shortcuts.All.Any(x =>
+            Shortcuts.KeysFor(settings, x).Contains(key) && (!x.ListOnly || activeGroup.Panes.Any(p => p.ListFocused))));
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        RestoreAppearanceAfterDpi();
+    }
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        if (IsHandleCreated) BeginInvoke(() => { if (!IsDisposed) RestoreAppearanceAfterDpi(); });
+    }
+    private void RestoreAppearanceAfterDpi()
+    {
+        // WinForms の初回DPI補正は Font も拡大する。ポイント単位の保存倍率を補正完了後に戻す。
+        ApplyContentZoomCore(settings.ContentZoomPercent, true);
+        foreach (var pane in group1.Panes.Concat(group2.Panes)) pane.SetColumnWidths(settings.ListColumnWidths);
     }
 
     protected override async void OnLoad(EventArgs e)
@@ -130,45 +142,34 @@ internal sealed class MainForm : Form
         miHidden.Checked = settings.ShowHidden;
         miExplorerMenu.Checked = settings.ExplorerContextMenu;
         FilePane.UseExplorerMenu = settings.ExplorerContextMenu;
+        miOverlays.Checked = settings.ShowOverlays;
+        FilePane.ShowOverlays = settings.ShowOverlays;
         SetHorizontal(settings.Horizontal);
         SetDual(settings.DualPane);
         BuildTree();
 
+        group1.ShortcutLabel = group2.ShortcutLabel = id => Shortcuts.Label(settings, id);
         group1.SetShowHidden(settings.ShowHidden);
         group2.SetShowHidden(settings.ShowHidden);
         // タブの復元（表に出ているタブだけ読み込む）
-        group1.Restore(settings.Tabs1 ?? Legacy(settings.Pane1), settings.TabIndex1, Home);
+        // パス指定での起動は、そのフォルダーを最初のタブに表示する。
+        // パス指定がない起動では、これまでどおり前回のタブを復元する。
+        group1.Restore(startupPath == null ? settings.Tabs1 ?? Legacy(settings.Pane1) : new() { new Settings.PaneState { Path = startupPath } },
+            startupPath == null ? settings.TabIndex1 : 0, Home);
         group2.Restore(settings.Tabs2 ?? Legacy(settings.Pane2), settings.TabIndex2, Home);
         SetActiveGroup(group1);
+        // 一覧を作った直後は、DPI 補正が拡大済みの文字にさらに掛かっていることがある。
+        // 画面に表示する前に直しておく（表示後に作り直すと、その間ちらつき・待ちが見える）。
+        // ここで直せば OnShown の再適用は「変化なし」でほぼ時間がかからない。
+        RestoreAppearanceAfterDpi();
         group1.Current.FocusList();
 
-        if (startupPath != null) await OpenExternalAsync(startupPath);
+        await Task.CompletedTask;
 
         static List<Settings.PaneState> Legacy(Settings.PaneState? p) => p == null ? new() : new() { p };
     }
 
-    protected override void OnShown(EventArgs e)
-    {
-        base.OnShown(e);
-        // 2つ目以降の起動から送られてくるフォルダーを受け取る
-        if (isPrimary)
-        {
-            SingleInstance.StartServer(path =>
-            {
-                try { BeginInvoke(() => OpenFromOtherInstance(path)); }
-                catch (InvalidOperationException) { /* 終了中 */ }
-            });
-        }
-    }
-
-    private async void OpenFromOtherInstance(string path)
-    {
-        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-        Activate();
-        if (!string.IsNullOrWhiteSpace(path)) await OpenExternalAsync(path);
-    }
-
-    /// <summary>外部（フォルダーのダブルクリック等）から渡されたパスを新しいタブで開く。</summary>
+    /// <summary>起動時に指定されたパスを、このウィンドウの最初のタブで開く。</summary>
     private async Task OpenExternalAsync(string raw)
     {
         var path = Program.CleanArg(raw);
@@ -185,14 +186,14 @@ internal sealed class MainForm : Form
             ActivePane.FocusList();
             return;
         }
-        var pane = activeGroup.AddTab(null, select: true);
+        var pane = ActivePane;
         if (await pane.OpenPathAsync(path)) pane.FocusList();
-        else activeGroup.CloseTab(pane);
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         base.OnFormClosing(e);
+        FlushAppearance();
         var r = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
         settings.WindowBounds = new[] { r.X, r.Y, r.Width, r.Height };
         settings.Maximized = WindowState == FormWindowState.Maximized;
@@ -208,7 +209,20 @@ internal sealed class MainForm : Form
         settings.TabIndex2 = group2.SelectedIndex;
         settings.Pane1 = null;
         settings.Pane2 = null;
-        settings.Save();
+        persistSettings(false, false, false);
+    }
+
+    protected override void OnDeactivate(EventArgs e)
+    {
+        base.OnDeactivate(e);
+        if (!Disposing && !IsDisposed) FlushAppearance();
+    }
+
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+        // 他のアプリ（TortoiseGit のコミット画面など）から戻ってきたら、状態マークを確認し直す
+        foreach (var pane in group1.Panes.Concat(group2.Panes)) pane.RefreshOverlays();
     }
 
     protected override void WndProc(ref Message m)
@@ -220,30 +234,145 @@ internal sealed class MainForm : Form
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
-        switch (keyData)
+        if (TryShortcut(keyData)) return true;
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    private bool TryShortcut(Keys keyData)
+    {
+        var item = Shortcuts.All.FirstOrDefault(x => Shortcuts.KeysFor(settings, x).Contains(keyData));
+        if (item == null || (item.ListOnly && !ActivePane.ListFocused)) return false;
+        switch (item.Id)
         {
-            case Keys.Tab when miDual.Checked && ActivePane.ListFocused:
+            case "ZoomIn": ApplyContentZoom(settings.ContentZoomPercent + 10); break;
+            case "ZoomOut": ApplyContentZoom(settings.ContentZoomPercent - 10); break;
+            case "ZoomReset": ApplyContentZoom(100); break;
+            case "Undo": UndoFileOperation(); break;
+            case "NewWindow": OpenNewWindow(); break;
+            case "NewTab": activeGroup.DuplicateCurrent(Home); break;
+            case "CloseTab": activeGroup.CloseTab(ActivePane); break;
+            case "NextTab": activeGroup.SelectNext(1); break;
+            case "PreviousTab": activeGroup.SelectNext(-1); break;
+            case "ReopenTab": activeGroup.ReopenClosed(); break;
+            case "OtherPane":
+                if (!miDual.Checked) return false;
                 var other = activeGroup == group1 ? group2 : group1;
                 SetActiveGroup(other);
                 other.Current.FocusList();
-                return true;
-            case Keys.Control | Keys.T:
-                activeGroup.DuplicateCurrent(Home);
-                return true;
-            case Keys.Control | Keys.W:
-                activeGroup.CloseTab(ActivePane);
-                return true;
-            case Keys.Control | Keys.Tab:
-                activeGroup.SelectNext(1);
-                return true;
-            case Keys.Control | Keys.Shift | Keys.Tab:
-                activeGroup.SelectNext(-1);
-                return true;
-            case Keys.Control | Keys.Shift | Keys.T:
-                activeGroup.ReopenClosed();
-                return true;
+                break;
+            case "DualPane": miDual.PerformClick(); break;
+            case "Horizontal": miHorizontal.PerformClick(); break;
+            case "Tree": miTree.PerformClick(); break;
+            case "Hidden": miHidden.PerformClick(); break;
+            case "Favorite": AddFavorite(ActivePane.CurrentPath); break;
+            case "Help": ShowHelp(); break;
+            case "Everything": EverythingSearch.Open(this, settings.EverythingPath, ActivePane); break;
+            default: return ActivePane.ExecuteShortcut(item.Id);
         }
-        return base.ProcessCmdKey(ref msg, keyData);
+        return true;
+    }
+
+    private void ApplyContentZoom(int percent) => ApplyContentZoomCore(percent, false);
+    private void ApplyContentZoomCore(int percent, bool force)
+    {
+        percent = Math.Clamp(percent, 50, 300);
+        if (!force && percent == settings.ContentZoomPercent && zoomFont != null) return;
+        bool changed = settings.ContentZoomPercent != percent;
+        var previous = zoomFont;
+        var desired = new Font(zoomBaseFont.FontFamily, zoomBaseFont.SizeInPoints * percent / 100f,
+            zoomBaseFont.Style, GraphicsUnit.Point);
+        if (previous != null && desired.Equals(previous))
+        {
+            // 同じ大きさなら今のフォントをそのまま使う。
+            // （同じ値の新しい Font を代入しても各部品は古い Font を使い続けるため、古い方を破棄すると壊れる）
+            desired.Dispose();
+            desired = previous;
+            previous = null;
+        }
+        zoomFont = desired;
+        settings.ContentZoomPercent = percent;
+        SuspendLayout();
+        try
+        {
+            Font = zoomFont;
+            ApplyChildFonts(this, zoomFont);
+            // アイコンも文字サイズ・モニターの拡大率に合わせる（文字の高さの1.2倍まで、最大48ピクセル）
+            int iconSize = (int)Math.Round(16 * DeviceDpi / 96d * percent / 100d);
+            iconSize = Math.Min(iconSize, Math.Max(IconCache.MinIconSize, (int)(Font.Height * 1.2)));
+            if (IconCache.SetIconSize(iconSize)) RefreshTreeIcons(tree.Nodes);
+            tree.ItemHeight = Math.Clamp(Math.Max(Font.Height + LogicalToDeviceUnits(4), IconCache.Images.ImageSize.Height + 2), 1, 255);
+            if (zoomValue != null) zoomValue.Text = percent + "%";
+        }
+        finally { ResumeLayout(true); previous?.Dispose(); }
+        if (changed)
+        {
+            zoomDirty = true;
+            appearanceSaveTimer.Stop(); appearanceSaveTimer.Start();
+        }
+    }
+
+    private static void ApplyChildFonts(Control parent, Font font)
+    {
+        // PerMonitorV2 は子コントロールにもDPI別フォントを保持するため、親だけの変更では戻らない。
+        foreach (Control child in parent.Controls)
+        {
+            child.Font = font;
+            ApplyChildFonts(child, font);
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { appearanceSaveTimer.Dispose(); zoomInput?.Dispose(); }
+        base.Dispose(disposing);
+        if (disposing) { zoomFont?.Dispose(); zoomFont = null; }
+    }
+
+    private void UndoFileOperation()
+    {
+        // アドレス・絞り込み欄のCtrl+Zは文字入力のUndoを優先する。
+        if (ActivePane.UndoTextInput()) return;
+        if (!UndoHistory.CanUndo && UndoHistory.Description == "元に戻す") return;
+        if (!UndoHistory.TryUndo(this, out var error) && error != null)
+            MessageBox.Show(this, error, "元に戻す");
+        foreach (var pane in group1.Panes.Concat(group2.Panes)) pane.Reload();
+    }
+
+    private void ConfigureShortcuts()
+    {
+        using var dialog = new ShortcutDialog(settings);
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        settings.ShortcutKeys = Shortcuts.Copy(dialog.Bindings);
+        settings.ShortcutVersion = 2;
+        settings.EverythingPath = dialog.EverythingPath;
+        persistSettings(true, false, false);
+        UpdateShortcutLabels();
+        foreach (var pane in group1.Panes.Concat(group2.Panes)) pane.UpdateShortcutHints();
+    }
+
+    private void UpdateShortcutLabels()
+    {
+        var names = new Dictionary<string, string>
+        {
+            ["新しいウィンドウで開く"] = "NewWindow", ["新しいタブ"] = "NewTab",
+            ["タブを閉じる"] = "CloseTab", ["閉じたタブを開く"] = "ReopenTab",
+            ["2画面表示"] = "DualPane", ["上下に並べる"] = "Horizontal",
+            ["フォルダーツリー"] = "Tree", ["隠しファイルを表示"] = "Hidden",
+            ["現在のフォルダーを追加"] = "Favorite", ["キー操作一覧"] = "Help",
+            ["Everythingで現在のフォルダーを検索"] = "Everything",
+        };
+        void Update(ToolStripItemCollection items)
+        {
+            foreach (var item in items.OfType<ToolStripMenuItem>())
+            {
+                item.ShortcutKeys = Keys.None;
+                var label = (item.Text ?? "").Split('(')[0];
+                if (item.Tag is string zoomId && zoomId.StartsWith("Zoom")) item.ShortcutKeyDisplayString = Shortcuts.Label(settings, zoomId);
+                else if (names.TryGetValue(label, out var id)) item.ShortcutKeyDisplayString = Shortcuts.Label(settings, id);
+                Update(item.DropDownItems);
+            }
+        }
+        Update(menuStrip.Items);
     }
 
     // ================= ペイン =================
@@ -273,6 +402,7 @@ internal sealed class MainForm : Form
         miDual.Checked = dual;
         settings.DualPane = dual;
         paneSplit.Panel2Collapsed = !dual;
+        group2.SetVisiblePane(dual);
         if (dual) ApplyPaneRatio();
         else if (activeGroup == group2)
         {
@@ -298,15 +428,44 @@ internal sealed class MainForm : Form
 
     // ================= メニュー =================
 
+    private void RememberColumnWidths(int[] widths)
+    {
+        settings.ListColumnWidths = (int[])widths.Clone();
+        columnWidthsDirty = true;
+        foreach (var pane in group1.Panes.Concat(group2.Panes)) pane.SetColumnWidths(widths);
+        appearanceSaveTimer.Stop(); appearanceSaveTimer.Start();
+    }
+    private void FlushAppearance()
+    {
+        if (!appearanceSaveTimer.Enabled) return;
+        appearanceSaveTimer.Stop();
+        persistSettings(false, columnWidthsDirty, zoomDirty);
+        columnWidthsDirty = zoomDirty = false;
+    }
+    private void OpenFolderWindow(string path)
+    {
+        FlushAppearance();
+        Program.OpenNewWindow(path);
+    }
+    private void OpenNewWindow() => OpenFolderWindow(ActivePane.DisplayPath == "" ? Home : ActivePane.DisplayPath);
+
     private void BuildMenu()
     {
         var file = new ToolStripMenuItem("ファイル(&F)");
+        var undo = new ToolStripMenuItem("元に戻す(&U)", null, (s, e) => UndoFileOperation());
+        file.DropDownOpening += (s, e) => { undo.Text = UndoHistory.Description; undo.Enabled = UndoHistory.CanUndo; undo.ShortcutKeyDisplayString = Shortcuts.Label(settings, "Undo"); };
+        file.DropDownItems.Add(undo);
+        file.DropDownItems.Add(new ToolStripSeparator());
+        file.DropDownItems.Add(new ToolStripMenuItem("新しいウィンドウで開く(&N)", null, (s, e) => OpenNewWindow())
+            { ShortcutKeyDisplayString = "Ctrl+N" });
         file.DropDownItems.Add(new ToolStripMenuItem("新しいタブ(&T)", null, (s, e) => activeGroup.DuplicateCurrent(Home))
             { ShortcutKeyDisplayString = "Ctrl+T" });
         file.DropDownItems.Add(new ToolStripMenuItem("タブを閉じる(&W)", null, (s, e) => activeGroup.CloseTab(ActivePane))
             { ShortcutKeyDisplayString = "Ctrl+W" });
         file.DropDownItems.Add(new ToolStripMenuItem("閉じたタブを開く(&R)", null, (s, e) => activeGroup.ReopenClosed())
             { ShortcutKeyDisplayString = "Ctrl+Shift+T" });
+        file.DropDownItems.Add(new ToolStripMenuItem("Everythingで現在のフォルダーを検索", null,
+            (s, e) => EverythingSearch.Open(this, settings.EverythingPath, ActivePane)));
         file.DropDownItems.Add(new ToolStripSeparator());
         file.DropDownItems.Add(new ToolStripMenuItem("設定フォルダーを開く(&S)", null,
             (s, e) => { Directory.CreateDirectory(Settings.Dir); ActivePane.Navigate(Settings.Dir); }));
@@ -315,31 +474,52 @@ internal sealed class MainForm : Form
 
         var viewMenu = new ToolStripMenuItem("表示(&V)");
         miDual = new ToolStripMenuItem("2画面表示(&D)", null, (s, e) => SetDual(!miDual.Checked))
-            { ShortcutKeys = Keys.Control | Keys.Shift | Keys.D };
+            { ShortcutKeyDisplayString = "" };
         miHorizontal = new ToolStripMenuItem("上下に並べる(&O)", null, (s, e) => SetHorizontal(!miHorizontal.Checked));
         miTree = new ToolStripMenuItem("フォルダーツリー(&T)", null, (s, e) =>
         {
             miTree.Checked = !miTree.Checked;
             settings.ShowTree = miTree.Checked;
             mainSplit.Panel1Collapsed = !miTree.Checked;
-        }) { ShortcutKeys = Keys.Control | Keys.Shift | Keys.E };
+        });
         miHidden = new ToolStripMenuItem("隠しファイルを表示(&H)", null, (s, e) =>
         {
             miHidden.Checked = !miHidden.Checked;
             settings.ShowHidden = miHidden.Checked;
             group1.SetShowHidden(miHidden.Checked);
             group2.SetShowHidden(miHidden.Checked);
-        }) { ShortcutKeys = Keys.Control | Keys.H };
+        });
         miExplorerMenu = new ToolStripMenuItem("エクスプローラーと同じ右クリックメニュー(&M)", null, (s, e) =>
         {
             miExplorerMenu.Checked = !miExplorerMenu.Checked;
             settings.ExplorerContextMenu = miExplorerMenu.Checked;
             FilePane.UseExplorerMenu = miExplorerMenu.Checked;
         });
+        miOverlays = new ToolStripMenuItem("Git・SVN の状態マーク(&G)", null, (s, e) =>
+        {
+            miOverlays.Checked = !miOverlays.Checked;
+            settings.ShowOverlays = miOverlays.Checked;
+            FilePane.ShowOverlays = miOverlays.Checked;
+            foreach (var pane in group1.Panes.Concat(group2.Panes)) pane.OnOverlaySettingChanged();
+        });
         viewMenu.DropDownItems.AddRange(new ToolStripItem[]
         {
-            miDual, miHorizontal, miTree, new ToolStripSeparator(), miHidden, new ToolStripSeparator(), miExplorerMenu,
+            miDual, miHorizontal, miTree, new ToolStripSeparator(), miHidden, miOverlays, new ToolStripSeparator(), miExplorerMenu,
         });
+
+        var fontMenu = new ToolStripMenuItem("文字サイズ");
+        zoomValue = new ToolStripMenuItem(settings.ContentZoomPercent + "%") { Enabled = false };
+        fontMenu.DropDownItems.Add(zoomValue);
+        foreach (var id in new[] { "ZoomIn", "ZoomOut", "ZoomReset" })
+        {
+            string command = id;
+            var definition = Shortcuts.All.Single(x => x.Id == id);
+            fontMenu.DropDownItems.Add(new ToolStripMenuItem(definition.Name, null, (s, e) =>
+            {
+                ApplyContentZoom(command == "ZoomReset" ? 100 : settings.ContentZoomPercent + (command == "ZoomIn" ? 10 : -10));
+            }) { Tag = id });
+        }
+        viewMenu.DropDownItems.Add(fontMenu);
 
         miFavorites = new ToolStripMenuItem("お気に入り(&A)");
         miFavorites.DropDownOpening += (s, e) => RebuildFavoritesMenu();
@@ -347,16 +527,20 @@ internal sealed class MainForm : Form
 
         var help = new ToolStripMenuItem("ヘルプ(&H)");
         help.DropDownItems.Add(new ToolStripMenuItem("キー操作一覧(&K)", null,
-            (s, e) => MessageBox.Show(this, HelpText, "キー操作一覧")) { ShortcutKeys = Keys.F1 });
+            (s, e) => ShowHelp()));
 
-        menuStrip.Items.AddRange(new ToolStripItem[] { file, viewMenu, miFavorites, help });
+        var options = new ToolStripMenuItem("オプション(&O)");
+        options.DropDownItems.Add(new ToolStripMenuItem("ショートカットキーの設定(&K)", null, (s, e) => ConfigureShortcuts()));
+        menuStrip.Items.AddRange(new ToolStripItem[] { file, viewMenu, miFavorites, options, help });
+        UpdateShortcutLabels();
     }
 
     private void RebuildFavoritesMenu()
     {
         miFavorites.DropDownItems.Clear();
         miFavorites.DropDownItems.Add(new ToolStripMenuItem("現在のフォルダーを追加(&A)", null,
-            (s, e) => AddFavorite(ActivePane.CurrentPath)) { ShortcutKeys = Keys.Control | Keys.D });
+            (s, e) => AddFavorite(ActivePane.CurrentPath)));
+        UpdateShortcutLabels();
         if (settings.Favorites.Count > 0) miFavorites.DropDownItems.Add(new ToolStripSeparator());
         foreach (var fav in settings.Favorites)
         {
@@ -370,14 +554,14 @@ internal sealed class MainForm : Form
         if (string.IsNullOrEmpty(path)) return;
         if (settings.Favorites.Any(f => FileOps.PathEquals(f, path))) return;
         settings.Favorites.Add(path);
-        settings.Save();
+        persistSettings(false, false, false);
         RebuildFavoriteNodes();
     }
 
     private void RemoveFavorite(string path)
     {
         settings.Favorites.RemoveAll(f => FileOps.PathEquals(f, path));
-        settings.Save();
+        persistSettings(false, false, false);
         RebuildFavoriteNodes();
     }
 
@@ -430,6 +614,30 @@ internal sealed class MainForm : Form
     {
         try { return d.IsReady ? d.VolumeLabel : ""; }
         catch { return ""; }
+    }
+
+    /// <summary>アイコンの大きさが変わってアイコン番号が振り直されたとき、ツリーの番号を取り直す（開閉状態は保つ）。</summary>
+    private void RefreshTreeIcons(TreeNodeCollection nodes)
+    {
+        if (nodes == tree.Nodes) tree.BeginUpdate();
+        try
+        {
+            foreach (TreeNode node in nodes)
+            {
+                if (node.Tag == DummyTag) continue;
+                // BuildTree と同じ決め方：固定ディスクのルートはドライブのアイコン、それ以外はフォルダーのアイコン
+                int image = node.Tag is string path && IsFixedDriveRoot(path) ? IconCache.ForPath(path) : IconCache.FolderIndex;
+                node.ImageIndex = node.SelectedImageIndex = image;
+                RefreshTreeIcons(node.Nodes);
+            }
+        }
+        finally { if (nodes == tree.Nodes) tree.EndUpdate(); }
+
+        static bool IsFixedDriveRoot(string path)
+        {
+            if (path.Length != 3 || path[1] != ':' || path[2] != '\\') return false;
+            try { return new DriveInfo(path).DriveType == DriveType.Fixed; } catch { return false; }
+        }
     }
 
     private void RebuildFavoriteNodes()
@@ -514,6 +722,7 @@ internal sealed class MainForm : Form
         if (node?.Tag is string path)
         {
             treeMenu.Items.Add("開く", null, (s, a) => ActivePane.Navigate(path));
+            treeMenu.Items.Add("新しいウィンドウで開く", null, (s, a) => OpenFolderWindow(path));
             treeMenu.Items.Add("新しいタブで開く", null, (s, a) => activeGroup.AddTab(path, select: true));
             if (OtherPane(ActivePane) is { } other)
                 treeMenu.Items.Add("もう一方のペインで開く", null, (s, a) => other.Navigate(path));
