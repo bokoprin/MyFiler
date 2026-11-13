@@ -11,6 +11,8 @@ internal sealed class ZoomInputRouter : IDisposable
     private readonly Func<int> currentZoom;
     private readonly Action<int> zoom;
     private readonly Dictionary<Control, Hook> hooks = new();
+    /// <summary>互換ピンチ1回あたりの拡大・縮小の幅（%）。MainForm が設定から渡す。</summary>
+    public Func<int> Step = () => 10;
     private int wheelRemainder;
     private Keys lastWheel;
     private bool lastPinch;
@@ -50,7 +52,7 @@ internal sealed class ZoomInputRouter : IDisposable
         {
             int direction = Math.Sign(wheelRemainder);
             wheelRemainder -= direction * 120;
-            if (pinch) zoom(currentZoom() + direction * 10);
+            if (pinch) zoom(currentZoom() + direction * Step());
             else handled |= shortcut(modifiers | (direction > 0 ? Shortcuts.WheelUp : Shortcuts.WheelDown));
         }
         // 小さいホイール差分でも、登録された操作なら通常スクロールへ二重に渡さない。

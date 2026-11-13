@@ -14,6 +14,14 @@ internal sealed class MainForm : Form
     private Font? zoomFont;
     private ZoomInputRouter? zoomInput;
     private ToolStripMenuItem zoomValue = null!;
+    // 文字の拡大・縮小（入力が続く間は画面の作り直しをまとめる）
+    private int appliedZoom = -1;                 // 画面に反映済みの倍率（zoomFont の倍率）
+    private int? pendingZoom;                     // まだ画面に反映していない倍率
+    private long lastZoomApplied;                 // 最後に画面へ反映した時刻（TickCount64）
+    private const int ZoomApplyInterval = 90;     // 入力が続く間の反映間隔（ミリ秒）
+    private readonly System.Windows.Forms.Timer zoomTimer = new() { Interval = ZoomApplyInterval };
+    private readonly System.Windows.Forms.Timer iconSizeTimer = new() { Interval = 250 };
+    private bool deferIconSize;                   // 入力中はアイコンの作り直しを後回しにする
     private readonly MenuStrip menuStrip = new();
     private readonly SplitContainer mainSplit = new() { Dock = DockStyle.Fill, FixedPanel = FixedPanel.Panel1 };
     private readonly SplitContainer paneSplit = new() { Dock = DockStyle.Fill };
@@ -113,8 +121,11 @@ internal sealed class MainForm : Form
         }
         if (settings.Maximized) WindowState = FormWindowState.Maximized;
         ApplyContentZoom(settings.ContentZoomPercent);
-        zoomInput = new ZoomInputRouter(this, TryShortcut, () => settings.ContentZoomPercent, ApplyContentZoom, key => Shortcuts.All.Any(x =>
-            Shortcuts.KeysFor(settings, x).Contains(key) && (!x.ListOnly || activeGroup.Panes.Any(p => p.ListFocused))));
+        zoomTimer.Tick += (s, e) => { if (pendingZoom is int p) ApplyRequestedZoom(p); else zoomTimer.Stop(); };
+        iconSizeTimer.Tick += (s, e) => { iconSizeTimer.Stop(); ApplySettledZoom(); };
+        zoomInput = new ZoomInputRouter(this, TryShortcut, () => settings.ContentZoomPercent, RequestZoom, key => Shortcuts.All.Any(x =>
+            Shortcuts.KeysFor(settings, x).Contains(key) && (!x.ListOnly || activeGroup.Panes.Any(p => p.ListFocused))))
+        { Step = () => settings.ZoomStep };
     }
 
     protected override void OnShown(EventArgs e)
@@ -245,9 +256,9 @@ internal sealed class MainForm : Form
         if (item == null || (item.ListOnly && !ActivePane.ListFocused)) return false;
         switch (item.Id)
         {
-            case "ZoomIn": ApplyContentZoom(settings.ContentZoomPercent + 10); break;
-            case "ZoomOut": ApplyContentZoom(settings.ContentZoomPercent - 10); break;
-            case "ZoomReset": ApplyContentZoom(100); break;
+            case "ZoomIn": RequestZoom(settings.ContentZoomPercent + settings.ZoomStep); break;
+            case "ZoomOut": RequestZoom(settings.ContentZoomPercent - settings.ZoomStep); break;
+            case "ZoomReset": RequestZoom(100); break;
             case "Undo": UndoFileOperation(); break;
             case "NewWindow": OpenNewWindow(); break;
             case "NewTab": activeGroup.DuplicateCurrent(Home); break;
@@ -273,12 +284,55 @@ internal sealed class MainForm : Form
         return true;
     }
 
+    /// <summary>
+    /// 入力（ピンチ・ホイール・キー・メニュー）による拡大・縮小。
+    /// 倍率の値（設定・表示の「○%」）はすぐ更新し、重い画面の作り直しは、最初の1回はすぐ、
+    /// 入力が続く間は ZoomApplyInterval ごとに1回にまとめる（最後の値は必ず反映する）。
+    /// </summary>
+    private void RequestZoom(int percent)
+    {
+        percent = Math.Clamp(percent, 50, 300);
+        bool idle = !zoomTimer.Enabled && Environment.TickCount64 - lastZoomApplied >= ZoomApplyInterval;
+        if (idle)
+        {
+            ApplyRequestedZoom(percent);
+            return;
+        }
+        if (percent != settings.ContentZoomPercent)
+        {
+            settings.ContentZoomPercent = percent;
+            zoomDirty = true;
+            appearanceSaveTimer.Stop(); appearanceSaveTimer.Start();
+        }
+        if (zoomValue != null) zoomValue.Text = percent + "%";
+        pendingZoom = percent;
+        if (!zoomTimer.Enabled) zoomTimer.Start();
+    }
+
+    private void ApplyRequestedZoom(int percent)
+    {
+        // 入力中はアイコンを作り直さず、入力が落ち着いてから1回だけ作り直す
+        deferIconSize = true;
+        try { ApplyContentZoom(percent); }
+        finally { deferIconSize = false; }
+        iconSizeTimer.Stop();
+        iconSizeTimer.Start();
+    }
+
     private void ApplyContentZoom(int percent) => ApplyContentZoomCore(percent, false);
     private void ApplyContentZoomCore(int percent, bool force)
     {
+        // 予約中の反映は不要になる（この呼び出しで最新の値を反映する）
+        zoomTimer.Stop();
+        pendingZoom = null;
         percent = Math.Clamp(percent, 50, 300);
-        if (!force && percent == settings.ContentZoomPercent && zoomFont != null) return;
-        bool changed = settings.ContentZoomPercent != percent;
+        if (!force && percent == appliedZoom && zoomFont != null)
+        {
+            if (settings.ContentZoomPercent != percent) { settings.ContentZoomPercent = percent; zoomDirty = true; }
+            if (zoomValue != null) zoomValue.Text = percent + "%";
+            return;
+        }
+        bool changed = appliedZoom >= 0 ? appliedZoom != percent || settings.ContentZoomPercent != percent : settings.ContentZoomPercent != percent;
         var previous = zoomFont;
         var desired = new Font(zoomBaseFont.FontFamily, zoomBaseFont.SizeInPoints * percent / 100f,
             zoomBaseFont.Style, GraphicsUnit.Point);
@@ -291,20 +345,34 @@ internal sealed class MainForm : Form
             previous = null;
         }
         zoomFont = desired;
+        appliedZoom = percent;
         settings.ContentZoomPercent = percent;
-        SuspendLayout();
+        // 文字を変える間はすべての部品の配置計算を止め、最後に1回ずつ行う
+        // （部品ごとに文字を変えるたびに親の配置計算が走るのを防ぐ）
+        var suspended = new List<Control>();
+        SuspendAll(this, suspended);
         try
         {
             Font = zoomFont;
-            ApplyChildFonts(this, zoomFont);
-            // アイコンも文字サイズ・モニターの拡大率に合わせる（文字の高さの1.2倍まで、最大48ピクセル）
-            int iconSize = (int)Math.Round(16 * DeviceDpi / 96d * percent / 100d);
-            iconSize = Math.Min(iconSize, Math.Max(IconCache.MinIconSize, (int)(Font.Height * 1.2)));
-            if (IconCache.SetIconSize(iconSize)) tree.RefreshIcons();
-            tree.ItemHeight = Math.Clamp(Math.Max(Font.Height + LogicalToDeviceUnits(4), IconCache.Images.ImageSize.Height + 2), 1, 255);
+            // メニューバーは全項目の大きさを測り直すので重い（作り直しの半分以上）。
+            // 入力中は後回しにして、落ち着いてから1回だけ反映する（ApplySettledZoom）。
+            ApplyChildFonts(this, zoomFont, skip: menuStrip);
+            if (!deferIconSize)
+            {
+                SetMenuFont(zoomFont);
+                UpdateIconSize(layout: false);
+            }
+            tree.ItemHeight = TreeItemHeight();
             if (zoomValue != null) zoomValue.Text = percent + "%";
         }
-        finally { ResumeLayout(true); previous?.Dispose(); }
+        finally
+        {
+            // 子から順に再開して、各部品の配置計算を1回だけにする
+            for (int i = suspended.Count - 1; i >= 0; i--) suspended[i].ResumeLayout(true);
+            previous?.Dispose();
+            // 作り直しが終わった時刻から次の反映までの間隔を数える（作り直し自体に時間がかかっても入力をまとめられるように）
+            lastZoomApplied = Environment.TickCount64;
+        }
         if (changed)
         {
             zoomDirty = true;
@@ -312,19 +380,74 @@ internal sealed class MainForm : Form
         }
     }
 
-    private static void ApplyChildFonts(Control parent, Font font)
+    /// <summary>アイコンも文字サイズ・モニターの拡大率に合わせる（文字の高さの1.2倍まで、最大48ピクセル）。</summary>
+    private void UpdateIconSize(bool layout = true)
+    {
+        if (IsDisposed || appliedZoom < 0) return;
+        int iconSize = (int)Math.Round(16 * DeviceDpi / 96d * appliedZoom / 100d);
+        iconSize = Math.Min(iconSize, Math.Max(IconCache.MinIconSize, (int)(Font.Height * 1.2)));
+        if (!IconCache.SetIconSize(iconSize)) return;
+        tree.RefreshIcons();
+        if (layout) tree.ItemHeight = TreeItemHeight();
+    }
+
+    private int TreeItemHeight() =>
+        Math.Clamp(Math.Max(Font.Height + LogicalToDeviceUnits(4), IconCache.Images.ImageSize.Height + 2), 1, 255);
+
+    private static void SuspendAll(Control control, List<Control> suspended)
+    {
+        control.SuspendLayout();
+        suspended.Add(control);
+        foreach (Control child in control.Controls) SuspendAll(child, suspended);
+    }
+
+    private static void ApplyChildFonts(Control parent, Font font, Control? skip = null)
     {
         // PerMonitorV2 は子コントロールにもDPI別フォントを保持するため、親だけの変更では戻らない。
         foreach (Control child in parent.Controls)
         {
+            if (child == skip) continue;
             child.Font = font;
-            ApplyChildFonts(child, font);
+            ApplyChildFonts(child, font, skip);
+        }
+    }
+
+    /// <summary>拡大・縮小の入力が落ち着いたら、後回しにしたメニューバーとアイコンを反映する。</summary>
+    private void ApplySettledZoom()
+    {
+        if (IsDisposed || zoomFont == null) return;
+        SetMenuFont(zoomFont);
+        UpdateIconSize();
+    }
+
+    /// <summary>メニューバーの文字サイズを変える。サブメニューの配置計算は最後に1回ずつにまとめる。</summary>
+    private void SetMenuFont(Font font)
+    {
+        if (menuStrip.Font.Equals(font)) return;
+        var dropDowns = new List<ToolStrip>();
+        void Collect(ToolStripItemCollection items)
+        {
+            foreach (var item in items.OfType<ToolStripDropDownItem>())
+            {
+                if (!item.HasDropDownItems) continue;
+                dropDowns.Add(item.DropDown);
+                Collect(item.DropDownItems);
+            }
+        }
+        Collect(menuStrip.Items);
+        menuStrip.SuspendLayout();
+        foreach (var d in dropDowns) d.SuspendLayout();
+        try { menuStrip.Font = font; }
+        finally
+        {
+            for (int i = dropDowns.Count - 1; i >= 0; i--) dropDowns[i].ResumeLayout(false);
+            menuStrip.ResumeLayout(true);
         }
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { appearanceSaveTimer.Dispose(); zoomInput?.Dispose(); }
+        if (disposing) { appearanceSaveTimer.Dispose(); zoomInput?.Dispose(); zoomTimer.Dispose(); iconSizeTimer.Dispose(); }
         base.Dispose(disposing);
         if (disposing) { zoomFont?.Dispose(); zoomFont = null; }
     }
@@ -520,9 +643,40 @@ internal sealed class MainForm : Form
             var definition = Shortcuts.All.Single(x => x.Id == id);
             fontMenu.DropDownItems.Add(new ToolStripMenuItem(definition.Name, null, (s, e) =>
             {
-                ApplyContentZoom(command == "ZoomReset" ? 100 : settings.ContentZoomPercent + (command == "ZoomIn" ? 10 : -10));
+                RequestZoom(command == "ZoomReset" ? 100 : settings.ContentZoomPercent + (command == "ZoomIn" ? settings.ZoomStep : -settings.ZoomStep));
             }) { Tag = id });
         }
+        // 見たい大きさへ一度で移る
+        fontMenu.DropDownItems.Add(new ToolStripSeparator());
+        foreach (var size in new[] { 100, 125, 150, 200, 250, 300 })
+        {
+            int percent = size;
+            var item = new ToolStripMenuItem(percent + "%", null, (s, e) => RequestZoom(percent));
+            fontMenu.DropDownItems.Add(item);
+        }
+        // 拡大・縮小1回あたりの幅（キー・メニュー・タッチパッドの互換ピンチ）
+        fontMenu.DropDownItems.Add(new ToolStripSeparator());
+        var stepMenu = new ToolStripMenuItem("拡大・縮小の幅");
+        foreach (var step in Settings.ZoomSteps)
+        {
+            int value = step;
+            stepMenu.DropDownItems.Add(new ToolStripMenuItem(value + "%", null, (s, e) =>
+            {
+                settings.ZoomStep = value;
+                persistSettings(false, false, false);
+            }) { Tag = value });
+        }
+        stepMenu.DropDownOpening += (s, e) =>
+        {
+            foreach (var item in stepMenu.DropDownItems.OfType<ToolStripMenuItem>()) item.Checked = item.Tag is int v && v == settings.ZoomStep;
+        };
+        fontMenu.DropDownItems.Add(stepMenu);
+        fontMenu.DropDownOpening += (s, e) =>
+        {
+            foreach (var item in fontMenu.DropDownItems.OfType<ToolStripMenuItem>())
+                if (item != zoomValue && item.Tag == null && item.Text?.EndsWith('%') == true)
+                    item.Checked = item.Text == settings.ContentZoomPercent + "%";
+        };
         viewMenu.DropDownItems.Add(fontMenu);
 
         miFavorites = new ToolStripMenuItem("お気に入り(&A)");

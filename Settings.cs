@@ -33,6 +33,9 @@ internal sealed class Settings
     public Dictionary<string, List<int>> ShortcutKeys { get; set; } = new();
     public int ShortcutVersion { get; set; }
     public int ContentZoomPercent { get; set; } = 100;
+    /// <summary>文字の拡大・縮小1回あたりの幅（%）。キー・メニュー・タッチパッドの互換ピンチに使う。</summary>
+    public int ZoomStep { get; set; } = 10;
+    public static readonly int[] ZoomSteps = [10, 20, 25, 50];
     public string EverythingPath { get; set; } = "";
     public List<string> Favorites { get; set; } = new();
 
@@ -91,6 +94,7 @@ internal sealed class Settings
         if (Shortcuts.Validate(this) != null) ShortcutKeys.Clear();
         if (ListColumnWidths is not { Length: 4 } || ListColumnWidths.Any(w => w is < 0 or > 5000)) ListColumnWidths = null;
         ContentZoomPercent = Math.Clamp(ContentZoomPercent, 50, 300);
+        if (!ZoomSteps.Contains(ZoomStep)) ZoomStep = 10;
     }
 
     internal string SerializeForSave(Settings? latest, bool saveShortcuts = false, bool saveColumnWidths = false, bool saveZoom = false)
