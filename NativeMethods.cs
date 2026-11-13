@@ -135,4 +135,11 @@ internal static class NativeMethods
         var item = new LVITEM { stateMask = mask, state = state };
         SendMessage(lv.Handle, LVM_SETITEMSTATE, index, ref item);
     }
+
+    // ---------- 一覧上での名前の編集（編集欄の文字選択） ----------
+    public const int LVM_GETEDITCONTROL = 0x1000 + 24;
+    public const int EM_SETSEL = 0xB1;
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 }

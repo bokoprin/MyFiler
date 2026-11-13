@@ -17,19 +17,12 @@ internal sealed class MainForm : Form
     private readonly MenuStrip menuStrip = new();
     private readonly SplitContainer mainSplit = new() { Dock = DockStyle.Fill, FixedPanel = FixedPanel.Panel1 };
     private readonly SplitContainer paneSplit = new() { Dock = DockStyle.Fill };
-    private readonly ExplorerTreeView tree = new()
-    {
-        Dock = DockStyle.Fill, HideSelection = false, ShowLines = false, HotTracking = true,
-        FullRowSelect = true, BorderStyle = BorderStyle.None,
-    };
-    private readonly ContextMenuStrip treeMenu = new();
+    private readonly FolderTree tree = new();
     private readonly PaneGroup group1 = new() { Dock = DockStyle.Fill };
     private readonly PaneGroup group2 = new() { Dock = DockStyle.Fill };
-    private readonly TreeNode favRoot = new("お気に入り");
     private PaneGroup activeGroup;
     private ToolStripMenuItem miDual = null!, miHorizontal = null!, miHidden = null!, miTree = null!, miFavorites = null!;
     private ToolStripMenuItem miExplorerMenu = null!, miOverlays = null!;
-    private static readonly object DummyTag = new();
 
     private static string Home => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     private FilePane ActivePane => activeGroup.Current;
@@ -58,16 +51,19 @@ internal sealed class MainForm : Form
 
         appearanceSaveTimer.Tick += (s, e) => FlushAppearance();
         BuildMenu();
-        tree.ImageList = IconCache.Images;
-        tree.ContextMenuStrip = treeMenu;
-        tree.BeforeExpand += OnTreeBeforeExpand;
-        tree.NodeMouseClick += OnTreeNodeMouseClick;
-        tree.KeyDown += OnTreeKeyDown;
-        tree.MouseDown += (s, e) =>
+        tree.Favorites = () => settings.Favorites;
+        tree.ShowHidden = () => settings.ShowHidden;
+        tree.OpenHere = (path, focusList) =>
         {
-            if (e.Button == MouseButtons.Right && tree.GetNodeAt(e.Location) is { } n) tree.SelectedNode = n;
+            ActivePane.Navigate(path);
+            if (focusList) ActivePane.FocusList();
         };
-        treeMenu.Opening += OnTreeMenuOpening;
+        tree.OpenInNewTab = (path, select) => activeGroup.AddTab(path, select);
+        tree.OpenInNewWindow = OpenFolderWindow;
+        tree.OtherPaneOpener = () => OtherPane(ActivePane) is { } other ? other.Navigate : null;
+        tree.AddFavorite = AddFavorite;
+        tree.RemoveFavorite = RemoveFavorite;
+        tree.FilesDropped = ReloadVisiblePanes;
 
         mainSplit.Panel1.Controls.Add(tree);
         mainSplit.Panel2.Controls.Add(paneSplit);
@@ -93,10 +89,15 @@ internal sealed class MainForm : Form
                 pane.UpdateShortcutHints();
             };
             group.GroupActivated += (s, e) => SetActiveGroup(group);
+            group.FilesDropped = ReloadVisiblePanes;
             group.CurrentPathChanged += (s, e) =>
             {
                 group.SetActive(group == activeGroup);
-                if (group == activeGroup) UpdateTitle();
+                if (group == activeGroup)
+                {
+                    UpdateTitle();
+                    SyncTree();
+                }
             };
         }
 
@@ -146,7 +147,7 @@ internal sealed class MainForm : Form
         FilePane.ShowOverlays = settings.ShowOverlays;
         SetHorizontal(settings.Horizontal);
         SetDual(settings.DualPane);
-        BuildTree();
+        tree.Build();
 
         group1.ShortcutLabel = group2.ShortcutLabel = id => Shortcuts.Label(settings, id);
         group1.SetShowHidden(settings.ShowHidden);
@@ -299,7 +300,7 @@ internal sealed class MainForm : Form
             // アイコンも文字サイズ・モニターの拡大率に合わせる（文字の高さの1.2倍まで、最大48ピクセル）
             int iconSize = (int)Math.Round(16 * DeviceDpi / 96d * percent / 100d);
             iconSize = Math.Min(iconSize, Math.Max(IconCache.MinIconSize, (int)(Font.Height * 1.2)));
-            if (IconCache.SetIconSize(iconSize)) RefreshTreeIcons(tree.Nodes);
+            if (IconCache.SetIconSize(iconSize)) tree.RefreshIcons();
             tree.ItemHeight = Math.Clamp(Math.Max(Font.Height + LogicalToDeviceUnits(4), IconCache.Images.ImageSize.Height + 2), 1, 255);
             if (zoomValue != null) zoomValue.Text = percent + "%";
         }
@@ -385,10 +386,12 @@ internal sealed class MainForm : Form
 
     private void SetActiveGroup(PaneGroup g)
     {
+        bool changed = activeGroup != g;
         activeGroup = g;
         group1.SetActive(g == group1);
         group2.SetActive(g == group2);
         UpdateTitle();
+        if (changed) SyncTree();
     }
 
     private void UpdateTitle()
@@ -481,6 +484,7 @@ internal sealed class MainForm : Form
             miTree.Checked = !miTree.Checked;
             settings.ShowTree = miTree.Checked;
             mainSplit.Panel1Collapsed = !miTree.Checked;
+            SyncTree();
         });
         miHidden = new ToolStripMenuItem("隠しファイルを表示(&H)", null, (s, e) =>
         {
@@ -555,185 +559,28 @@ internal sealed class MainForm : Form
         if (settings.Favorites.Any(f => FileOps.PathEquals(f, path))) return;
         settings.Favorites.Add(path);
         persistSettings(false, false, false);
-        RebuildFavoriteNodes();
+        tree.RebuildFavorites();
     }
 
     private void RemoveFavorite(string path)
     {
         settings.Favorites.RemoveAll(f => FileOps.PathEquals(f, path));
         persistSettings(false, false, false);
-        RebuildFavoriteNodes();
+        tree.RebuildFavorites();
     }
 
-    // ================= フォルダーツリー =================
+    // ================= フォルダーツリー（本体は FolderTree.cs） =================
 
-    private void BuildTree()
+    /// <summary>操作中のペインのフォルダーにツリーを追従させる（ツリーを表示しているときだけ）。</summary>
+    private void SyncTree()
     {
-        tree.BeginUpdate();
-        tree.Nodes.Clear();
-        int folder = IconCache.FolderIndex;
-        favRoot.ImageIndex = favRoot.SelectedImageIndex = folder;
-        tree.Nodes.Add(favRoot);
-        RebuildFavoriteNodes();
-
-        var profile = Home;
-        AddSpecial("デスクトップ", Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
-        AddSpecial("ドキュメント", Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));
-        AddSpecial("ダウンロード", Path.Combine(profile, "Downloads"));
-        AddSpecial(Path.GetFileName(profile), profile);
-
-        var pc = new TreeNode("PC") { ImageIndex = folder, SelectedImageIndex = folder };
-        foreach (var d in DriveInfo.GetDrives())
-        {
-            var name = d.Name.TrimEnd('\\');
-            string label = d.DriveType switch
-            {
-                // 固定ディスクだけラベルを読む（ネットワークや光学ドライブは待たされることがあるため）
-                DriveType.Fixed => SafeLabel(d) is { Length: > 0 } l ? l : "ローカル ディスク",
-                DriveType.Network => "ネットワーク ドライブ",
-                DriveType.Removable => "リムーバブル ディスク",
-                DriveType.CDRom => "DVD ドライブ",
-                _ => "ドライブ",
-            };
-            int img = d.DriveType == DriveType.Fixed ? IconCache.ForPath(d.Name) : folder;
-            pc.Nodes.Add(MakeFolderNode($"{label} ({name})", d.Name, img));
-        }
-        tree.Nodes.Add(pc);
-        favRoot.Expand();
-        pc.Expand();
-        tree.EndUpdate();
-
-        void AddSpecial(string text, string path)
-        {
-            if (string.IsNullOrEmpty(path)) return;
-            tree.Nodes.Add(MakeFolderNode(text, path, folder));
-        }
+        if (mainSplit.Panel1Collapsed || !IsHandleCreated) return;
+        tree.SyncTo(ActivePane.DisplayPath);
     }
 
-    private static string SafeLabel(DriveInfo d)
+    /// <summary>ツリーやタブへのドロップでファイルが増減したとき、表示中の一覧を読み直す。</summary>
+    private void ReloadVisiblePanes()
     {
-        try { return d.IsReady ? d.VolumeLabel : ""; }
-        catch { return ""; }
-    }
-
-    /// <summary>アイコンの大きさが変わってアイコン番号が振り直されたとき、ツリーの番号を取り直す（開閉状態は保つ）。</summary>
-    private void RefreshTreeIcons(TreeNodeCollection nodes)
-    {
-        if (nodes == tree.Nodes) tree.BeginUpdate();
-        try
-        {
-            foreach (TreeNode node in nodes)
-            {
-                if (node.Tag == DummyTag) continue;
-                // BuildTree と同じ決め方：固定ディスクのルートはドライブのアイコン、それ以外はフォルダーのアイコン
-                int image = node.Tag is string path && IsFixedDriveRoot(path) ? IconCache.ForPath(path) : IconCache.FolderIndex;
-                node.ImageIndex = node.SelectedImageIndex = image;
-                RefreshTreeIcons(node.Nodes);
-            }
-        }
-        finally { if (nodes == tree.Nodes) tree.EndUpdate(); }
-
-        static bool IsFixedDriveRoot(string path)
-        {
-            if (path.Length != 3 || path[1] != ':' || path[2] != '\\') return false;
-            try { return new DriveInfo(path).DriveType == DriveType.Fixed; } catch { return false; }
-        }
-    }
-
-    private void RebuildFavoriteNodes()
-    {
-        favRoot.Nodes.Clear();
-        foreach (var f in settings.Favorites)
-        {
-            var name = Path.GetFileName(f.TrimEnd('\\'));
-            if (string.IsNullOrEmpty(name)) name = f;
-            var node = MakeFolderNode(name, f, IconCache.FolderIndex);
-            node.ToolTipText = f;
-            favRoot.Nodes.Add(node);
-        }
-        favRoot.Expand();
-    }
-
-    private static TreeNode MakeFolderNode(string text, string path, int image)
-    {
-        var n = new TreeNode(text) { Tag = path, ImageIndex = image, SelectedImageIndex = image };
-        n.Nodes.Add(new TreeNode("") { Tag = DummyTag }); // 展開矢印を出すためのダミー
-        return n;
-    }
-
-    private async void OnTreeBeforeExpand(object? sender, TreeViewCancelEventArgs e)
-    {
-        var node = e.Node;
-        if (node == null || node.Nodes.Count != 1 || node.Nodes[0].Tag != DummyTag) return;
-        if (node.Tag is not string path) return;
-        node.Nodes[0].Text = "読み込み中...";
-        bool hidden = settings.ShowHidden;
-        List<string> dirs;
-        try
-        {
-            // 子フォルダーの列挙は別スレッドで（遅いドライブでも固まらない）
-            dirs = await Task.Run(() =>
-            {
-                var opts = new EnumerationOptions
-                {
-                    IgnoreInaccessible = true,
-                    AttributesToSkip = hidden ? 0 : FileAttributes.Hidden,
-                };
-                var l = Directory.EnumerateDirectories(path, "*", opts).ToList();
-                l.Sort((a, b) => NativeMethods.StrCmpLogicalW(Path.GetFileName(a), Path.GetFileName(b)));
-                return l;
-            });
-        }
-        catch
-        {
-            node.Nodes.Clear();
-            return;
-        }
-        tree.BeginUpdate();
-        node.Nodes.Clear();
-        int folder = IconCache.FolderIndex;
-        foreach (var d in dirs) node.Nodes.Add(MakeFolderNode(Path.GetFileName(d), d, folder));
-        tree.EndUpdate();
-    }
-
-    private void OnTreeNodeMouseClick(object? sender, TreeNodeMouseClickEventArgs e)
-    {
-        if (e.Node?.Tag is not string path) return;
-        var hit = tree.HitTest(e.Location);
-        if (hit.Location == TreeViewHitTestLocations.PlusMinus) return;
-        if (e.Button == MouseButtons.Left) ActivePane.Navigate(path);
-        else if (e.Button == MouseButtons.Middle) activeGroup.AddTab(path, select: false);
-    }
-
-    private void OnTreeKeyDown(object? sender, KeyEventArgs e)
-    {
-        if (e.KeyCode == Keys.Enter && tree.SelectedNode?.Tag is string path)
-        {
-            e.SuppressKeyPress = true;
-            ActivePane.Navigate(path);
-            ActivePane.FocusList();
-        }
-    }
-
-    private void OnTreeMenuOpening(object? sender, System.ComponentModel.CancelEventArgs e)
-    {
-        treeMenu.Items.Clear();
-        var node = tree.SelectedNode;
-        if (node?.Tag is string path)
-        {
-            treeMenu.Items.Add("開く", null, (s, a) => ActivePane.Navigate(path));
-            treeMenu.Items.Add("新しいウィンドウで開く", null, (s, a) => OpenFolderWindow(path));
-            treeMenu.Items.Add("新しいタブで開く", null, (s, a) => activeGroup.AddTab(path, select: true));
-            if (OtherPane(ActivePane) is { } other)
-                treeMenu.Items.Add("もう一方のペインで開く", null, (s, a) => other.Navigate(path));
-            if (node.Parent == favRoot)
-                treeMenu.Items.Add("お気に入りから削除", null, (s, a) => RemoveFavorite(path));
-            else
-                treeMenu.Items.Add("お気に入りに追加", null, (s, a) => AddFavorite(path));
-            treeMenu.Items.Add("パスをコピー", null, (s, a) => Clipboard.SetText(path));
-            treeMenu.Items.Add(new ToolStripSeparator());
-        }
-        treeMenu.Items.Add("ツリーを最新の情報に更新", null, (s, a) => BuildTree());
-        e.Cancel = false;
+        foreach (var pane in group1.Panes.Concat(group2.Panes)) pane.Reload();
     }
 }

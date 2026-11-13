@@ -11,6 +11,8 @@ internal sealed class PaneGroup : UserControl
 {
     public event EventHandler? GroupActivated;
     public event EventHandler? CurrentPathChanged;
+    /// <summary>タブ見出しへのドロップでコピー・移動が終わったあと（一覧の再読み込み用）。</summary>
+    public Action? FilesDropped;
     public Action<FilePane>? ConfigurePane;
     public Func<string, string>? ShortcutLabel;
     private readonly HeaderTabControl tabs = new() { Dock = DockStyle.Top, ShowToolTips = true };
@@ -53,7 +55,8 @@ internal sealed class PaneGroup : UserControl
             try { tabs.DoDragDrop(new DataObject("MyFiler.Tab", dragToken), DragDropEffects.Move); }
             finally { draggedPage = null; }
         };
-        tabs.DragEnter += OnTabDragOver;
+        tabs.DragEnter += (s, e) => { dropPageCache = null; OnTabDragOver(s, e); };
+        tabs.DragLeave += (s, e) => dropPageCache = null;
         tabs.DragOver += OnTabDragOver;
         tabs.DragDrop += OnTabDragDrop;
     }
@@ -63,12 +66,48 @@ internal sealed class PaneGroup : UserControl
         data?.GetData("MyFiler.Tab") is string token && token == dragToken;
     private void OnTabDragOver(object? sender, DragEventArgs e)
     {
-        e.Effect = IsTabDrag(e.Data) && TabAt(tabs.PointToClient(new Point(e.X, e.Y))) != null
-            ? DragDropEffects.Move : DragDropEffects.None;
+        if (!IsTabDrag(e.Data))
+        {
+            // ファイルのドロップ：そのタブのフォルダーへコピー・移動（規則は一覧と同じ）
+            var dir = FileDropFolder(TabAt(tabs.PointToClient(new Point(e.X, e.Y))));
+            e.Effect = dir != null && DropRules.Files(e.Data) is { } sources ? DropRules.Decide(e, sources, dir) : DragDropEffects.None;
+            return;
+        }
+        e.Effect = TabAt(tabs.PointToClient(new Point(e.X, e.Y))) != null ? DragDropEffects.Move : DragDropEffects.None;
     }
+
+    // ドラッグ中は同じタブを何度も調べるので、直前の結果を使い回す（ZIP かどうかの判定でディスクを読むため）
+    private TabPage? dropPageCache;
+    private string? dropFolderCache;
+
+    /// <summary>タブ page へファイルを落としたときのコピー先（ZIP の中・未設定なら null）。</summary>
+    private string? FileDropFolder(TabPage? page)
+    {
+        if (page == null) return null;
+        if (page == dropPageCache) return dropFolderCache;
+        string? dir;
+        if (page == displayed && pane != null) dir = pane.InZip || pane.CurrentPath == "" ? null : pane.CurrentPath;
+        else
+        {
+            var state = State(page);
+            dir = state.Zip != null || state.Path == "" || ZipSupport.TrySplit(state.Path, out _, out _) ? null : state.Path;
+        }
+        dropPageCache = page;
+        dropFolderCache = dir;
+        return dir;
+    }
+
     private void OnTabDragDrop(object? sender, DragEventArgs e)
     {
-        if (!IsTabDrag(e.Data)) return;
+        if (!IsTabDrag(e.Data))
+        {
+            var page = TabAt(tabs.PointToClient(new Point(e.X, e.Y)));
+            var dir = FileDropFolder(page);
+            dropPageCache = null;
+            if (dir == null || DropRules.Files(e.Data) is not { } sources) return;
+            DropRules.ExecuteLater(this, DropRules.Decide(e, sources, dir), sources, dir, () => FilesDropped?.Invoke());
+            return;
+        }
         var point = tabs.PointToClient(new Point(e.X, e.Y));
         var target = TabAt(point);
         if (target == null) return;

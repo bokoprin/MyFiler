@@ -169,6 +169,8 @@ internal sealed class FilePane : UserControl
         list.SearchForVirtualItem += OnSearchForVirtualItem;
         list.ColumnClick += (s, e) => SetSort(e.Column, e.Column == SortColumn ? !SortAscending : true, refresh: true);
         list.ItemActivate += (s, e) => OpenSelected();
+        list.BeforeLabelEdit += OnBeforeLabelEdit;
+        list.AfterLabelEdit += OnAfterLabelEdit;
         list.SelectedIndexChanged += (s, e) => UpdateStatusSoon();
         list.VirtualItemsSelectionRangeChanged += (s, e) => UpdateStatusSoon();
         list.MouseDown += OnListMouseDown;
@@ -192,13 +194,21 @@ internal sealed class FilePane : UserControl
         reloadTimer.Tick += (s, e) => { reloadTimer.Stop(); Reload(); };
 
         IconCache.Changed += OnIconsChanged;
+        iconRedrawTimer.Tick += (s, e) => RedrawAfterIcons();
+        overlayFlushTimer.Tick += (s, e) => FlushOverlays();
         // 状態マークの確認し直し（MyFiler が前面にあるときだけ。見えている行のみ）
-        overlayTimer.Tick += (s, e) => { if (Form.ActiveForm != null && Form.ActiveForm == FindForm()) RefreshOverlays(); };
+        // マークが1つも無いフォルダー（Git・SVN の管理外）では定期確認しない。
+        // 管理下になった場合はフォルダー監視の再読み込み・ウィンドウ切り替えで確認し直される。
+        overlayTimer.Tick += (s, e) => { if (anyOverlay && Form.ActiveForm != null && Form.ActiveForm == FindForm()) RefreshOverlays(); };
         overlayTimer.Start();
         SetActive(false);
         UpdateButtons();
         UpdateHeaders();
     }
+
+    // アイコン・種類名は拡張子ごとに少しずつ届くので、描き直しを短い間隔でまとめて1回にする
+    // （大きなウィンドウでは一覧全体の描き直し1回が数十ミリ秒かかるため）
+    private readonly System.Windows.Forms.Timer iconRedrawTimer = new() { Interval = 30 };
 
     private void OnIconsChanged()
     {
@@ -208,7 +218,15 @@ internal sealed class FilePane : UserControl
             try { BeginInvoke(OnIconsChanged); } catch (InvalidOperationException) { }
             return;
         }
-        rowCache.Clear(); list.Invalidate();
+        if (!iconRedrawTimer.Enabled) iconRedrawTimer.Start();
+    }
+
+    private void RedrawAfterIcons()
+    {
+        iconRedrawTimer.Stop();
+        if (IsDisposed) return;
+        rowCache.Clear();
+        list.Invalidate();
     }
 
     public void SetColumnWidths(int[]? widths)
@@ -320,6 +338,8 @@ internal sealed class FilePane : UserControl
         suspended = true; navigationVersion++; viewVersion++;
         viewCts?.Cancel();
         loadCts?.Cancel(); StopWatcher(); filterTimer.Stop(); reloadTimer.Stop();
+        folderSizeCts?.Cancel();                     // 裏に回ったタブのサイズ計算は中止
+        driveSpaceVersion++; driveSpaceText = "";   // 別のタブの空き容量を出さない
     }
     public void RestoreSession(Session state)
     {
@@ -466,6 +486,13 @@ internal sealed class FilePane : UserControl
     {
         if (CurrentPath == "") return;
         if (suspended) { dirty = true; return; }
+        if (renameEntry != null)
+        {
+            // 名前の編集中に読み込み直すと編集が閉じてしまうので、編集が終わるまで待つ
+            reloadTimer.Stop();
+            reloadTimer.Start();
+            return;
+        }
         var sel = SelectedEntries().Select(x => x.Name).ToList();
         int top = list.VirtualListSize > 0 ? (list.TopItem?.Index ?? 0) : 0;
         _ = LoadAsync(CurrentPath, sel, top, quiet: true);
@@ -535,12 +562,14 @@ internal sealed class FilePane : UserControl
             suppressFilter = false;
             if (zipFile == null) StartWatcher(path);
             else StopWatcher();
+            folderSizeCts?.Cancel(); // 前のフォルダーのサイズ計算は中止
         }
         txtAddress.Text = path;
         await ApplyViewAsync(select, topIndex, scrollToTop: changed);
         if (version != navigationVersion || IsDisposed) return false;
         if (zipFile == null && watcher == null) StartWatcher(path);
         UpdateButtons();
+        RefreshDriveSpace(forceRead: !changed);
         if (changed) PathChanged?.Invoke(this, EventArgs.Empty);
         else RefreshOverlays(); // 同じフォルダーの再読み込み（ファイル変更時など）は状態マークも確認し直す
         return true;
@@ -752,7 +781,7 @@ internal sealed class FilePane : UserControl
         var item = new ListViewItem(f.Name, IconCache.WithOverlay(IconCache.ForEntry(f), overlay));
         item.SubItems.Add(f.Modified.ToString("yyyy/MM/dd HH:mm"));
         item.SubItems.Add(IconCache.TypeName(f));
-        item.SubItems.Add(f.IsDir ? "" : $"{(f.Size + 1023) / 1024:N0} KB");
+        item.SubItems.Add(f.IsDir ? (FolderSize(f) is long folderSize ? Format.ColumnSize(folderSize) : "") : Format.ColumnSize(f.Size));
         if (f.IsHidden) item.ForeColor = SystemColors.GrayText;
         e.Item = item;
         // 再描画による行・文字列の再生成を減らし、巨大一覧でも保持数は固定上限。
@@ -772,9 +801,12 @@ internal sealed class FilePane : UserControl
         return -1;
     }
 
+    private bool anyOverlay; // 表示中のフォルダーにマーク付きの項目が1つでもあるか
+
     private void ResetOverlays()
     {
         overlayToken++;
+        anyOverlay = false;
         overlays.Clear();
         overlayPending.Clear();
         overlayBatch.Clear();
@@ -787,12 +819,16 @@ internal sealed class FilePane : UserControl
         overlayBatch.Add(name);
         if (overlayFlushScheduled || !IsHandleCreated) return;
         overlayFlushScheduled = true;
-        // 1回の描画で必要になった行をまとめて問い合わせる
-        BeginInvoke(FlushOverlays);
+        // 描画で必要になった行をまとめて問い合わせる。フォルダーを開いた直後の描画が終わってから始め、
+        // 移動直後の忙しい時間に判定処理（他社製）と画面の処理が取り合わないようにする。
+        overlayFlushTimer.Start();
     }
+
+    private readonly System.Windows.Forms.Timer overlayFlushTimer = new() { Interval = 60 };
 
     private void FlushOverlays()
     {
+        overlayFlushTimer.Stop();
         overlayFlushScheduled = false;
         if (overlayBatch.Count == 0) return;
         var names = overlayBatch.ToArray();
@@ -818,20 +854,31 @@ internal sealed class FilePane : UserControl
         if (token != overlayToken || IsDisposed) return;
         foreach (var n in names) overlayPending.Remove(n);
         if (results == null) return; // 処理されなかった分は、次に描画されたときに問い合わせ直す
-        bool changed = false;
+        HashSet<string>? changed = null;
         foreach (var (name, icon) in results)
         {
+            if (icon > 0) anyOverlay = true;
             bool known = overlays.TryGetValue(name, out var old);
             if (known && old == icon) continue;
             overlays[name] = icon;
-            if (known || icon > 0) changed = true;
+            if (known || icon > 0) (changed ??= new(StringComparer.OrdinalIgnoreCase)).Add(name);
         }
-        // 見た目が変わった行があるときだけ描き直す
-        if (changed)
-        {
-            rowCache.Clear();
-            list.Invalidate();
-        }
+        // 見た目が変わった行だけ作り直して描き直す
+        // （大きなウィンドウでは一覧全体の描き直しが重いため、全体は描き直さない）
+        if (changed != null) RedrawRows(changed);
+    }
+
+    /// <summary>名前が names に含まれる行の表示を作り直す（見えている行だけ描き直す）。</summary>
+    private void RedrawRows(HashSet<string> names)
+    {
+        foreach (var index in rowCache.Keys.Where(i => i < view.Count && names.Contains(view[i].Name)).ToList())
+            rowCache.Remove(index);
+        if (!list.IsHandleCreated || view.Count == 0) return;
+        int top = Math.Clamp(list.TopItem?.Index ?? 0, 0, view.Count - 1);
+        int rowHeight = Math.Max(1, list.GetItemRect(top).Height);
+        int end = Math.Min(view.Count - 1, top + list.ClientSize.Height / rowHeight + 1);
+        for (int i = top; i <= end; i++)
+            if (names.Contains(view[i].Name)) list.RedrawItems(i, i, invalidateOnly: true);
     }
 
     /// <summary>見えている行の状態マークを確認し直す（コミット後などの変化を反映）。</summary>
@@ -906,18 +953,120 @@ internal sealed class FilePane : UserControl
             long size = 0;
             foreach (int i in list.SelectedIndices)
                 if (i < view.Count && !view[i].IsDir) size += view[i].Size;
-            s += $"    {selCount:N0} 個選択    {HumanSize(size)}";
+            s += $"    {selCount:N0} 個選択    {Format.Size(size)}";
         }
+        if (driveSpaceText != "") s += "    " + driveSpaceText;
         lblStatus.Text = s;
     }
 
-    private static string HumanSize(long size)
+    // ================= ドライブの空き容量（ステータス欄） =================
+
+    private string driveSpaceText = "";
+    private int driveSpaceVersion;
+
+    /// <summary>表示中のフォルダーがあるドライブの空き容量を、別スレッドで取得してステータス欄に出す。</summary>
+    private async void RefreshDriveSpace(bool forceRead)
     {
-        string[] units = { "バイト", "KB", "MB", "GB", "TB" };
-        double v = size;
-        int u = 0;
-        while (v >= 1024 && u < units.Length - 1) { v /= 1024; u++; }
-        return u == 0 ? $"{size:N0} バイト" : $"{v:0.##} {units[u]}";
+        int version = ++driveSpaceVersion;
+        var path = zipFile ?? CurrentPath;
+        if (path == "") return;
+        if (forceRead) DriveSpace.Invalidate(path); // ファイルが増減した後は読み直す
+        var space = await DriveSpace.GetAsync(path);
+        if (version != driveSpaceVersion || IsDisposed) return;
+        var text = space == null ? "" : DriveSpace.Describe(space.Value);
+        if (text == driveSpaceText) return;
+        driveSpaceText = text;
+        UpdateStatusSoon();
+    }
+
+    // ================= フォルダーのサイズ（求めたときだけ計算） =================
+
+    private readonly Dictionary<string, long> folderSizes = new(StringComparer.OrdinalIgnoreCase);
+    private string folderSizeFolder = "";
+    private CancellationTokenSource? folderSizeCts;
+
+    /// <summary>計算済みのフォルダーのサイズ（このフォルダーで計算したものだけ）。</summary>
+    private long? FolderSize(FileEntry f) =>
+        f.IsDir && FileOps.PathEquals(folderSizeFolder, CurrentPath) && folderSizes.TryGetValue(f.Name, out var size) ? size : null;
+
+    /// <summary>
+    /// 選択中のフォルダー（何も選んでいなければ表示中のフォルダー全体）のサイズを、別スレッドで計算する。
+    /// 結果は「サイズ」列とステータス欄に出す。別のフォルダーへ移ると中止する。
+    /// </summary>
+    private async void CalculateFolderSizes()
+    {
+        if (InZip || CurrentPath == "") return;
+        var sel = SelectedEntries();
+        bool wholeFolder = sel.Count == 0;
+        var targets = wholeFolder
+            ? new List<(string Name, string Path)> { ("", CurrentPath) }
+            : sel.Where(e => e.IsDir).Select(e => (e.Name, e.FullPath)).ToList();
+        if (targets.Count == 0) return;
+
+        folderSizeCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        folderSizeCts = cts;
+        var folder = CurrentPath;
+        var progress = new Progress<(long Bytes, long Files)>(p =>
+        {
+            if (!cts.IsCancellationRequested) lblStatus.Text = $"サイズを計算中… {Format.Size(p.Bytes)}（{p.Files:N0} 個のファイル）";
+        });
+        try
+        {
+            var result = await Task.Run(() => SumSizes(targets, progress, cts.Token), cts.Token);
+            if (cts.IsCancellationRequested || IsDisposed || !FileOps.PathEquals(folder, CurrentPath)) return;
+            if (!FileOps.PathEquals(folderSizeFolder, folder)) { folderSizes.Clear(); folderSizeFolder = folder; }
+            foreach (var (name, bytes) in result.Each) if (name != "") folderSizes[name] = bytes;
+            rowCache.Clear();
+            list.Invalidate();
+            string what = wholeFolder ? "このフォルダー" : targets.Count == 1 ? targets[0].Name : $"{targets.Count} 個のフォルダー";
+            lblStatus.Text = $"{what} のサイズ: {Format.Size(result.Bytes)}（{result.Files:N0} 個のファイル）";
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            Program.Log(ex);
+            if (!IsDisposed) lblStatus.Text = "サイズを計算できませんでした: " + ex.Message;
+        }
+        finally
+        {
+            if (folderSizeCts == cts) folderSizeCts = null;
+            cts.Dispose();
+        }
+    }
+
+    private static (List<(string Name, long Bytes)> Each, long Bytes, long Files) SumSizes(
+        List<(string Name, string Path)> targets, IProgress<(long, long)> progress, CancellationToken token)
+    {
+        var each = new List<(string, long)>(targets.Count);
+        long bytes = 0, files = 0;
+        var reported = System.Diagnostics.Stopwatch.StartNew();
+        var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 };
+        foreach (var (name, path) in targets)
+        {
+            long one = 0;
+            // 長さだけを読む（FileInfo を作らない）。ジャンクション等の先はたどらない（二重計上・無限ループ防止）
+            var entries = new System.IO.Enumeration.FileSystemEnumerable<long>(path,
+                (ref System.IO.Enumeration.FileSystemEntry e) => e.IsDirectory ? -1 : e.Length, options)
+            {
+                ShouldRecursePredicate = (ref System.IO.Enumeration.FileSystemEntry e) => (e.Attributes & FileAttributes.ReparsePoint) == 0,
+            };
+            foreach (var length in entries)
+            {
+                token.ThrowIfCancellationRequested();
+                if (length < 0) continue;
+                one += length;
+                bytes += length;
+                files++;
+                if (reported.ElapsedMilliseconds >= 200)
+                {
+                    progress.Report((bytes, files));
+                    reported.Restart();
+                }
+            }
+            each.Add((name, one));
+        }
+        return (each, bytes, files);
     }
 
     private void UpdateButtons()
@@ -1132,22 +1281,65 @@ internal sealed class FilePane : UserControl
         ReloadAndSelect(next == null ? null : new List<string> { next.Name });
     }
 
+    // ---------- 名前の変更（一覧上でそのまま編集） ----------
+    private FileEntry? renameEntry; // 編集中の項目（編集していなければ null）
+
+    /// <summary>選択中の1項目の名前を、一覧上でそのまま編集し始める（F2・右クリックの「名前の変更」）。</summary>
     private void RenameSelected()
     {
         if (RejectInZip("名前の変更")) return;
-        var sel = SelectedEntries();
-        if (sel.Count != 1) return;
-        var e = sel[0];
-        int selLen = e.IsDir ? e.Name.Length : Path.GetFileNameWithoutExtension(e.Name).Length;
-        if (selLen == 0) selLen = e.Name.Length;
-        var newName = InputDialog.Show(Owner, "名前の変更", "新しい名前:", e.Name, selLen);
-        if (string.IsNullOrEmpty(newName) || newName == e.Name) return;
+        if (list.SelectedIndices.Count != 1 || !list.IsHandleCreated) return;
+        int index = list.SelectedIndices[0];
+        if (index < 0 || index >= view.Count) return;
+        renameEntry = view[index];
+        list.EnsureVisible(index);
+        // 操作で始めたときだけ編集できるようにする（クリックしただけで編集状態になる誤操作を防ぐ）
+        list.LabelEdit = true;
+        list.Items[index].BeginEdit();
+    }
+
+    private void OnBeforeLabelEdit(object? sender, LabelEditEventArgs e)
+    {
+        var entry = renameEntry;
+        if (entry == null || e.Item < 0 || e.Item >= view.Count || view[e.Item] != entry)
+        {
+            e.CancelEdit = true;
+            list.LabelEdit = false;
+            renameEntry = null;
+            return;
+        }
+        // エクスプローラーと同じく、拡張子より前を選んだ状態で始める
+        int length = entry.IsDir ? entry.Name.Length : Path.GetFileNameWithoutExtension(entry.Name).Length;
+        if (length == 0) length = entry.Name.Length;
+        BeginInvoke(() =>
+        {
+            var edit = NativeMethods.SendMessage(list.Handle, NativeMethods.LVM_GETEDITCONTROL, IntPtr.Zero, IntPtr.Zero);
+            if (edit != IntPtr.Zero) NativeMethods.SendMessage(edit, NativeMethods.EM_SETSEL, IntPtr.Zero, length);
+        });
+    }
+
+    private void OnAfterLabelEdit(object? sender, LabelEditEventArgs e)
+    {
+        // 仮想一覧なので一覧の文字は書き換えない（名前を変えたら読み込み直して反映する）
+        e.CancelEdit = true;
+        list.LabelEdit = false;
+        var entry = renameEntry;
+        renameEntry = null;
+        if (entry == null || e.Label == null) return; // Esc で取り消し
+        var newName = e.Label.Trim();
+        // 編集欄が閉じてから実行する（エラー表示や再読み込みが編集の後始末とぶつからないように）
+        BeginInvoke(() => CommitRename(entry, newName));
+    }
+
+    private void CommitRename(FileEntry entry, string newName)
+    {
+        if (string.IsNullOrEmpty(newName) || newName == entry.Name) return;
         if (newName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
         {
             ShowError("ファイル名に次の文字は使えません:\n\\ / : * ? \" < > |");
             return;
         }
-        if (FileOps.Rename(Owner, e.FullPath, newName)) ReloadAndSelect(new List<string> { newName });
+        if (FileOps.Rename(Owner, entry.FullPath, newName)) ReloadAndSelect(new List<string> { newName });
     }
 
     private void NewFolder()
@@ -1367,6 +1559,8 @@ internal sealed class FilePane : UserControl
             x.Add(new("フォルダーに展開", () => ExtractZipToFolder(single)));
         if (x.Count > 0) x.Add(ShellContextMenu.MenuExtra.Separator);
         x.Add(new("パスをコピー\t" + KeyLabel("CopyPaths"), CopyPaths));
+        if (sel.Count == 0 || sel.Any(e => e.IsDir))
+            x.Add(new(sel.Count == 0 ? "このフォルダーのサイズを計算" : "フォルダーのサイズを計算", CalculateFolderSizes));
         var favTarget = single is { IsDir: true } ? single.FullPath : CurrentPath;
         x.Add(new("お気に入りに追加", () => AddFavorite?.Invoke(favTarget)));
         if (sel.Count == 0)
@@ -1432,6 +1626,8 @@ internal sealed class FilePane : UserControl
         }
         menu.Items.Add(new ToolStripSeparator());
         Add("パスをコピー", CopyPaths, KeyLabel("CopyPaths"));
+        if (!zip && (!has || sel.Any(x => x.IsDir)))
+            Add(has ? "フォルダーのサイズを計算" : "このフォルダーのサイズを計算", CalculateFolderSizes);
         if (!zip)
         {
             Add("新しいフォルダー", NewFolder, KeyLabel("NewFolder"));
@@ -1516,56 +1712,26 @@ internal sealed class FilePane : UserControl
         return (CurrentPath, -1);
     }
 
-    private static DragDropEffects DecideEffect(DragEventArgs e, string[] sources, string target)
-    {
-        foreach (var s in sources)
-        {
-            // 自分自身や自分の中へは不可
-            if (FileOps.PathEquals(s, target) ||
-                target.StartsWith(s.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase))
-                return DragDropEffects.None;
-        }
-        DragDropEffects effect;
-        if ((e.KeyState & 8) != 0) effect = DragDropEffects.Copy;        // Ctrl
-        else if ((e.KeyState & 4) != 0) effect = DragDropEffects.Move;   // Shift
-        else
-        {
-            // エクスプローラーと同じ：同じドライブなら移動、違うドライブならコピー
-            bool sameRoot = sources.All(s => string.Equals(Path.GetPathRoot(s), Path.GetPathRoot(target), StringComparison.OrdinalIgnoreCase));
-            effect = sameRoot ? DragDropEffects.Move : DragDropEffects.Copy;
-        }
-        if ((e.AllowedEffect & effect) == 0)
-            effect = (e.AllowedEffect & DragDropEffects.Copy) != 0 ? DragDropEffects.Copy : DragDropEffects.None;
-        if (effect == DragDropEffects.Move && sources.All(s => FileOps.PathEquals(Path.GetDirectoryName(s), target)))
-            return DragDropEffects.None;
-        return effect;
-    }
-
     private void OnDragOver(object? sender, DragEventArgs e)
     {
-        if (e.Data?.GetData(DataFormats.FileDrop) is not string[] sources || sources.Length == 0)
+        if (DropRules.Files(e.Data) is not { } sources)
         {
             e.Effect = DragDropEffects.None;
             return;
         }
         var (dir, index) = DropTarget(e);
-        e.Effect = dir == null ? DragDropEffects.None : DecideEffect(e, sources, dir);
+        e.Effect = dir == null ? DragDropEffects.None : DropRules.Decide(e, sources, dir);
         SetDropHighlight(e.Effect == DragDropEffects.None ? -1 : index);
     }
 
     private void OnDragDrop(object? sender, DragEventArgs e)
     {
         SetDropHighlight(-1);
-        if (e.Data?.GetData(DataFormats.FileDrop) is not string[] sources || sources.Length == 0) return;
+        if (DropRules.Files(e.Data) is not { } sources) return;
         var (dir, _) = DropTarget(e);
         if (dir == null) return;
-        var effect = DecideEffect(e, sources, dir);
-        if (effect == DragDropEffects.None) return;
-        // ドラッグ元（エクスプローラー等）を待たせないよう、ドロップ処理が終わってから実行する
-        BeginInvoke(() =>
+        DropRules.ExecuteLater(this, DropRules.Decide(e, sources, dir), sources, dir, () =>
         {
-            if (effect == DragDropEffects.Move) FileOps.Move(Owner, sources, dir);
-            else FileOps.Copy(Owner, sources, dir);
             Reload();
             GetOtherPane?.Invoke()?.Reload();
         });
@@ -1632,6 +1798,10 @@ internal sealed class FilePane : UserControl
         {
             IconCache.Changed -= OnIconsChanged;
             overlayTimer.Dispose();
+            iconRedrawTimer.Dispose();
+            overlayFlushTimer.Dispose();
+            folderSizeCts?.Cancel();
+            driveSpaceVersion++;
             overlayToken++;
             navigationVersion++; viewVersion++;
             viewCts?.Cancel();
@@ -1644,65 +1814,5 @@ internal sealed class FilePane : UserControl
             tip.Dispose();
         }
         base.Dispose(disposing);
-    }
-}
-
-/// <summary>ちらつき防止＋エクスプローラー風の見た目の ListView。</summary>
-internal sealed class FileListView : ListView
-{
-    internal bool ColumnsReady { get; private set; }
-    internal event EventHandler? UserColumnWidthsChanged;
-    /// <summary>右クリック・メニューキー・Shift+F10。引数は (画面座標, キーボード操作か)。</summary>
-    public event Action<Point, bool>? ContextMenuRequested;
-
-    public FileListView() => DoubleBuffered = true;
-
-    protected override void WndProc(ref Message m)
-    {
-        const int WM_CONTEXTMENU = 0x7B;
-        // 列見出しの右クリック（wParam が見出しのハンドル）は対象外
-        if (m.Msg == WM_CONTEXTMENU && m.WParam == Handle && ContextMenuRequested != null)
-        {
-            int lp = unchecked((int)(long)m.LParam);
-            bool keyboard = lp == -1;
-            var pt = keyboard ? Point.Empty : new Point((short)(lp & 0xFFFF), (short)((lp >> 16) & 0xFFFF));
-            ContextMenuRequested(pt, keyboard);
-            return;
-        }
-        // HDN_ENDTRACK / HDN_DIVIDERDBLCLICK (ANSI / Unicode)。自動DPI補正の幅変更は保存しない。
-        bool resized = m.Msg == 0x4e && m.LParam != IntPtr.Zero &&
-            System.Runtime.InteropServices.Marshal.PtrToStructure<HeaderNotify>(m.LParam).Code is -307 or -327 or -305 or -325;
-        base.WndProc(ref m);
-        if (resized) UserColumnWidthsChanged?.Invoke(this, EventArgs.Empty);
-    }
-    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-    private struct HeaderNotify { public IntPtr From, Id; public int Code; }
-
-    protected override void OnHandleCreated(EventArgs e)
-    {
-        if (Thread.CurrentThread.GetApartmentState() != ApartmentState.STA)
-        {
-            throw new InvalidOperationException("一覧をUIスレッド以外で生成しようとしました。");
-        }
-        base.OnHandleCreated(e);
-        NativeMethods.SetWindowTheme(Handle, "Explorer", null);
-        ColumnsReady = true;
-    }
-    protected override void OnHandleDestroyed(EventArgs e)
-    {
-        ColumnsReady = false;
-        base.OnHandleDestroyed(e);
-    }
-}
-
-/// <summary>エクスプローラー風の見た目の TreeView。</summary>
-internal sealed class ExplorerTreeView : TreeView
-{
-    public ExplorerTreeView() => DoubleBuffered = true;
-
-    protected override void OnHandleCreated(EventArgs e)
-    {
-        base.OnHandleCreated(e);
-        NativeMethods.SetWindowTheme(Handle, "Explorer", null);
     }
 }
