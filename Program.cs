@@ -9,6 +9,8 @@ internal static class Program
     {
         // 引数 = 開くフォルダー（既定のファイラーとして呼ばれたとき等）
         var startPath = CleanArg(string.Join(" ", args));
+        // 設定ファイルの読み込みと、最初に開くフォルダーの読み取りを、画面の準備と並行して別スレッドで始める
+        var startup = Task.Run(() => LoadSettingsAndPrefetch(startPath));
 
         // 想定外のエラーでアプリごと落ちないようにする（内容は error.log に残す）
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
@@ -21,7 +23,17 @@ internal static class Program
         ApplicationConfiguration.Initialize();
         if (SystemFonts.MessageBoxFont is { } font) Application.SetDefaultFont(font);
         Task.Run(ZipSupport.CleanupTemp);
-        Application.Run(new MainForm(startPath));
+        Application.Run(new MainForm(startPath, initialSettings: startup.GetAwaiter().GetResult()));
+    }
+
+    private static Settings LoadSettingsAndPrefetch(string? startPath)
+    {
+        var settings = Settings.Load();
+        // 最初に表示するのは、パス指定があればそのフォルダー、無ければ前回の左（上）側で選ばれていたタブ
+        var first = startPath ?? settings.Tabs1?.ElementAtOrDefault(settings.TabIndex1)?.Path ?? settings.Pane1?.Path;
+        if (!string.IsNullOrEmpty(first) && !first.Contains(".zip", StringComparison.OrdinalIgnoreCase))
+            DirectoryReader.Prefetch(first, settings.ShowHidden);
+        return settings;
     }
 
     /// <summary>現在と同じ実行ファイルで、独立したウィンドウを開く。</summary>

@@ -228,6 +228,7 @@ dotnet tests/bin/Release/net10.0-windows/MyFiler.Checks.dll --shortcuts --everyt
 | 一覧の描き直しを減らす（大きなウィンドウでは1回の描き直しが数十ミリ秒かかるため）：状態マークが変わった行だけ描き直す。アイコン・種類名の到着による描き直しは30ミリ秒にまとめて1回 | `FilePane.cs` `RedrawRows`・`OnIconsChanged` |
 | 状態マークの問い合わせは、フォルダーを開いた直後の描画が終わってから（約60ミリ秒後）始める。マークが1つも無いフォルダー（管理外）では3秒ごとの確認をしない | `FilePane.cs` `QueueOverlay`・`overlayTimer` |
 | 空き容量・フォルダーのサイズ・ツリーの子フォルダーは別スレッドで取得する | `DriveSpace.cs`、`FilePane.CalculateFolderSizes`、`FolderTree.cs` |
+| 起動を軽くする：設定ファイルの読み込みと最初に開くフォルダーの読み取りを、起動直後から別スレッドで並行して始め、読み終わっていればその場で一覧に反映して最初の描画に間に合わせる（空の一覧を描いてから描き直さない）。並べ替え・絞り込みが不要な一覧の反映は別スレッドを経由しない。ツリーを隠しているときは表示するまで作らない | `Program.cs` `LoadSettingsAndPrefetch`、`DirectoryReader.Prefetch`、`FilePane.RestoreSession`・`ApplyViewAsync`、`MainForm.cs` `treeBuildPending` |
 
 ## ファイル構成
 

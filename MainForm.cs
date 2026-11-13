@@ -26,6 +26,7 @@ internal sealed class MainForm : Form
     private readonly SplitContainer mainSplit = new() { Dock = DockStyle.Fill, FixedPanel = FixedPanel.Panel1 };
     private readonly SplitContainer paneSplit = new() { Dock = DockStyle.Fill };
     private readonly FolderTree tree = new();
+    private bool treeBuildPending; // ツリーを隠して起動したので、まだ作っていない
     private readonly PaneGroup group1 = new() { Dock = DockStyle.Fill };
     private readonly PaneGroup group2 = new() { Dock = DockStyle.Fill };
     private PaneGroup activeGroup;
@@ -158,7 +159,8 @@ internal sealed class MainForm : Form
         FilePane.ShowOverlays = settings.ShowOverlays;
         SetHorizontal(settings.Horizontal);
         SetDual(settings.DualPane);
-        tree.Build();
+        // ツリーを隠しているときは、表示するまで作らない（起動を軽くする）
+        if (settings.ShowTree) tree.Build(); else treeBuildPending = true;
 
         group1.ShortcutLabel = group2.ShortcutLabel = id => Shortcuts.Label(settings, id);
         group1.SetShowHidden(settings.ShowHidden);
@@ -607,6 +609,7 @@ internal sealed class MainForm : Form
             miTree.Checked = !miTree.Checked;
             settings.ShowTree = miTree.Checked;
             mainSplit.Panel1Collapsed = !miTree.Checked;
+            if (miTree.Checked && treeBuildPending) { treeBuildPending = false; tree.Build(); }
             SyncTree();
         });
         miHidden = new ToolStripMenuItem("隠しファイルを表示(&H)", null, (s, e) =>

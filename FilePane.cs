@@ -360,6 +360,13 @@ internal sealed class FilePane : UserControl
         // 破棄・タブ変更後に残った復元要求は実行しない。
         _ = Handle;
         int restoreVersion = navigationVersion;
+        if (DirectoryReader.HasReadyPrefetch(state.Path, showHidden))
+        {
+            // 起動時の先読みが読み終わっているときは、その場で開いて最初の描画に間に合わせる
+            // （先読みが無い・まだのとき、タブ切り替えなどは従来どおり後回しにする）
+            _ = RestorePathAsync(state, navigationVersion + 1);
+            return;
+        }
         BeginInvoke(() =>
         {
             if (!IsDisposed && !suspended && restoreVersion == navigationVersion)
@@ -514,23 +521,30 @@ internal sealed class FilePane : UserControl
         (List<FileEntry> Entries, string? Zip, long Bytes) loaded;
         try
         {
-            await workSlots.WaitAsync(cts.Token);
-            try { loaded = await Task.Run(() =>
+            // 起動時の先読み（Program.Main）が終わっていれば、待たずにそのまま使う。
+            // 最初の描画に一覧の中身を間に合わせ、「空の一覧を描いてから中身を描き直す」を省く。
+            var prefetched = DirectoryReader.TakePrefetched(path, hidden);
+            if (prefetched is { IsCompletedSuccessfully: true }) loaded = Prepare(prefetched.Result, null);
+            else
             {
-                List<FileEntry> entries;
-                string? archive = null;
-                if (ZipSupport.TrySplit(path, out var zip, out var inner))
+                await workSlots.WaitAsync(cts.Token);
+                try { loaded = await Task.Run(() =>
                 {
-                    entries = ZipSupport.Enumerate(zip, inner, cts.Token);
-                    archive = zip;
-                }
-                else entries = DirectoryReader.Read(path, hidden, cts.Token);
+                    if (prefetched != null) return Prepare(prefetched.GetAwaiter().GetResult(), null);
+                    if (ZipSupport.TrySplit(path, out var zip, out var inner))
+                        return Prepare(ZipSupport.Enumerate(zip, inner, cts.Token), zip);
+                    return Prepare(DirectoryReader.Read(path, hidden, cts.Token), null);
+                }, cts.Token); } finally { workSlots.Release(); }
+            }
+
+            (List<FileEntry>, string?, long) Prepare(List<FileEntry> entries, string? archive)
+            {
                 // Shell の種類名取得を伴わないソートは UI を止めずに実行。
                 if (sortColumn != ColType)
                     entries.Sort((a, b) => CompareEntries(a, b, sortColumn, sortAscending));
                 cts.Token.ThrowIfCancellationRequested();
                 return (entries, archive, entries.Sum(x => 96L + x.Name.Length * 2L));
-            }, cts.Token); } finally { workSlots.Release(); }
+            }
         }
         catch (OperationCanceledException) { return false; }
         catch (Exception ex)
@@ -656,6 +670,16 @@ internal sealed class FilePane : UserControl
         int column = SortColumn; bool ascending = SortAscending, sort = sortDirty;
         string filter = txtFilter.Text.Trim();
         viewCts?.Cancel();
+        if (!sort && filter.Length == 0)
+        {
+            // 並べ替えも絞り込みも不要なら別スレッドに渡す仕事が無いので、待たずにそのまま反映する
+            // （別スレッドとの往復の分だけ表示が遅れるのを避ける）
+            viewCts = null;
+            if (IsDisposed || suspended) return;
+            sortDirty = false; view = source; rowCache.Clear();
+            PublishView(selectNames, topIndex, scrollToTop);
+            return;
+        }
         using var cancellation = new CancellationTokenSource();
         viewCts = cancellation;
         var token = cancellation.Token;
