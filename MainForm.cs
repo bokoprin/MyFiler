@@ -348,6 +348,9 @@ internal sealed class MainForm : Form, IMessageFilter
             case "Favorite": AddFavorite(ActivePane.CurrentPath); break;
             case "Help": ShowHelp(); break;
             case "Everything": EverythingSearch.Open(this, settings.EverythingPath, ActivePane); break;
+            case "OpenNeovim": ExternalApps.OpenNeovim(this, settings.NeovimPath, ActivePane); break;
+            case "OpenTerminal": ExternalApps.OpenTerminal(this, ActivePane); break;
+            case "OpenWsl": ExternalApps.OpenWsl(this, ActivePane); break;
             default: return ActivePane.ExecuteShortcut(item.Id);
         }
         return true;
@@ -555,6 +558,7 @@ internal sealed class MainForm : Form, IMessageFilter
         settings.ShortcutKeys = Shortcuts.Copy(dialog.Bindings);
         settings.ShortcutVersion = 2;
         settings.EverythingPath = dialog.EverythingPath;
+        settings.NeovimPath = dialog.NeovimPath;
         persistSettings(true, false, false);
         UpdateShortcutLabels();
         foreach (var pane in group1.Panes.Concat(group2.Panes)) pane.UpdateShortcutHints();
@@ -570,6 +574,9 @@ internal sealed class MainForm : Form, IMessageFilter
             ["フォルダーツリー"] = "Tree", ["隠しファイルを表示"] = "Hidden",
             ["現在のフォルダーを追加"] = "Favorite", ["キー操作一覧"] = "Help",
             ["Everythingで現在のフォルダーを検索"] = "Everything",
+            ["Neovimで現在のフォルダーを開く"] = "OpenNeovim",
+            ["ターミナルで現在のフォルダーを開く"] = "OpenTerminal",
+            ["WSLで現在のフォルダーを開く"] = "OpenWsl",
         };
         void Update(ToolStripItemCollection items)
         {
@@ -697,6 +704,12 @@ internal sealed class MainForm : Form, IMessageFilter
             { ShortcutKeyDisplayString = "Ctrl+Shift+T" });
         file.DropDownItems.Add(new ToolStripMenuItem("Everythingで現在のフォルダーを検索", null,
             (s, e) => EverythingSearch.Open(this, settings.EverythingPath, ActivePane)));
+        file.DropDownItems.Add(new ToolStripMenuItem("Neovimで現在のフォルダーを開く", null,
+            (s, e) => ExternalApps.OpenNeovim(this, settings.NeovimPath, ActivePane)));
+        file.DropDownItems.Add(new ToolStripMenuItem("ターミナルで現在のフォルダーを開く", null,
+            (s, e) => ExternalApps.OpenTerminal(this, ActivePane)));
+        file.DropDownItems.Add(new ToolStripMenuItem("WSLで現在のフォルダーを開く", null,
+            (s, e) => ExternalApps.OpenWsl(this, ActivePane)));
         file.DropDownItems.Add(new ToolStripSeparator());
         file.DropDownItems.Add(new ToolStripMenuItem("設定フォルダーを開く(&S)", null,
             (s, e) => { Directory.CreateDirectory(Settings.Dir); ActivePane.Navigate(Settings.Dir); }));

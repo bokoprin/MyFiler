@@ -78,6 +78,20 @@ internal static class ShortcutChecks
         var start = EverythingSearch.CreateStartInfo("Everything.exe", folder);
         Check(!start.UseShellExecute && start.ArgumentList.SequenceEqual(new[] { "-newwindow", "-path", folder }), "Everything receives folder as one argument");
         Check(EverythingSearch.FindExecutable(Path.Combine(root, "missing.exe")) == null, "missing configured executable detected");
+        var nvim = ExternalApps.CreateNeovimStartInfo("nvim.exe", folder);
+        Check(!nvim.UseShellExecute && nvim.WorkingDirectory == folder && nvim.ArgumentList.SequenceEqual(new[] { "." }), "Neovim opens in current folder");
+        Check(ExternalApps.FindNeovim(Path.Combine(root, "missing-nvim.exe")) == null, "missing configured nvim detected");
+        Check(Shortcuts.KeysFor(new Settings(), Shortcuts.All.Single(x => x.Id == "OpenNeovim")).SequenceEqual([Keys.Control | Keys.Alt | Keys.N]), "Neovim default key is Ctrl+Alt+N");
+        Check(Shortcuts.Validate(new Settings()) == null, "default shortcuts have no conflicts");
+        var wt = ExternalApps.CreateTerminalStartInfo("wt.exe", "pwsh.exe", @"C:\a;b");
+        Check(wt.FileName == "wt.exe" && wt.ArgumentList.SequenceEqual(new[] { "-d", @"C:\a\;b" }), "Windows Terminal opens folder, ';' escaped");
+        var shell = ExternalApps.CreateTerminalStartInfo(null, "pwsh.exe", folder);
+        Check(shell.FileName == "pwsh.exe" && shell.WorkingDirectory == folder && shell.ArgumentList.Count == 0, "shell fallback opens in folder");
+        Check(ExternalApps.CreateWslStartInfo("wsl.exe", folder).ArgumentList.SequenceEqual(new[] { "--cd", folder }), "WSL opens Windows folder");
+        Check(ExternalApps.CreateWslStartInfo("wsl.exe", @"\\wsl.localhost\Ubuntu\home\me\src").ArgumentList
+            .SequenceEqual(new[] { "-d", "Ubuntu", "--cd", "/home/me/src" }), "WSL UNC path opens in its distribution");
+        Check(ExternalApps.CreateWslStartInfo("wsl.exe", @"\\wsl$\Ubuntu").ArgumentList
+            .SequenceEqual(new[] { "-d", "Ubuntu", "--cd", "/" }), "WSL distribution root");
         if (everything)
         {
             var before = Windows();

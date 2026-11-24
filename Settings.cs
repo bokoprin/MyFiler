@@ -38,6 +38,8 @@ internal sealed class Settings
     public int ZoomStep { get; set; } = 10;
     public static readonly int[] ZoomSteps = [10, 20, 25, 50];
     public string EverythingPath { get; set; } = "";
+    /// <summary>nvim.exe の場所。空欄なら PATH などから自動検出。</summary>
+    public string NeovimPath { get; set; } = "";
     public List<string> Favorites { get; set; } = new();
 
     public sealed class PaneState
@@ -114,6 +116,7 @@ internal sealed class Settings
                 document[nameof(ShortcutKeys)] = JsonSerializer.SerializeToNode(latest.ShortcutKeys);
                 document[nameof(ShortcutVersion)] = 2;
                 document[nameof(EverythingPath)] = latest.EverythingPath;
+                document[nameof(NeovimPath)] = latest.NeovimPath;
             }
             if (!saveZoom)
             {
