@@ -153,12 +153,16 @@ internal static class FileOps
         Clipboard.SetDataObject(data, true);
     }
 
-    public static (string[] Files, bool Cut) GetClipboardFiles()
+    public static (string[] Files, bool Cut) GetClipboardFiles() =>
+        TryGetClipboardFiles(out var result) ? result : (Array.Empty<string>(), false);
+
+    internal static bool TryGetClipboardFiles(out (string[] Files, bool Cut) result)
     {
+        result = (Array.Empty<string>(), false);
         try
         {
             var data = Clipboard.GetDataObject();
-            if (data == null || !data.GetDataPresent(DataFormats.FileDrop)) return (Array.Empty<string>(), false);
+            if (data == null || !data.GetDataPresent(DataFormats.FileDrop)) return true;
             var files = data.GetData(DataFormats.FileDrop) as string[] ?? Array.Empty<string>();
             bool cut = false;
             try
@@ -172,9 +176,10 @@ internal static class FileOps
                 }
             }
             catch { /* 判定できなければコピー扱い（安全側） */ }
-            return (files, cut);
+            result = (files, cut);
+            return true;
         }
-        catch (ExternalException) { return (Array.Empty<string>(), false); }
+        catch (ExternalException) { return false; }
     }
 
     public static bool PathEquals(string? a, string? b) =>

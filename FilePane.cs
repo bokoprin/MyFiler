@@ -64,6 +64,9 @@ internal sealed class FilePane : UserControl
     private readonly System.Windows.Forms.Timer reloadTimer = new() { Interval = 500 };
     private readonly System.Windows.Forms.Timer filterTimer = new() { Interval = 150 };
     private readonly Dictionary<int, ListViewItem> rowCache = new();
+    private HashSet<string> cutPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly System.Windows.Forms.Timer clipboardRetry = new() { Interval = 100 };
+    private int clipboardAttempts;
     private bool sortDirty = true;
     private int fsNotificationPending;
 
@@ -90,6 +93,8 @@ internal sealed class FilePane : UserControl
     public bool SortAscending { get; private set; } = true;
     public bool ListFocused => list.Focused;
     public bool InZip => zipFile != null;
+    private bool InComputer => ComputerFolder.IsPath(CurrentPath);
+    public string? WritableFolder => CurrentPath == "" || InZip || InComputer ? null : CurrentPath;
 
     /// <summary>
     /// true: 右クリックでエクスプローラーと同じ Windows 標準のメニューを出す。
@@ -111,6 +116,9 @@ internal sealed class FilePane : UserControl
 
     public FilePane()
     {
+        IconCache.InitializeUiThread();
+        SuspendLayout();
+        navBar.SuspendLayout();
         btnBack = NavButton("←", "戻る (Alt+←)", (s, e) => GoBack());
         btnForward = NavButton("→", "進む (Alt+→)", (s, e) => GoForward());
         btnUp = NavButton("↑", "上のフォルダーへ (Alt+↑ / Backspace)", (s, e) => GoUp());
@@ -165,6 +173,9 @@ internal sealed class FilePane : UserControl
         Controls.Add(activeBar);
         Controls.Add(lblStatus);
 
+        list.IsCutItem = index => !InZip && index >= 0 && index < view.Count &&
+            view[index].LocationPath == null && cutPaths.Contains(Path.TrimEndingDirectorySeparator(view[index].FullPath));
+        clipboardRetry.Tick += (s, e) => UpdateCutClipboard();
         list.RetrieveVirtualItem += OnRetrieveVirtualItem;
         list.SearchForVirtualItem += OnSearchForVirtualItem;
         list.ColumnClick += (s, e) => SetSort(e.Column, e.Column == SortColumn ? !SortAscending : true, refresh: true);
@@ -204,6 +215,8 @@ internal sealed class FilePane : UserControl
         SetActive(false);
         UpdateButtons();
         UpdateHeaders();
+        navBar.ResumeLayout(false);
+        ResumeLayout(true);
     }
 
     // アイコン・種類名は拡張子ごとに少しずつ届くので、描き直しを短い間隔でまとめて1回にする
@@ -264,8 +277,45 @@ internal sealed class FilePane : UserControl
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
+        AddClipboardFormatListener(Handle);
+        BeginInvoke(() => { if (!IsDisposed) { clipboardAttempts = 0; UpdateCutClipboard(); } });
         QueueColumnWidthRestore();
     }
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool AddClipboardFormatListener(IntPtr window);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool RemoveClipboardFormatListener(IntPtr window);
+
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        RemoveClipboardFormatListener(Handle);
+        clipboardRetry.Stop();
+        base.OnHandleDestroyed(e);
+    }
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        if (m.Msg == 0x31d) { clipboardAttempts = 0; UpdateCutClipboard(); }
+    }
+    private void UpdateCutClipboard()
+    {
+        clipboardRetry.Stop();
+        if (IsDisposed) return;
+        if (!FileOps.TryGetClipboardFiles(out var clipboard))
+        {
+            if (++clipboardAttempts <= 10) clipboardRetry.Start();
+            return;
+        }
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (clipboard.Cut)
+            foreach (var path in clipboard.Files)
+                try { paths.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path))); }
+                catch (ArgumentException) { }
+        if (cutPaths.SetEquals(paths)) return;
+        cutPaths = paths;
+        list.Invalidate();
+    }
+
     protected override void OnDpiChangedAfterParent(EventArgs e)
     {
         base.OnDpiChangedAfterParent(e);
@@ -330,7 +380,7 @@ internal sealed class FilePane : UserControl
     {
         Path = DisplayPath, Filter = txtFilter.Text, Column = SortColumn, Ascending = SortAscending,
         Top = list.VirtualListSize > 0 ? list.TopItem?.Index ?? 0 : 0,
-        Entries = allEntries, Bytes = entryBytes, Zip = zipFile, LastUse = Environment.TickCount64, Selected = SelectedEntries().Select(x => x.Name).ToArray(),
+        Entries = allEntries, Bytes = entryBytes, Zip = zipFile, LastUse = Environment.TickCount64, Selected = SelectedEntries().Select(x => x.SelectionKey).ToArray(),
         Back = backStack.ToArray(), Forward = forwardStack.ToArray(),
     };
     public void Pause()
@@ -351,7 +401,7 @@ internal sealed class FilePane : UserControl
         forwardStack.Clear(); forwardStack.AddRange(state.Forward);
         SortColumn = state.Column; SortAscending = state.Ascending;
         suppressFilter = true; txtFilter.Text = state.Filter; suppressFilter = false;
-        txtAddress.Text = state.Path;
+        txtAddress.Text = ComputerFolder.DisplayPath(state.Path);
         // コピーしてから並べ替えるため、キャッシュ済み一覧を変更しない。
         allEntries = state.Entries ?? new(); sortDirty = false;
         ApplyView(state.Selected, state.Top);
@@ -431,7 +481,7 @@ internal sealed class FilePane : UserControl
         UpdateHeaders();
         if (refresh)
         {
-            var sel = SelectedEntries().Select(x => x.Name).ToList();
+            var sel = SelectedEntries().Select(x => x.SelectionKey).ToList();
             BeginApplyView(sel);
         }
     }
@@ -500,7 +550,7 @@ internal sealed class FilePane : UserControl
             reloadTimer.Start();
             return;
         }
-        var sel = SelectedEntries().Select(x => x.Name).ToList();
+        var sel = SelectedEntries().Select(x => x.SelectionKey).ToList();
         int top = list.VirtualListSize > 0 ? (list.TopItem?.Index ?? 0) : 0;
         _ = LoadAsync(CurrentPath, sel, top, quiet: true);
     }
@@ -578,7 +628,7 @@ internal sealed class FilePane : UserControl
             else StopWatcher();
             folderSizeCts?.Cancel(); // 前のフォルダーのサイズ計算は中止
         }
-        txtAddress.Text = path;
+        txtAddress.Text = ComputerFolder.DisplayPath(path);
         await ApplyViewAsync(select, topIndex, scrollToTop: changed);
         if (version != navigationVersion || IsDisposed) return false;
         if (zipFile == null && watcher == null) StartWatcher(path);
@@ -598,6 +648,7 @@ internal sealed class FilePane : UserControl
     private void StartWatcher(string path)
     {
         StopWatcher();
+        if (ComputerFolder.IsPath(path)) return;
         try
         {
             var w = new FileSystemWatcher(path)
@@ -717,7 +768,7 @@ internal sealed class FilePane : UserControl
                 var set = new HashSet<string>(selectNames, StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < view.Count; i++)
                 {
-                    if (!set.Contains(view[i].Name)) continue;
+                    if (!set.Contains(view[i].SelectionKey)) continue;
                     list.SelectedIndices.Add(i);
                     if (first < 0) first = i;
                 }
@@ -766,7 +817,7 @@ internal sealed class FilePane : UserControl
 
     private static int CompareEntries(FileEntry a, FileEntry b, int column, bool ascending)
     {
-        if (a.IsDir != b.IsDir) return a.IsDir ? -1 : 1; // フォルダーは常に先頭
+        if (a.CanNavigate != b.CanNavigate) return a.CanNavigate ? -1 : 1; // フォルダーは常に先頭
         int r = column switch
         {
             ColModified => a.Modified.CompareTo(b.Modified),
@@ -803,9 +854,9 @@ internal sealed class FilePane : UserControl
             return;
         }
         var item = new ListViewItem(f.Name, IconCache.WithOverlay(IconCache.ForEntry(f), overlay));
-        item.SubItems.Add(f.Modified.ToString("yyyy/MM/dd HH:mm"));
+        item.SubItems.Add(f.LocationPath == null ? f.Modified.ToString("yyyy/MM/dd HH:mm") : "");
         item.SubItems.Add(IconCache.TypeName(f));
-        item.SubItems.Add(f.IsDir ? (FolderSize(f) is long folderSize ? Format.ColumnSize(folderSize) : "") : Format.ColumnSize(f.Size));
+        item.SubItems.Add(f.LocationPath != null ? "" : f.IsDir ? (FolderSize(f) is long folderSize ? Format.ColumnSize(folderSize) : "") : Format.ColumnSize(f.Size));
         if (f.IsHidden) item.ForeColor = SystemColors.GrayText;
         e.Item = item;
         // 再描画による行・文字列の再生成を減らし、巨大一覧でも保持数は固定上限。
@@ -818,7 +869,7 @@ internal sealed class FilePane : UserControl
     /// <summary>描画する行の状態マーク。まだ分からなければ問い合わせを予約して -1（マークなし）を返す。</summary>
     private int OverlayFor(FileEntry f)
     {
-        if (!ShowOverlays || zipFile != null || CurrentPath == "") return -1;
+        if (!ShowOverlays || zipFile != null || CurrentPath == "" || f.LocationPath != null) return -1;
         if (!FileOps.PathEquals(overlayFolder, CurrentPath)) ResetOverlays();
         if (overlays.TryGetValue(f.Name, out var icon)) return icon;
         QueueOverlay(f.Name);
@@ -920,7 +971,8 @@ internal sealed class FilePane : UserControl
             int top = Math.Clamp(list.TopItem?.Index ?? 0, 0, view.Count - 1);
             int rowHeight = Math.Max(1, list.GetItemRect(top).Height);
             int end = Math.Min(view.Count, top + list.ClientSize.Height / rowHeight + 2);
-            for (int i = top; i < end; i++) QueueOverlay(view[i].Name);
+            for (int i = top; i < end; i++)
+                if (view[i].LocationPath == null) QueueOverlay(view[i].Name);
         }
         catch (Exception ex) { Program.Log(ex); }
     }
@@ -957,7 +1009,8 @@ internal sealed class FilePane : UserControl
         return result;
     }
 
-    private List<string> SelectedPaths() => SelectedEntries().Select(e => e.FullPath).ToList();
+    private List<FileEntry> SelectedFileOperationEntries() =>
+        SelectedEntries().Where(e => e.LocationPath == null).ToList();
 
     private void UpdateStatusSoon()
     {
@@ -976,7 +1029,7 @@ internal sealed class FilePane : UserControl
         {
             long size = 0;
             foreach (int i in list.SelectedIndices)
-                if (i < view.Count && !view[i].IsDir) size += view[i].Size;
+                if (i < view.Count && !view[i].CanNavigate) size += view[i].Size;
             s += $"    {selCount:N0} 個選択    {Format.Size(size)}";
         }
         if (driveSpaceText != "") s += "    " + driveSpaceText;
@@ -993,7 +1046,12 @@ internal sealed class FilePane : UserControl
     {
         int version = ++driveSpaceVersion;
         var path = zipFile ?? CurrentPath;
-        if (path == "") return;
+        if (path == "" || InComputer)
+        {
+            driveSpaceText = "";
+            UpdateStatusSoon();
+            return;
+        }
         if (forceRead) DriveSpace.Invalidate(path); // ファイルが増減した後は読み直す
         var space = await DriveSpace.GetAsync(path);
         if (version != driveSpaceVersion || IsDisposed) return;
@@ -1019,12 +1077,12 @@ internal sealed class FilePane : UserControl
     /// </summary>
     private async void CalculateFolderSizes()
     {
-        if (InZip || CurrentPath == "") return;
+        if (WritableFolder == null) return;
         var sel = SelectedEntries();
         bool wholeFolder = sel.Count == 0;
         var targets = wholeFolder
             ? new List<(string Name, string Path)> { ("", CurrentPath) }
-            : sel.Where(e => e.IsDir).Select(e => (e.Name, e.FullPath)).ToList();
+            : sel.Where(e => e.IsDir && e.LocationPath == null).Select(e => (e.Name, e.FullPath)).ToList();
         if (targets.Count == 0) return;
 
         folderSizeCts?.Cancel();
@@ -1097,7 +1155,7 @@ internal sealed class FilePane : UserControl
     {
         btnBack.Enabled = backStack.Count > 0;
         btnForward.Enabled = forwardStack.Count > 0;
-        btnUp.Enabled = CurrentPath != "" && Directory.GetParent(CurrentPath) != null;
+        btnUp.Enabled = ParentLocation() != null;
     }
 
     // ================= 移動 =================
@@ -1130,18 +1188,29 @@ internal sealed class FilePane : UserControl
 
     private void GoUp()
     {
-        if (CurrentPath == "") return;
-        var parent = Directory.GetParent(CurrentPath);
+        var parent = ParentLocation();
         if (parent == null) return;
-        // 上に移動したら、元いたフォルダー（ZIP なら ZIP ファイル）を選択状態にする
-        _ = NavigateAsync(parent.FullName, selectName: Path.GetFileName(CurrentPath.TrimEnd('\\')));
+        // 上に移動したら、元いた項目を選択する。
+        var selection = InComputer || ComputerFolder.IsPath(parent)
+            ? CurrentPath
+            : Path.GetFileName(CurrentPath.TrimEnd('\\'));
+        _ = NavigateAsync(parent, selectName: selection);
+    }
+
+    private string? ParentLocation()
+    {
+        if (CurrentPath == "") return null;
+        if (InComputer) return ComputerFolder.Desktop;
+        if (CurrentPath.Length == 3 && CurrentPath[1] == ':' && CurrentPath[2] == '\\') return ComputerFolder.Path;
+        return Path.GetDirectoryName(CurrentPath);
     }
 
     private string NormalizePath(string input)
     {
         var p = Environment.ExpandEnvironmentVariables(input.Trim().Trim('"'));
+        if (ComputerFolder.IsPath(p) || (InComputer && p == ComputerFolder.Name)) return ComputerFolder.Path;
         if (p.Length == 2 && p[1] == ':') p += "\\";
-        if (!Path.IsPathFullyQualified(p) && CurrentPath != "") p = Path.Combine(CurrentPath, p);
+        if (!Path.IsPathFullyQualified(p) && CurrentPath != "" && !InComputer) p = Path.Combine(CurrentPath, p);
         p = Path.GetFullPath(p);
         var root = Path.GetPathRoot(p);
         if (p.Length > 3 && p.EndsWith('\\') && !string.Equals(p, root, StringComparison.OrdinalIgnoreCase))
@@ -1159,7 +1228,7 @@ internal sealed class FilePane : UserControl
         else if (e.KeyCode == Keys.Escape)
         {
             e.SuppressKeyPress = true;
-            txtAddress.Text = CurrentPath;
+            txtAddress.Text = ComputerFolder.DisplayPath(CurrentPath);
             list.Focus();
         }
     }
@@ -1226,14 +1295,15 @@ internal sealed class FilePane : UserControl
         }
     }
 
-    private async void OpenSelected()
+    private void OpenSelected() => OpenEntries(SelectedEntries());
+
+    private async void OpenEntries(List<FileEntry> sel)
     {
-        var sel = SelectedEntries();
         if (sel.Count == 0) return;
-        if (sel.Count == 1 || sel.All(x => x.IsDir))
+        if (sel.Count == 1 || sel.All(x => x.CanNavigate))
         {
             var e = sel[0];
-            if (e.IsDir) { Navigate(e.FullPath); return; }
+            if (e.CanNavigate) { Navigate(e.FullPath); return; }
             if (ZipSupport.IsZip(e.Name))
             {
                 if (!InZip) { Navigate(e.FullPath); return; }
@@ -1249,7 +1319,7 @@ internal sealed class FilePane : UserControl
                 if (!string.IsNullOrEmpty(target) && Directory.Exists(target)) { Navigate(target); return; }
             }
         }
-        var files = sel.Where(x => !x.IsDir).ToList();
+        var files = sel.Where(x => !x.CanNavigate).ToList();
         if (files.Count == 0) return;
         if (files.Count > 10 &&
             MessageBox.Show(Owner, $"{files.Count} 個のファイルを開きますか？", "MyFiler", MessageBoxButtons.OKCancel) != DialogResult.OK)
@@ -1267,7 +1337,7 @@ internal sealed class FilePane : UserControl
 
     private async void CopySelected(bool cut)
     {
-        var sel = SelectedEntries();
+        var sel = SelectedFileOperationEntries();
         if (sel.Count == 0) return;
         List<string> paths;
         if (InZip)
@@ -1284,10 +1354,10 @@ internal sealed class FilePane : UserControl
 
     private void Paste()
     {
-        if (CurrentPath == "" || RejectInZip("貼り付け")) return;
+        if (RejectInZip("貼り付け") || WritableFolder is not { } folder) return;
         var (files, cut) = FileOps.GetClipboardFiles();
         if (files.Length == 0) return;
-        bool ok = cut ? FileOps.Move(Owner, files, CurrentPath) : FileOps.Copy(Owner, files, CurrentPath);
+        bool ok = cut ? FileOps.Move(Owner, files, folder) : FileOps.Copy(Owner, files, folder);
         if (ok && cut) Clipboard.Clear();
         ReloadAndSelect(files.Select(Path.GetFileName).OfType<string>().ToList());
     }
@@ -1295,14 +1365,14 @@ internal sealed class FilePane : UserControl
     private void DeleteSelected(bool permanent)
     {
         if (RejectInZip("削除")) return;
-        var paths = SelectedPaths();
+        var paths = SelectedFileOperationEntries().Select(e => e.FullPath).ToList();
         if (paths.Count == 0) return;
         int idx = list.SelectedIndices.Count > 0 ? list.SelectedIndices[0] : 0;
         if (!FileOps.Delete(Owner, paths, permanent)) { Reload(); return; }
         // 削除後は近くの項目を選択しておく
         var next = view.Skip(idx).Concat(view.Take(idx).Reverse())
             .FirstOrDefault(e => !paths.Contains(e.FullPath, StringComparer.OrdinalIgnoreCase));
-        ReloadAndSelect(next == null ? null : new List<string> { next.Name });
+        ReloadAndSelect(next == null ? null : new List<string> { next.SelectionKey });
     }
 
     // ---------- 名前の変更（一覧上でそのまま編集） ----------
@@ -1314,7 +1384,7 @@ internal sealed class FilePane : UserControl
         if (RejectInZip("名前の変更")) return;
         if (list.SelectedIndices.Count != 1 || !list.IsHandleCreated) return;
         int index = list.SelectedIndices[0];
-        if (index < 0 || index >= view.Count) return;
+        if (index < 0 || index >= view.Count || view[index].LocationPath != null) return;
         renameEntry = view[index];
         list.EnsureVisible(index);
         // 操作で始めたときだけ編集できるようにする（クリックしただけで編集状態になる誤操作を防ぐ）
@@ -1368,7 +1438,7 @@ internal sealed class FilePane : UserControl
 
     private void NewFolder()
     {
-        if (CurrentPath == "" || RejectInZip("フォルダーの作成")) return;
+        if (RejectInZip("フォルダーの作成") || WritableFolder == null) return;
         var name = "新しいフォルダー";
         for (int i = 2; Directory.Exists(Path.Combine(CurrentPath, name)) || File.Exists(Path.Combine(CurrentPath, name)); i++)
             name = $"新しいフォルダー ({i})";
@@ -1410,8 +1480,9 @@ internal sealed class FilePane : UserControl
 
     private void CopyPaths()
     {
-        var paths = SelectedPaths();
-        if (paths.Count == 0 && CurrentPath != "") paths.Add(CurrentPath);
+        var selected = SelectedEntries();
+        var paths = selected.Where(e => !e.IsComputer).Select(e => e.FullPath).ToList();
+        if (selected.Count == 0 && CurrentPath != "" && !InComputer) paths.Add(CurrentPath);
         if (paths.Count == 0) return;
         Clipboard.SetText(string.Join("\r\n", paths));
         lblStatus.Text = "パスをコピーしました";
@@ -1420,8 +1491,8 @@ internal sealed class FilePane : UserControl
     private void ShowProperties()
     {
         if (InZip) { FileOps.ShowProperties(Owner, zipFile!); return; }
-        var paths = SelectedPaths();
-        FileOps.ShowProperties(Owner, paths.Count > 0 ? paths[0] : CurrentPath);
+        var path = SelectedEntries().FirstOrDefault()?.FullPath ?? CurrentPath;
+        if (path != "") FileOps.ShowProperties(Owner, path);
     }
 
     private void SelectAll()
@@ -1434,13 +1505,14 @@ internal sealed class FilePane : UserControl
     private async void TransferToOther(bool move)
     {
         var other = GetOtherPane?.Invoke();
-        var sel = SelectedEntries();
-        if (other == null || other.CurrentPath == "" || sel.Count == 0) return;
+        var sel = SelectedFileOperationEntries();
+        if (other == null || sel.Count == 0) return;
         if (other.InZip)
         {
             lblStatus.Text = "ZIP の中へはコピーできません（読み取り専用）";
             return;
         }
+        if (other.WritableFolder is not { } destination) return;
         List<string> paths;
         if (InZip)
         {
@@ -1450,8 +1522,8 @@ internal sealed class FilePane : UserControl
             paths = x;
         }
         else paths = sel.Select(e => e.FullPath).ToList();
-        if (move) FileOps.Move(Owner, paths, other.CurrentPath);
-        else FileOps.Copy(Owner, paths, other.CurrentPath);
+        if (move) FileOps.Move(Owner, paths, destination);
+        else FileOps.Copy(Owner, paths, destination);
         Reload();
         other.Reload();
     }
@@ -1470,11 +1542,25 @@ internal sealed class FilePane : UserControl
     {
         if (keyboard) screenPos = KeyboardMenuPosition();
         bool shift = (ModifierKeys & Keys.Shift) != 0;
+        var item = keyboard
+            ? list.FocusedItem ?? (list.SelectedIndices.Count > 0 ? list.Items[list.SelectedIndices[0]] : null)
+            : list.HitTest(list.PointToClient(screenPos)).Item;
+        bool extended = shift && !keyboard;
+        var entry = item != null && item.Index >= 0 && item.Index < view.Count ? view[item.Index] : null;
+        if (entry?.LocationPath is { } location)
+        {
+            if (!ShellContextMenu.Show(Owner, CurrentPath, [location], screenPos, extended, [],
+                verb => InterceptShellOpen(verb, [entry])))
+            {
+                menu.Show(list, list.PointToClient(screenPos));
+            }
+            return;
+        }
         bool hasSelection = list.SelectedIndices.Count > 0;
         // ZIP の中は Windows のメニューが使えないので、常に MyFiler のメニュー
         if (!InZip && CurrentPath != "" && (UseExplorerMenu || (shift && hasSelection)))
         {
-            if (ShowExplorerMenu(screenPos, extended: shift && !keyboard)) return;
+            if (ShowExplorerMenu(screenPos, extended)) return;
         }
         menu.Show(list, list.PointToClient(screenPos));
     }
@@ -1500,7 +1586,8 @@ internal sealed class FilePane : UserControl
     private bool ShowExplorerMenu(Point screenPos, bool extended)
     {
         if (InZip || CurrentPath == "") return false;
-        var sel = SelectedEntries();
+        if (InComputer) return ShellContextMenu.Show(Owner, CurrentPath, [], screenPos, extended, [], null);
+        var sel = SelectedFileOperationEntries();
         var paths = sel.Select(e => e.FullPath).ToList();
         return ShellContextMenu.Show(Owner, CurrentPath, paths, screenPos, extended,
             BuildMyFilerExtras(sel), verb => InterceptShellVerb(verb, sel));
@@ -1512,7 +1599,6 @@ internal sealed class FilePane : UserControl
     /// </summary>
     private bool InterceptShellVerb(string verb, List<FileEntry> sel)
     {
-        bool Enterable(FileEntry e) => e.IsDir || ZipSupport.IsZip(e.Name);
         switch (verb.ToLowerInvariant())
         {
             case "copy": CopySelected(false); return true;
@@ -1523,13 +1609,24 @@ internal sealed class FilePane : UserControl
             case "rename":
                 RenameSelected();
                 return true;
+            default:
+                return InterceptShellOpen(verb, sel);
+        }
+    }
+
+    private bool InterceptShellOpen(string verb, List<FileEntry> sel)
+    {
+        static bool Enterable(FileEntry e) => e.CanNavigate || ZipSupport.IsZip(e.Name);
+
+        switch (verb.ToLowerInvariant())
+        {
             case "open":
             case "explore":
             case "myfiler":
                 // フォルダー・ZIP・フォルダーへのショートカットは、このタブ内で開く
                 if (sel.Count == 1 && (Enterable(sel[0]) || sel[0].Ext.Equals(".lnk", StringComparison.OrdinalIgnoreCase)))
                 {
-                    OpenSelected();
+                    OpenEntries(sel);
                     return true;
                 }
                 if (sel.Count > 1 && sel.All(Enterable))
@@ -1574,7 +1671,7 @@ internal sealed class FilePane : UserControl
             x.Add(new("新しいウィンドウで開く", () => OpenInNewWindow?.Invoke(here)));
             if (other != null) x.Add(new("このフォルダーをもう一方のペインで開く", () => other.Navigate(here)));
         }
-        if (sel.Count > 0 && other != null && !other.InZip)
+        if (sel.Count > 0 && other?.WritableFolder != null)
         {
             x.Add(new("もう一方のペインへコピー", () => TransferToOther(false)));
             x.Add(new("もう一方のペインへ移動", () => TransferToOther(true)));
@@ -1605,6 +1702,14 @@ internal sealed class FilePane : UserControl
         // MyFiler 独自のメニュー（ZIP の中、または標準メニューをオフにしているとき）
         var sel = SelectedEntries();
         menu.Items.Clear();
+        if (InComputer || sel is [{ IsComputer: true }])
+        {
+            if (sel.Count > 0) Add("開く", OpenSelected, "Enter");
+            Add("最新の情報に更新", Reload, KeyLabel("Refresh"));
+            Add("プロパティ", ShowProperties, KeyLabel("Properties"));
+            e.Cancel = false;
+            return;
+        }
         bool has = sel.Count > 0;
         bool zip = InZip;
         var other = GetOtherPane?.Invoke();
@@ -1636,7 +1741,7 @@ internal sealed class FilePane : UserControl
         }
         if (!has) Add("新しいウィンドウで開く", () => OpenInNewWindow?.Invoke(CurrentPath));
         if (!zip) Add("貼り付け", Paste, KeyLabel("Paste")).Enabled = canPaste;
-        if (has && other != null && !other.InZip)
+        if (has && other?.WritableFolder != null)
         {
             menu.Items.Add(new ToolStripSeparator());
             Add(zip ? "もう一方のペインへ展開" : "もう一方のペインへコピー", () => TransferToOther(false));
@@ -1688,7 +1793,7 @@ internal sealed class FilePane : UserControl
                 if (item != null && item.Index < view.Count)
                 {
                     var f = view[item.Index];
-                    if (f.IsDir || (!InZip && ZipSupport.IsZip(f.Name))) OpenInNewTab?.Invoke(f.FullPath);
+                    if (f.CanNavigate || (!InZip && ZipSupport.IsZip(f.Name))) OpenInNewTab?.Invoke(f.FullPath);
                 }
                 break;
             case MouseButtons.Right:
@@ -1702,7 +1807,7 @@ internal sealed class FilePane : UserControl
 
     private void OnItemDrag(object? sender, ItemDragEventArgs e)
     {
-        var sel = SelectedEntries();
+        var sel = SelectedFileOperationEntries();
         if (sel.Count == 0) return;
         List<string> paths;
         var allowed = DragDropEffects.Copy | DragDropEffects.Move | DragDropEffects.Link;
@@ -1731,9 +1836,13 @@ internal sealed class FilePane : UserControl
     {
         if (CurrentPath == "" || InZip) return (null, -1);
         var hit = list.HitTest(list.PointToClient(new Point(e.X, e.Y)));
-        if (hit.Item != null && hit.Item.Index < view.Count && view[hit.Item.Index].IsDir)
-            return (view[hit.Item.Index].FullPath, hit.Item.Index);
-        return (CurrentPath, -1);
+        if (hit.Item != null && hit.Item.Index < view.Count)
+        {
+            var entry = view[hit.Item.Index];
+            if (entry.IsComputer) return (null, -1);
+            if (entry.IsDir) return (entry.FullPath, hit.Item.Index);
+        }
+        return (WritableFolder, -1);
     }
 
     private void OnDragOver(object? sender, DragEventArgs e)
@@ -1820,6 +1929,7 @@ internal sealed class FilePane : UserControl
     {
         if (disposing)
         {
+            clipboardRetry.Dispose();
             IconCache.Changed -= OnIconsChanged;
             overlayTimer.Dispose();
             iconRedrawTimer.Dispose();

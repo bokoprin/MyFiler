@@ -36,6 +36,9 @@ internal static class WindowChecks
             // Close は呼ばず Dispose し、ユーザーの保存済み設定は変更しない。
             using var form = new MainForm(first, saveSettings: static (_, _, _, _) => { });
             form.Show();
+            form.WindowState = FormWindowState.Normal;
+            var work = Screen.FromControl(form).WorkingArea;
+            form.Bounds = new Rectangle(work.X + 40, work.Y + 40, 640, 420);
             Wait(() => form.Text == first + " - MyFiler");
             var group = (PaneGroup)typeof(MainForm).GetField("group1", Private)!.GetValue(form)!;
             Require(group.TabCount == 1, "指定フォルダーを最初の1タブに表示");
@@ -50,6 +53,15 @@ internal static class WindowChecks
                 object?[] arguments = [new Message(), Keys.Control | Keys.N];
                 Require((bool)shortcut.Invoke(form, arguments)!, "Ctrl+N を処理");
             }, first, children);
+            Require(GetWindowRect(children[^1].MainWindowHandle, out var bounds) &&
+                bounds.Left > form.Left && bounds.Top > form.Top,
+                "Ctrl+N opens below and to the right of the source");
+            form.Location = new Point(work.Right - form.Width, work.Bottom - form.Height);
+            CheckLaunch(() => openWindow.PerformClick(), first, children);
+            Require(GetWindowRect(children[^1].MainWindowHandle, out var edge) &&
+                edge.Left < form.Left && edge.Top < form.Top &&
+                work.Contains(Rectangle.FromLTRB(edge.Left, edge.Top, edge.Right, edge.Bottom)),
+                "a source near the bottom-right corner opens an offset window inside the work area");
             Require(group.TabCount == 1 && group.Current.CurrentPath == first, "新規ウィンドウを開いても元のタブは維持");
 
             // シェルの別ウィンドウと別タブを、それぞれ正しいコールバックへ振り分ける。
@@ -110,6 +122,15 @@ internal static class WindowChecks
             Thread.Sleep(10);
         }
     }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct WindowRect
+    {
+        public int Left, Top, Right, Bottom;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr window, out WindowRect rect);
 
     private static void Require(bool condition, string label)
     {

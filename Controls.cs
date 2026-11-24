@@ -1,8 +1,11 @@
+using System.Runtime.InteropServices;
+
 namespace MyFiler;
 
 /// <summary>ちらつき防止＋エクスプローラー風の見た目の ListView。</summary>
 internal sealed class FileListView : ListView
 {
+    internal Func<int, bool>? IsCutItem;
     internal bool ColumnsReady { get; private set; }
     internal event EventHandler? UserColumnWidthsChanged;
     /// <summary>右クリック・メニューキー・Shift+F10。引数は (画面座標, キーボード操作か)。</summary>
@@ -26,10 +29,32 @@ internal sealed class FileListView : ListView
         bool resized = m.Msg == 0x4e && m.LParam != IntPtr.Zero &&
             System.Runtime.InteropServices.Marshal.PtrToStructure<HeaderNotify>(m.LParam).Code is -307 or -327 or -305 or -325;
         base.WndProc(ref m);
+        // VirtualModeではCUT状態もアプリが返す。選択・フォーカス等の状態は変更しない。
+        if (m.Msg == 0x204e && m.LParam != IntPtr.Zero &&
+            Marshal.PtrToStructure<HeaderNotify>(m.LParam).Code is -177 or -150)
+        {
+            var info = Marshal.PtrToStructure<DisplayInfoState>(m.LParam);
+            if ((info.Mask & 8) != 0 && (info.StateMask & 4) != 0)
+            {
+                uint state = IsCutItem?.Invoke(info.Item) == true ? info.State | 4u : info.State & ~4u;
+                Marshal.WriteInt32(m.LParam, (int)Marshal.OffsetOf<DisplayInfoState>(nameof(DisplayInfoState.State)), (int)state);
+            }
+        }
         if (resized) UserColumnWidthsChanged?.Invoke(this, EventArgs.Empty);
     }
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     private struct HeaderNotify { public IntPtr From, Id; public int Code; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DisplayInfoState
+    {
+        public HeaderNotify Header;
+        public uint Mask;
+        public int Item, SubItem;
+        public uint State, StateMask;
+    }
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr wparam, IntPtr lparam);
 
     protected override void OnHandleCreated(EventArgs e)
     {
@@ -39,6 +64,8 @@ internal sealed class FileListView : ListView
         }
         base.OnHandleCreated(e);
         NativeMethods.SetWindowTheme(Handle, "Explorer", null);
+        var callbackMask = SendMessage(Handle, 0x100a, IntPtr.Zero, IntPtr.Zero);
+        SendMessage(Handle, 0x100b, (IntPtr)((long)callbackMask | 4), IntPtr.Zero);
         ColumnsReady = true;
     }
     protected override void OnHandleDestroyed(EventArgs e)

@@ -4,11 +4,20 @@ namespace MyFiler;
 
 internal static class Program
 {
+    private const string WindowBoundsOption = "--new-window-bounds";
+
     [STAThread]
     private static void Main(string[] args)
     {
         // 引数 = 開くフォルダー（既定のファイラーとして呼ばれたとき等）
-        var startPath = CleanArg(string.Join(" ", args));
+        Rectangle? windowBounds = null;
+        if (args is [WindowBoundsOption, var left, var top, var width, var height, _] &&
+            int.TryParse(left, out int x) && int.TryParse(top, out int y) &&
+            int.TryParse(width, out int w) && int.TryParse(height, out int h) && w > 0 && h > 0)
+        {
+            windowBounds = new Rectangle(x, y, w, h);
+        }
+        var startPath = CleanArg(windowBounds.HasValue ? args[5] : string.Join(" ", args));
         // 設定ファイルの読み込みと、最初に開くフォルダーの読み取りを、画面の準備と並行して別スレッドで始める
         var startup = Task.Run(() => LoadSettingsAndPrefetch(startPath));
 
@@ -23,7 +32,7 @@ internal static class Program
         ApplicationConfiguration.Initialize();
         if (SystemFonts.MessageBoxFont is { } font) Application.SetDefaultFont(font);
         Task.Run(ZipSupport.CleanupTemp);
-        Application.Run(new MainForm(startPath, initialSettings: startup.GetAwaiter().GetResult()));
+        Application.Run(new MainForm(startPath, initialSettings: startup.GetAwaiter().GetResult(), startupBounds: windowBounds));
     }
 
     private static Settings LoadSettingsAndPrefetch(string? startPath)
@@ -37,7 +46,7 @@ internal static class Program
     }
 
     /// <summary>現在と同じ実行ファイルで、独立したウィンドウを開く。</summary>
-    public static void OpenNewWindow(string path)
+    public static void OpenNewWindow(string path, Rectangle bounds)
     {
         try
         {
@@ -46,6 +55,11 @@ internal static class Program
             // dotnet MyFiler.dll で起動した場合にも対応する。
             if (Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
                 start.ArgumentList.Add(typeof(Program).Assembly.Location);
+            start.ArgumentList.Add(WindowBoundsOption);
+            start.ArgumentList.Add(bounds.X.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            start.ArgumentList.Add(bounds.Y.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            start.ArgumentList.Add(bounds.Width.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            start.ArgumentList.Add(bounds.Height.ToString(System.Globalization.CultureInfo.InvariantCulture));
             start.ArgumentList.Add(path);
             using var process = Process.Start(start);
         }

@@ -86,11 +86,11 @@ internal sealed class PaneGroup : UserControl
         if (page == null) return null;
         if (page == dropPageCache) return dropFolderCache;
         string? dir;
-        if (page == displayed && pane != null) dir = pane.InZip || pane.CurrentPath == "" ? null : pane.CurrentPath;
+        if (page == displayed && pane != null) dir = pane.WritableFolder;
         else
         {
             var state = State(page);
-            dir = state.Zip != null || state.Path == "" || ZipSupport.TrySplit(state.Path, out _, out _) ? null : state.Path;
+            dir = state.Zip != null || state.Path == "" || ComputerFolder.IsPath(state.Path) || ZipSupport.TrySplit(state.Path, out _, out _) ? null : state.Path;
         }
         dropPageCache = page;
         dropFolderCache = dir;
@@ -233,10 +233,10 @@ internal sealed class PaneGroup : UserControl
     private static void UpdateText(TabPage page, string? path = null)
     {
         path ??= State(page).Path;
-        var name = System.IO.Path.GetFileName(path.TrimEnd('\\'));
+        var name = System.IO.Path.GetFileName(ComputerFolder.DisplayPath(path).TrimEnd('\\'));
         if (name == "") name = path;
         page.Text = name == "" ? "(新しいタブ)" : name.Length > 24 ? name[..23] + "…" : name;
-        page.ToolTipText = path;
+        page.ToolTipText = ComputerFolder.DisplayPath(path);
     }
     private void OnTabsMouseUp(object? sender, MouseEventArgs e)
     {

@@ -18,7 +18,7 @@ internal static class ZoomChecks
         Check(Shortcuts.KeysFor(legacy, Shortcuts.All.Single(x => x.Id == "Address")).SequenceEqual([Keys.Control | Keys.L, Keys.F4]), "legacy aliases folded into one action, disabled alias preserved");
         Check(legacy.ContentZoomPercent == 150 && legacy.ShortcutVersion == 2, "zoom and settings version restored");
         Check(JsonSerializer.Serialize(legacy).Contains("\"Filter\":[131161]"), "new settings write arrays");
-        using var form = new MainForm(root, saveSettings: static (_, _, _, _) => { }); form.Show(); Application.DoEvents();
+        using var form = new MainForm(root, saveSettings: static (_, _, _, _) => { }, initialSettings: new Settings()); form.Show(); Application.DoEvents();
         var settings = Field<Settings>(form, "settings"); settings.ShortcutKeys.Clear();
         Call(form, "ApplyContentZoom", 100);
         var router = Field<ZoomInputRouter>(form, "zoomInput");
@@ -34,7 +34,7 @@ internal static class ZoomChecks
         Check(settings.ContentZoomPercent == 80, "gesture pinch in reduces text");
         router.ProcessPinch(200, 1); router.ProcessPinch(300, 4);
         Check(settings.ContentZoomPercent == 120, "new pinch uses new starting scale");
-        settings.ShortcutKeys["ZoomIn"] = [(int)(Keys.Control | Shortcuts.WheelUp), (int)(Keys.Control | Keys.Oemplus)];
+        settings.ShortcutKeys["ZoomIn"] = [(int)(Keys.Control | Shortcuts.WheelUp), (int)(Keys.Control | Keys.F9)];
         settings.ShortcutKeys["ZoomOut"] = [(int)(Keys.Control | Shortcuts.WheelDown)];
         settings.ShortcutKeys["ZoomReset"] = [(int)(Keys.Control | Keys.D0)];
         Call(form, "ApplyContentZoom", 100);
@@ -43,7 +43,7 @@ internal static class ZoomChecks
         Check(settings.ContentZoomPercent == 110, "high resolution wheel accumulates to one step");
         router.ProcessWheel(-120, Keys.Control, true);
         Check(settings.ContentZoomPercent == 100, "registered wheel down reduces text");
-        Check((bool)Call(form, "TryShortcut", Keys.Control | Keys.Oemplus)! && settings.ContentZoomPercent == 110, "keyboard and wheel both assigned to zoom in");
+        Check((bool)Call(form, "TryShortcut", Keys.Control | Keys.F9)! && settings.ContentZoomPercent == 110, "keyboard and wheel both assigned to zoom in");
         var tree = Field<TreeView>(form, "tree"); var list = Field<ListView>(pane, "list");
         Check(Math.Abs(tree.Font.SizeInPoints - form.Font.SizeInPoints) < .02 && Math.Abs(list.Font.SizeInPoints - form.Font.SizeInPoints) < .02, "tree and file list fonts follow zoom");
         Check(form.Bounds == bounds, "font zoom does not resize window");
@@ -68,16 +68,16 @@ internal static class ZoomChecks
             var capture = Field<TextBox>(dialog, "capture"); capture.Focus();
             SendMessage(capture.Handle, 0x20A, (IntPtr)((120 << 16) | 8), IntPtr.Zero);
             Check(Field<Keys>(dialog, "pending") == (Keys.Control | Shortcuts.WheelUp), "native wheel message captured by settings");
-            Call(dialog, "Assign", Keys.Control | Keys.Add);
+            Call(dialog, "Assign", Keys.Control | Keys.F10);
             Check(dialog.Bindings["ZoomIn"].Count == 3, "adding shortcut preserves existing bindings");
             var assigned = Field<ListBox>(dialog, "assigned"); assigned.SelectedIndex = 0; Call(dialog, "RemoveSelected");
-            Check(dialog.Bindings["ZoomIn"].Count == 2 && dialog.Bindings["ZoomIn"].Contains((int)(Keys.Control | Keys.Add)), "remove only selected binding");
+            Check(dialog.Bindings["ZoomIn"].Count == 2 && dialog.Bindings["ZoomIn"].Contains((int)(Keys.Control | Keys.F10)), "remove only selected binding");
             using (var preview = new Bitmap(dialog.Width, dialog.Height))
             {
                 dialog.DrawToBitmap(preview, new Rectangle(Point.Empty, dialog.Size));
                 preview.Save(Path.Combine(AppContext.BaseDirectory, "shortcut-dialog-preview.png"));
             }
-            Check(settings.ShortcutKeys["ZoomIn"].Count == 2 && !settings.ShortcutKeys["ZoomIn"].Contains((int)(Keys.Control | Keys.Add)), "dialog cancellation preserves original lists");
+            Check(settings.ShortcutKeys["ZoomIn"].Count == 2 && !settings.ShortcutKeys["ZoomIn"].Contains((int)(Keys.Control | Keys.F10)), "dialog cancellation preserves original lists");
         }
         var roundTrip = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(settings))!; roundTrip.Normalize();
         Check(roundTrip.ShortcutKeys["ZoomIn"].Count == 2 && roundTrip.ShortcutKeys["Filter"].Count == 2, "multiple keyboard and wheel bindings survive JSON round trip");

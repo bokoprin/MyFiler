@@ -27,7 +27,7 @@ internal static class AppearanceRestartChecks
             var screen = monitor.WorkingArea;
             File.WriteAllText(preferences, JsonSerializer.Serialize(new Settings
             {
-                ContentZoomPercent = 250, ListColumnWidths = [480, 220, 180, 120], DualPane = false,
+                ContentZoomPercent = 250, MenuZoomPercent = 130, ListColumnWidths = [480, 220, 180, 120], DualPane = false,
                 WindowBounds = [screen.X + 20, screen.Y + 20, Math.Min(1200, screen.Width - 40), Math.Min(800, screen.Height - 40)],
             }));
             for (int iteration = 0; iteration < 4; iteration++)
@@ -64,6 +64,9 @@ internal static class AppearanceRestartChecks
         }, saved);
         form.Show(); Pump(600);
         var list = Field<ListView>(Field<PaneGroup>(form, "group1").Current, "list");
+        var menu = Field<MenuStrip>(form, "menuStrip");
+        Check(Math.Abs(menu.Font.SizeInPoints - Field<Font>(form, "zoomBaseFont").SizeInPoints * saved.MenuZoomPercent / 100f) < .02,
+            "startup restores independent menu scale");
         int dpi = NativeMethods.GetDpiForWindow(list.Handle);
         float expectedFont = Field<Font>(form, "zoomBaseFont").SizeInPoints * expectedZoom / 100f;
         Check(Math.Abs(form.Font.SizeInPoints - expectedFont) < .02 && Math.Abs(list.Font.SizeInPoints - expectedFont) < .02,
@@ -90,11 +93,12 @@ internal static class AppearanceRestartChecks
         if (iteration == 0)
         {
             typeof(MainForm).GetMethod("ApplyContentZoom", Private)!.Invoke(form, [150]);
+            typeof(MainForm).GetMethod("TryShortcut", Private)!.Invoke(form, [Keys.Control | Keys.OemMinus]);
             ColumnResizeInput.Resize(list, 0, (int)Math.Round(720 * dpi / 96d));
             ColumnResizeInput.Resize(list, 1, (int)Math.Round(260 * dpi / 96d));
             Pump(600);
             var changed = JsonSerializer.Deserialize<Settings>(File.ReadAllText(preferences))!;
-            Check(changed.ContentZoomPercent == 150 && changed.ListColumnWidths!.SequenceEqual(new[] { 720, 260, 180, 120 }),
+            Check(changed.ContentZoomPercent == 150 && changed.MenuZoomPercent == 120 && changed.ListColumnWidths!.SequenceEqual(new[] { 720, 260, 180, 120 }),
                 "edited font and all four column widths saved without DPI drift");
         }
         form.Close(); Pump(50);

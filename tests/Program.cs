@@ -3,7 +3,7 @@ using System.IO.Compression;
 using System.Reflection;
 using MyFiler;
 
-internal static class Checks
+internal static partial class Checks
 {
     private const BindingFlags Private = BindingFlags.NonPublic | BindingFlags.Instance;
     private static int assertions;
@@ -38,6 +38,10 @@ internal static class Checks
         Directory.CreateDirectory(root);
         try
         {
+            if (args.Contains("--computer-folder")) { CheckComputerFolder(root); return; }
+            if (args.Contains("--cut-display")) { CutDisplayChecks.Run(root); return; }
+            if (args.Contains("--menu-zoom")) { MenuZoomChecks.Run(root); return; }
+            if (args.Contains("--startup")) { StartupChecks.Run(root); return; }
             if (args.Contains("--appearance-restart")) { AppearanceRestartChecks.Run(root); return; }
             if (args.Contains("--appearance-process")) { AppearanceRestartChecks.Child(root, args[1], int.Parse(args[2])); return; }
             if (args.Contains("--focus-widths")) { FocusWidthChecks.Run(root); return; }

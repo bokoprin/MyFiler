@@ -7,6 +7,23 @@ internal static class DirectoryReader
     public static List<FileEntry> Read(string path, bool showHidden, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        if (ComputerFolder.IsPath(path))
+        {
+            var drives = new List<FileEntry>();
+            foreach (var drive in DriveInfo.GetDrives())
+            {
+                ct.ThrowIfCancellationRequested();
+                drives.Add(new FileEntry
+                {
+                    Name = ComputerFolder.DriveName(drive),
+                    ParentPath = ComputerFolder.Path,
+                    LocationPath = drive.Name,
+                    IsDir = true,
+                    Attributes = FileAttributes.Directory,
+                });
+            }
+            return drives;
+        }
         var parent = Path.GetFullPath(path);
         var options = new EnumerationOptions
         {
@@ -30,7 +47,10 @@ internal static class DirectoryReader
             ct.ThrowIfCancellationRequested();
             return true;
         };
-        return new List<FileEntry>(entries);
+        var result = new List<FileEntry>(entries);
+        if (FileOps.PathEquals(parent, ComputerFolder.Desktop))
+            result.Add(new FileEntry { Name = ComputerFolder.Name, ParentPath = parent, LocationPath = ComputerFolder.Path });
+        return result;
     }
 
     // ---------- 起動時の先読み ----------
@@ -75,6 +95,7 @@ internal static class DirectoryReader
 
     private static string Key(string path)
     {
+        if (ComputerFolder.IsPath(path)) return ComputerFolder.Path;
         var full = Path.GetFullPath(path);
         return full.Length > 3 ? full.TrimEnd('\\') : full;
     }

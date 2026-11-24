@@ -49,7 +49,9 @@ internal sealed class FolderTree : ExplorerTreeView
         BorderStyle = BorderStyle.None;
         ShowNodeToolTips = true;
         AllowDrop = true;
+        IconCache.InitializeUiThread();
         ImageList = IconCache.Images;
+        IconCache.Changed += OnIconsChanged;
         ContextMenuStrip = menu;
 
         BeforeExpand += (s, e) => { if (e.Node != null) _ = EnsureChildrenAsync(e.Node); };
@@ -71,6 +73,18 @@ internal sealed class FolderTree : ExplorerTreeView
         };
     }
 
+    private int iconRefreshPending;
+    private void OnIconsChanged()
+    {
+        if (IsDisposed || !IsHandleCreated || Interlocked.Exchange(ref iconRefreshPending, 1) != 0) return;
+        try { BeginInvoke(() =>
+        {
+            Interlocked.Exchange(ref iconRefreshPending, 0);
+            if (!IsDisposed && Nodes.Count > 0) RefreshIcons();
+        }); }
+        catch (InvalidOperationException) { Interlocked.Exchange(ref iconRefreshPending, 0); }
+    }
+
     // ================= 作成 =================
 
     public void Build()
@@ -84,26 +98,16 @@ internal sealed class FolderTree : ExplorerTreeView
         RebuildFavorites();
 
         var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        AddSpecial("デスクトップ", Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
+        AddSpecial("デスクトップ", ComputerFolder.Desktop);
         AddSpecial("ドキュメント", Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));
         AddSpecial("ダウンロード", Path.Combine(profile, "Downloads"));
         AddSpecial(Path.GetFileName(profile), profile);
 
-        var pc = new TreeNode("PC") { ImageIndex = folder, SelectedImageIndex = folder };
+        var pc = new TreeNode(ComputerFolder.Name) { ImageIndex = folder, SelectedImageIndex = folder };
         foreach (var d in DriveInfo.GetDrives())
         {
-            var name = d.Name.TrimEnd('\\');
-            string label = d.DriveType switch
-            {
-                // 固定ディスクだけラベルを読む（ネットワークや光学ドライブは待たされることがあるため）
-                DriveType.Fixed => SafeLabel(d) is { Length: > 0 } l ? l : "ローカル ディスク",
-                DriveType.Network => "ネットワーク ドライブ",
-                DriveType.Removable => "リムーバブル ディスク",
-                DriveType.CDRom => "DVD ドライブ",
-                _ => "ドライブ",
-            };
             int img = d.DriveType == DriveType.Fixed ? IconCache.ForPath(d.Name) : folder;
-            var node = MakeFolderNode($"{label} ({name})", d.Name, img);
+            var node = MakeFolderNode(ComputerFolder.DriveName(d), d.Name, img);
             pc.Nodes.Add(node);
             if (d.DriveType == DriveType.Fixed) ShowFreeSpaceTip(node, d.Name);
         }
@@ -125,12 +129,6 @@ internal sealed class FolderTree : ExplorerTreeView
     {
         var space = await DriveSpace.GetAsync(root);
         if (space != null && !IsDisposed && node.TreeView == this) node.ToolTipText = DriveSpace.Describe(space.Value);
-    }
-
-    private static string SafeLabel(DriveInfo d)
-    {
-        try { return d.IsReady ? d.VolumeLabel : ""; }
-        catch { return ""; }
     }
 
     public void RebuildFavorites()
@@ -240,6 +238,12 @@ internal sealed class FolderTree : ExplorerTreeView
         if (string.IsNullOrEmpty(path) || pcRoot == null) return;
         try
         {
+            if (ComputerFolder.IsPath(path))
+            {
+                SelectedNode = pcRoot;
+                pcRoot.EnsureVisible();
+                return;
+            }
             var root = Path.GetPathRoot(path);
             if (string.IsNullOrEmpty(root)) return;
             var node = pcRoot.Nodes.Cast<TreeNode>().FirstOrDefault(n => n.Tag is string p && FileOps.PathEquals(p, root));
@@ -283,7 +287,9 @@ internal sealed class FolderTree : ExplorerTreeView
 
     private void OnNodeMouseClick(object? sender, TreeNodeMouseClickEventArgs e)
     {
-        if (e.Node?.Tag is not string path) return;
+        if (e.Node == null) return;
+        var path = NavigationPath(e.Node);
+        if (path == null) return;
         var hit = HitTest(e.Location);
         if (hit.Location == TreeViewHitTestLocations.PlusMinus) return;
         if (e.Button == MouseButtons.Left) OpenHere?.Invoke(path, false);
@@ -292,12 +298,14 @@ internal sealed class FolderTree : ExplorerTreeView
 
     private void OnKeyDown(object? sender, KeyEventArgs e)
     {
-        if (e.KeyCode == Keys.Enter && SelectedNode?.Tag is string path)
+        if (e.KeyCode == Keys.Enter && SelectedNode is { } node && NavigationPath(node) is { } path)
         {
             e.SuppressKeyPress = true;
             OpenHere?.Invoke(path, true);
         }
     }
+
+    private string? NavigationPath(TreeNode node) => node == pcRoot ? ComputerFolder.Path : node.Tag as string;
 
     private void OnMenuOpening(object? sender, CancelEventArgs e)
     {
@@ -372,6 +380,7 @@ internal sealed class FolderTree : ExplorerTreeView
 
     protected override void Dispose(bool disposing)
     {
+        if (disposing) IconCache.Changed -= OnIconsChanged;
         if (disposing)
         {
             syncVersion++;

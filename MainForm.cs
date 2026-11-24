@@ -3,7 +3,7 @@ using System.Diagnostics;
 namespace MyFiler;
 
 /// <summary>メイン画面：左にフォルダーツリー、右に2つのタブ付きファイル一覧。</summary>
-internal sealed class MainForm : Form
+internal sealed class MainForm : Form, IMessageFilter
 {
     private readonly Settings settings;
     private readonly Action<bool, bool, bool> persistSettings;
@@ -12,6 +12,8 @@ internal sealed class MainForm : Form
     private readonly System.Windows.Forms.Timer appearanceSaveTimer = new() { Interval = 250 };
     private readonly Font zoomBaseFont;
     private Font? zoomFont;
+    private Font? menuFont;
+    private Icon? windowIcon;
     private ZoomInputRouter? zoomInput;
     private ToolStripMenuItem zoomValue = null!;
     // 文字の拡大・縮小（入力が続く間は画面の作り直しをまとめる）
@@ -38,23 +40,28 @@ internal sealed class MainForm : Form
 
     private void ShowHelp()
     {
-        var lines = Shortcuts.All.Select(x => $"{Shortcuts.Label(settings, x.Id), -22} {x.Name}{(x.ListOnly ? "（一覧上）" : "")}");
+        var lines = Shortcuts.All.Select(x => $"{Shortcuts.Label(settings, x.Id), -22} {x.Name}{(x.ListOnly ? "（一覧上）" : "")}").Concat(["Ctrl+＋  メニューバーを拡大", "Ctrl+－  メニューバーを縮小"]);
         MessageBox.Show(this, string.Join("\n", lines) +
             "\n\nEnter / ダブルクリック：開く\nフォルダーを中クリック：新しいタブ\nタブを中クリック：閉じる\n\nキーの変更：オプション → ショートカットキーの設定", "キー操作一覧");
     }
 
-    public MainForm(string? startupPath, Action<Settings, bool, bool, bool>? saveSettings = null, Settings? initialSettings = null)
+    public MainForm(string? startupPath, Action<Settings, bool, bool, bool>? saveSettings = null, Settings? initialSettings = null, Rectangle? startupBounds = null)
     {
         settings = initialSettings ?? Settings.Load();
         this.startupPath = startupPath;
         persistSettings = saveSettings == null
             ? (shortcuts, columns, zoom) => settings.Save(shortcuts, columns, zoom)
             : (shortcuts, columns, zoom) => saveSettings(settings, shortcuts, columns, zoom);
+        // コントロールを足すたびの配置計算を、組み立ての最後にまとめる。
+        Control[] layout = [this, mainSplit, mainSplit.Panel1, mainSplit.Panel2,
+            paneSplit, paneSplit.Panel1, paneSplit.Panel2, group1, group2];
+        foreach (var control in layout) control.SuspendLayout();
         zoomBaseFont = Font;
+        // 親のFont変更を自動継承せず、遅延反映中も有効な専用フォントを保持する。
+        menuFont = (Font)zoomBaseFont.Clone();
+        menuStrip.Font = menuFont;
         AutoScaleMode = AutoScaleMode.Dpi;
         Text = "MyFiler";
-        try { Icon = Icon.ExtractAssociatedIcon(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe")); }
-        catch { /* アイコンが取れなくても問題なし */ }
         Size = LogicalToDeviceUnits(new Size(1200, 750));
         activeGroup = group1;
 
@@ -74,6 +81,11 @@ internal sealed class MainForm : Form
         tree.RemoveFavorite = RemoveFavorite;
         tree.FilesDropped = ReloadVisiblePanes;
 
+        // 最初のハンドル生成より前に隠す。非表示のツリーや第2ペインの生成を避ける。
+        mainSplit.Panel1Collapsed = !settings.ShowTree;
+        paneSplit.Panel2Collapsed = !settings.DualPane;
+        paneSplit.Orientation = settings.Horizontal ? Orientation.Horizontal : Orientation.Vertical;
+        group2.SetVisiblePane(settings.DualPane);
         mainSplit.Panel1.Controls.Add(tree);
         mainSplit.Panel2.Controls.Add(paneSplit);
         paneSplit.Panel1.Controls.Add(group1);
@@ -111,7 +123,12 @@ internal sealed class MainForm : Form
         }
 
         // ウィンドウ位置の復元（画面外になる場合は既定位置）
-        if (settings.WindowBounds is { Length: 4 } b)
+        if (startupBounds is { } requested && Screen.FromRectangle(requested).WorkingArea.IntersectsWith(requested))
+        {
+            StartPosition = FormStartPosition.Manual;
+            Bounds = requested;
+        }
+        else if (settings.WindowBounds is { Length: 4 } b)
         {
             var rect = new Rectangle(b[0], b[1], b[2], b[3]);
             if (rect.Width > 200 && rect.Height > 150 && Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(rect)))
@@ -120,20 +137,41 @@ internal sealed class MainForm : Form
                 Bounds = rect;
             }
         }
-        if (settings.Maximized) WindowState = FormWindowState.Maximized;
+        if (!startupBounds.HasValue && settings.Maximized) WindowState = FormWindowState.Maximized;
         ApplyContentZoom(settings.ContentZoomPercent);
         zoomTimer.Tick += (s, e) => { if (pendingZoom is int p) ApplyRequestedZoom(p); else zoomTimer.Stop(); };
         iconSizeTimer.Tick += (s, e) => { iconSizeTimer.Stop(); ApplySettledZoom(); };
         zoomInput = new ZoomInputRouter(this, TryShortcut, () => settings.ContentZoomPercent, RequestZoom, key => Shortcuts.All.Any(x =>
             Shortcuts.KeysFor(settings, x).Contains(key) && (!x.ListOnly || activeGroup.Panes.Any(p => p.ListFocused))))
         { Step = () => settings.ZoomStep };
+        for (int i = layout.Length - 1; i >= 0; i--) layout[i].ResumeLayout(false);
+        PerformLayout();
+        Application.AddMessageFilter(this);
     }
 
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
         RestoreAppearanceAfterDpi();
+        LoadWindowIcon();
     }
+
+    private async void LoadWindowIcon()
+    {
+        try
+        {
+            var icon = await ShellWorker.Run(() => Icon.ExtractAssociatedIcon(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"))).ConfigureAwait(false);
+            if (!IconCache.PostToUi(() =>
+            {
+                if (IsDisposed) { icon?.Dispose(); return; }
+                windowIcon = icon;
+                Icon = icon;
+            })) icon?.Dispose();
+        }
+        catch (Exception ex) { Program.Log(ex); }
+    }
+
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
         base.OnDpiChanged(e);
@@ -143,6 +181,7 @@ internal sealed class MainForm : Form
     {
         // WinForms の初回DPI補正は Font も拡大する。ポイント単位の保存倍率を補正完了後に戻す。
         ApplyContentZoomCore(settings.ContentZoomPercent, true);
+        ApplyMenuZoom();
         foreach (var pane in group1.Panes.Concat(group2.Panes)) pane.SetColumnWidths(settings.ListColumnWidths);
     }
 
@@ -188,7 +227,7 @@ internal sealed class MainForm : Form
     {
         var path = Program.CleanArg(raw);
         if (path == null) return;
-        bool exists = Directory.Exists(path) || File.Exists(path) || ZipSupport.TrySplit(path, out _, out _);
+        bool exists = ComputerFolder.IsPath(path) || Directory.Exists(path) || File.Exists(path) || ZipSupport.TrySplit(path, out _, out _);
         if (!exists)
         {
             // 特殊なフォルダー（コントロールパネル等）は標準エクスプローラーに任せる
@@ -252,8 +291,36 @@ internal sealed class MainForm : Form
         return base.ProcessCmdKey(ref msg, keyData);
     }
 
+    bool IMessageFilter.PreFilterMessage(ref Message message) =>
+        message.Msg == 0x0100 && ActiveForm == this && Enabled &&
+        TryMenuZoom((Keys)(int)message.WParam | ModifierKeys);
+
+    private bool TryMenuZoom(Keys keyData)
+    {
+        int direction = Shortcuts.MenuZoomDirection(keyData);
+        if (direction == 0) return false;
+        int percent = Math.Clamp(settings.MenuZoomPercent + direction * settings.ZoomStep, 50, 300);
+        if (percent != settings.MenuZoomPercent)
+        {
+            settings.MenuZoomPercent = percent;
+            ApplyMenuZoom();
+            zoomDirty = true;
+            appearanceSaveTimer.Stop();
+            appearanceSaveTimer.Start();
+        }
+        return true;
+    }
+
+    private void ApplyMenuZoom()
+    {
+        using var font = new Font(zoomBaseFont.FontFamily, zoomBaseFont.SizeInPoints * settings.MenuZoomPercent / 100f,
+            zoomBaseFont.Style, GraphicsUnit.Point);
+        SetMenuFont(font);
+    }
+
     private bool TryShortcut(Keys keyData)
     {
+        if (TryMenuZoom(keyData)) return true;
         var item = Shortcuts.All.FirstOrDefault(x => Shortcuts.KeysFor(settings, x).Contains(keyData));
         if (item == null || (item.ListOnly && !ActivePane.ListFocused)) return false;
         switch (item.Id)
@@ -328,10 +395,11 @@ internal sealed class MainForm : Form
         zoomTimer.Stop();
         pendingZoom = null;
         percent = Math.Clamp(percent, 50, 300);
-        if (!force && percent == appliedZoom && zoomFont != null)
+        if (percent == appliedZoom && zoomFont != null && (!force || ContentFontMatches(this, zoomFont)))
         {
             if (settings.ContentZoomPercent != percent) { settings.ContentZoomPercent = percent; zoomDirty = true; }
             if (zoomValue != null) zoomValue.Text = percent + "%";
+            if (force) { UpdateIconSize(layout: false); tree.ItemHeight = TreeItemHeight(); }
             return;
         }
         bool changed = appliedZoom >= 0 ? appliedZoom != percent || settings.ContentZoomPercent != percent : settings.ContentZoomPercent != percent;
@@ -356,14 +424,8 @@ internal sealed class MainForm : Form
         try
         {
             Font = zoomFont;
-            // メニューバーは全項目の大きさを測り直すので重い（作り直しの半分以上）。
-            // 入力中は後回しにして、落ち着いてから1回だけ反映する（ApplySettledZoom）。
             ApplyChildFonts(this, zoomFont, skip: menuStrip);
-            if (!deferIconSize)
-            {
-                SetMenuFont(zoomFont);
-                UpdateIconSize(layout: false);
-            }
+            if (!deferIconSize) UpdateIconSize(layout: false);
             tree.ItemHeight = TreeItemHeight();
             if (zoomValue != null) zoomValue.Text = percent + "%";
         }
@@ -403,6 +465,15 @@ internal sealed class MainForm : Form
         foreach (Control child in control.Controls) SuspendAll(child, suspended);
     }
 
+    private static bool ContentFontMatches(Control control, Font font)
+    {
+        if (control is MenuStrip) return true;
+        if (!control.Font.Equals(font)) return false;
+        foreach (Control child in control.Controls)
+            if (!ContentFontMatches(child, font)) return false;
+        return true;
+    }
+
     private static void ApplyChildFonts(Control parent, Font font, Control? skip = null)
     {
         // PerMonitorV2 は子コントロールにもDPI別フォントを保持するため、親だけの変更では戻らない。
@@ -414,18 +485,20 @@ internal sealed class MainForm : Form
         }
     }
 
-    /// <summary>拡大・縮小の入力が落ち着いたら、後回しにしたメニューバーとアイコンを反映する。</summary>
+    /// <summary>拡大・縮小の入力が落ち着いたら、後回しにしたアイコンを反映する。</summary>
     private void ApplySettledZoom()
     {
         if (IsDisposed || zoomFont == null) return;
-        SetMenuFont(zoomFont);
         UpdateIconSize();
     }
 
     /// <summary>メニューバーの文字サイズを変える。サブメニューの配置計算は最後に1回ずつにまとめる。</summary>
     private void SetMenuFont(Font font)
     {
-        if (menuStrip.Font.Equals(font)) return;
+        // バーのFontが同じでも、DPI変更や開いているサブメニューの行高を再計算する。
+        var previous = menuFont;
+        var desired = previous != null && previous.Equals(font) ? previous : (Font)font.Clone();
+        menuFont = desired;
         var dropDowns = new List<ToolStrip>();
         void Collect(ToolStripItemCollection items)
         {
@@ -439,19 +512,30 @@ internal sealed class MainForm : Form
         Collect(menuStrip.Items);
         menuStrip.SuspendLayout();
         foreach (var d in dropDowns) d.SuspendLayout();
-        try { menuStrip.Font = font; }
+        try
+        {
+            menuStrip.Font = desired;
+            foreach (var d in dropDowns) d.Font = desired;
+        }
         finally
         {
-            for (int i = dropDowns.Count - 1; i >= 0; i--) dropDowns[i].ResumeLayout(false);
+            for (int i = dropDowns.Count - 1; i >= 0; i--)
+            {
+                dropDowns[i].ResumeLayout(true);
+                dropDowns[i].PerformLayout();
+                dropDowns[i].Invalidate(true);
+            }
             menuStrip.ResumeLayout(true);
+            menuStrip.Invalidate(true);
+            if (!ReferenceEquals(previous, desired)) previous?.Dispose();
         }
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { appearanceSaveTimer.Dispose(); zoomInput?.Dispose(); zoomTimer.Dispose(); iconSizeTimer.Dispose(); }
+        if (disposing) { Application.RemoveMessageFilter(this); appearanceSaveTimer.Dispose(); zoomInput?.Dispose(); zoomTimer.Dispose(); iconSizeTimer.Dispose(); }
         base.Dispose(disposing);
-        if (disposing) { zoomFont?.Dispose(); zoomFont = null; }
+        if (disposing) { zoomFont?.Dispose(); zoomFont = null; menuFont?.Dispose(); menuFont = null; windowIcon?.Dispose(); windowIcon = null; }
     }
 
     private void UndoFileOperation()
@@ -522,7 +606,7 @@ internal sealed class MainForm : Form
     private void UpdateTitle()
     {
         var path = ActivePane.DisplayPath;
-        Text = string.IsNullOrEmpty(path) ? "MyFiler" : $"{path} - MyFiler";
+        Text = string.IsNullOrEmpty(path) ? "MyFiler" : $"{ComputerFolder.DisplayPath(path)} - MyFiler";
     }
 
     private void SetDual(bool dual)
@@ -573,13 +657,32 @@ internal sealed class MainForm : Form
     private void OpenFolderWindow(string path)
     {
         FlushAppearance();
-        Program.OpenNewWindow(path);
+        var work = Screen.FromControl(this).WorkingArea;
+        var source = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+        var offset = LogicalToDeviceUnits(new Size(28, 40));
+        int width = Math.Min(source.Width, Math.Max(1, work.Width - offset.Width));
+        int height = Math.Min(source.Height, Math.Max(1, work.Height - offset.Height));
+        int x = OffsetWindowCoordinate(source.Left, work.Left, work.Right - width, offset.Width);
+        int y = OffsetWindowCoordinate(source.Top, work.Top, work.Bottom - height, offset.Height);
+        Program.OpenNewWindow(path, new Rectangle(x, y, width, height));
     }
+    private static int OffsetWindowCoordinate(int position, int minimum, int maximum, int offset) =>
+        Math.Clamp(position + offset <= maximum ? position + offset : position - offset, minimum, maximum);
+
     private void OpenNewWindow() => OpenFolderWindow(ActivePane.DisplayPath == "" ? Home : ActivePane.DisplayPath);
 
     private void BuildMenu()
     {
-        var file = new ToolStripMenuItem("ファイル(&F)");
+        menuStrip.SuspendLayout();
+        var dropDowns = new List<ToolStripDropDown>();
+        ToolStripMenuItem Menu(string text)
+        {
+            var item = new ToolStripMenuItem(text);
+            item.DropDown.SuspendLayout();
+            dropDowns.Add(item.DropDown);
+            return item;
+        }
+        var file = Menu("ファイル(&F)");
         var undo = new ToolStripMenuItem("元に戻す(&U)", null, (s, e) => UndoFileOperation());
         file.DropDownOpening += (s, e) => { undo.Text = UndoHistory.Description; undo.Enabled = UndoHistory.CanUndo; undo.ShortcutKeyDisplayString = Shortcuts.Label(settings, "Undo"); };
         file.DropDownItems.Add(undo);
@@ -600,7 +703,7 @@ internal sealed class MainForm : Form
         file.DropDownItems.Add(new ToolStripSeparator());
         file.DropDownItems.Add(new ToolStripMenuItem("終了(&X)", null, (s, e) => Close()));
 
-        var viewMenu = new ToolStripMenuItem("表示(&V)");
+        var viewMenu = Menu("表示(&V)");
         miDual = new ToolStripMenuItem("2画面表示(&D)", null, (s, e) => SetDual(!miDual.Checked))
             { ShortcutKeyDisplayString = "" };
         miHorizontal = new ToolStripMenuItem("上下に並べる(&O)", null, (s, e) => SetHorizontal(!miHorizontal.Checked));
@@ -637,7 +740,7 @@ internal sealed class MainForm : Form
             miDual, miHorizontal, miTree, new ToolStripSeparator(), miHidden, miOverlays, new ToolStripSeparator(), miExplorerMenu,
         });
 
-        var fontMenu = new ToolStripMenuItem("文字サイズ");
+        var fontMenu = Menu("文字サイズ");
         zoomValue = new ToolStripMenuItem(settings.ContentZoomPercent + "%") { Enabled = false };
         fontMenu.DropDownItems.Add(zoomValue);
         foreach (var id in new[] { "ZoomIn", "ZoomOut", "ZoomReset" })
@@ -659,7 +762,7 @@ internal sealed class MainForm : Form
         }
         // 拡大・縮小1回あたりの幅（キー・メニュー・タッチパッドの互換ピンチ）
         fontMenu.DropDownItems.Add(new ToolStripSeparator());
-        var stepMenu = new ToolStripMenuItem("拡大・縮小の幅");
+        var stepMenu = Menu("拡大・縮小の幅");
         foreach (var step in Settings.ZoomSteps)
         {
             int value = step;
@@ -682,18 +785,20 @@ internal sealed class MainForm : Form
         };
         viewMenu.DropDownItems.Add(fontMenu);
 
-        miFavorites = new ToolStripMenuItem("お気に入り(&A)");
+        miFavorites = Menu("お気に入り(&A)");
         miFavorites.DropDownOpening += (s, e) => RebuildFavoritesMenu();
         RebuildFavoritesMenu();
 
-        var help = new ToolStripMenuItem("ヘルプ(&H)");
+        var help = Menu("ヘルプ(&H)");
         help.DropDownItems.Add(new ToolStripMenuItem("キー操作一覧(&K)", null,
             (s, e) => ShowHelp()));
 
-        var options = new ToolStripMenuItem("オプション(&O)");
+        var options = Menu("オプション(&O)");
         options.DropDownItems.Add(new ToolStripMenuItem("ショートカットキーの設定(&K)", null, (s, e) => ConfigureShortcuts()));
         menuStrip.Items.AddRange(new ToolStripItem[] { file, viewMenu, miFavorites, options, help });
         UpdateShortcutLabels();
+        foreach (var dropDown in dropDowns) dropDown.ResumeLayout(false);
+        menuStrip.ResumeLayout(true);
     }
 
     private void RebuildFavoritesMenu()
@@ -712,7 +817,7 @@ internal sealed class MainForm : Form
 
     private void AddFavorite(string path)
     {
-        if (string.IsNullOrEmpty(path)) return;
+        if (string.IsNullOrEmpty(path) || ComputerFolder.IsPath(path)) return;
         if (settings.Favorites.Any(f => FileOps.PathEquals(f, path))) return;
         settings.Favorites.Add(path);
         persistSettings(false, false, false);

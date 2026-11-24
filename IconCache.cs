@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
@@ -19,7 +20,6 @@ internal static class IconCache
     /// <summary>アイコンが増えた・作り直されたとき（表示側は描き直す）。</summary>
     public static event Action? Changed;
     private static readonly HashSet<string> pending = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly object typeGate = new();
     public static readonly ImageList Images = new()
     {
         ColorDepth = ColorDepth.Depth32Bit,
@@ -27,9 +27,28 @@ internal static class IconCache
     };
 
     private static readonly Dictionary<string, int> iconMap = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly Dictionary<string, string> typeMap = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, string> typeMap = new(StringComparer.OrdinalIgnoreCase);
     // 大きさを変えたら増える番号。変更前に始めた取得の結果は捨てる。
     private static int generation;
+    private static int uiThreadId;
+    private static SynchronizationContext? uiContext;
+
+    // DoEvents後などでCurrentが空になっても、画像の変更は必ず最初のUIスレッドへ戻す。
+    public static void InitializeUiThread()
+    {
+        if (uiContext != null) return;
+        if (Thread.CurrentThread.GetApartmentState() != ApartmentState.STA)
+            throw new InvalidOperationException("アイコンの初期化はUIスレッドで行ってください。");
+        uiContext = SynchronizationContext.Current as WindowsFormsSynchronizationContext
+            ?? new WindowsFormsSynchronizationContext();
+        uiThreadId = Environment.CurrentManagedThreadId;
+    }
+
+    internal static bool PostToUi(Action action)
+    {
+        try { uiContext!.Post(_ => action(), null); return true; }
+        catch (InvalidOperationException) { return false; } // UIスレッドが終了した
+    }
 
     // 軽さ優先のため、アイコンは「拡張子ごと」に1回だけ取得する。
     // (.exe や .lnk の個別アイコンは実ファイルを読む必要があり重いので取得しない)
@@ -61,35 +80,34 @@ internal static class IconCache
 
     public static int ForEntry(FileEntry e)
     {
+        if (e.LocationPath is { } location) return ForPath(location);
         if (e.IsDir) return FolderIndex;
         var ext = Path.GetExtension(e.Name.AsSpan());
         if (iconMap.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(ext, out int index)) return index;
         var key = ext.ToString();
-        if (iconMap.Count + pending.Count >= 512) return -1;
-        if (pending.Add("icon:" + key)) _ = ReadIconAsync(key);
-        return -1;
+        return Get(key, "x" + key, FILE_ATTRIBUTE_NORMAL, true);
     }
 
-    private static async Task ReadIconAsync(string key)
+    private static async Task ReadIconAsync(string key, string query, uint attr, bool useAttr)
     {
         int requested = generation, size = IconSize;
+        Bitmap? bitmap = null;
         try
         {
-            // 取得と縮小は専用スレッドで（UI を待たせない）
-            var bitmap = await ShellWorker.Run(() => LoadBitmap("x" + key, FILE_ATTRIBUTE_NORMAL, true, size));
-            if (requested != generation)
-            {
-                bitmap?.Dispose(); // 取得中に大きさが変わった。新しい大きさで取り直される
-                return;
-            }
-            iconMap[key] = bitmap == null ? -1 : AddBitmap(bitmap);
-            Changed?.Invoke();
+            // フォルダー・ドライブも含め、シェルへの問い合わせはUIスレッドで行わない。
+            bitmap = await ShellWorker.Run(() => LoadBitmap(query, attr, useAttr, size)).ConfigureAwait(false);
         }
         catch (Exception ex) { Program.Log(ex); }
-        finally
+        if (!PostToUi(() =>
         {
-            if (requested == generation) pending.Remove("icon:" + key);
-        }
+            if (requested != generation) { bitmap?.Dispose(); return; }
+            try
+            {
+                iconMap[key] = bitmap == null ? -1 : AddBitmap(bitmap);
+                Changed?.Invoke();
+            }
+            finally { pending.Remove("icon:" + key); }
+        })) bitmap?.Dispose();
     }
 
     /// <summary>ドライブや特殊フォルダーなど、実パスからアイコンを取得。</summary>
@@ -97,11 +115,13 @@ internal static class IconCache
 
     public static string TypeName(FileEntry e)
     {
+        if (e.IsComputer) return "システム フォルダー";
+        if (e.LocationPath != null) return "ドライブ";
         if (e.IsDir) return "ファイル フォルダー";
         var extension = Path.GetExtension(e.Name.AsSpan());
-        lock (typeGate) if (typeMap.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(extension, out var cached)) return cached;
+        if (typeMap.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(extension, out var cached)) return cached;
         var ext = extension.ToString();
-        if (SynchronizationContext.Current is WindowsFormsSynchronizationContext)
+        if (Environment.CurrentManagedThreadId == uiThreadId)
         {
             if (pending.Count < 512 && pending.Add("type:" + ext)) _ = ReadTypeAsync(ext);
             return ext.Length > 1 ? ext[1..].ToUpperInvariant() + " ファイル" : "ファイル";
@@ -110,35 +130,28 @@ internal static class IconCache
     }
     private static string ReadType(string ext)
     {
-        lock (typeGate)
-        {
-            if (typeMap.TryGetValue(ext, out var cached)) return cached;
-            var info = new SHFILEINFO();
-            SHGetFileInfo("x" + ext, FILE_ATTRIBUTE_NORMAL, ref info, (uint)Marshal.SizeOf<SHFILEINFO>(), SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES);
-            var name = string.IsNullOrEmpty(info.szTypeName) ? ext + " ファイル" : info.szTypeName;
-            if (typeMap.Count < 1024) typeMap[ext] = name;
-            return name;
-        }
+        if (typeMap.TryGetValue(ext, out var cached)) return cached;
+        // Windowsが遅くても、UIのキャッシュ参照を待たせるロックは保持しない。
+        var info = new SHFILEINFO();
+        SHGetFileInfo("x" + ext, FILE_ATTRIBUTE_NORMAL, ref info, (uint)Marshal.SizeOf<SHFILEINFO>(), SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES);
+        var name = string.IsNullOrEmpty(info.szTypeName) ? ext + " ファイル" : info.szTypeName;
+        if (typeMap.Count < 1024) typeMap.TryAdd(ext, name);
+        return name;
     }
     private static async Task ReadTypeAsync(string ext)
     {
-        try { await ShellWorker.Run(() => ReadType(ext)); Changed?.Invoke(); }
+        try { await ShellWorker.Run(() => ReadType(ext)).ConfigureAwait(false); }
         catch (Exception ex) { Program.Log(ex); }
-        finally { pending.Remove("type:" + ext); }
+        PostToUi(() => { pending.Remove("type:" + ext); Changed?.Invoke(); });
     }
 
     private static int Get(string key, string query, uint attr, bool useAttr)
     {
+        InitializeUiThread();
         if (iconMap.TryGetValue(key, out var idx)) return idx;
-        idx = -1;
-        try
-        {
-            var bitmap = LoadBitmap(query, attr, useAttr, IconSize);
-            if (bitmap != null) idx = AddBitmap(bitmap);
-        }
-        catch (Exception ex) { Program.Log(ex); }
-        iconMap[key] = idx;
-        return idx;
+        if (iconMap.Count + pending.Count >= 512) return -1;
+        if (pending.Add("icon:" + key)) _ = ReadIconAsync(key, query, attr, useAttr);
+        return -1;
     }
 
     // ================= Windows からの取得と縮小 =================
@@ -167,7 +180,17 @@ internal static class IconCache
     {
         var info = new SHFILEINFO();
         uint flags = SHGFI_SYSICONINDEX | (useAttr ? SHGFI_USEFILEATTRIBUTES : 0);
-        if (SHGetFileInfo(query, attr, ref info, (uint)Marshal.SizeOf<SHFILEINFO>(), flags) == IntPtr.Zero) return null;
+        uint infoSize = (uint)Marshal.SizeOf<SHFILEINFO>();
+        if (ComputerFolder.IsPath(query))
+        {
+            if (SHParseDisplayName(query, IntPtr.Zero, out var pidl, 0, out _) != 0 || pidl == IntPtr.Zero) return null;
+            try
+            {
+                if (SHGetFileInfo(pidl, 0, ref info, infoSize, flags | SHGFI_PIDL) == IntPtr.Zero) return null;
+            }
+            finally { Marshal.FreeCoTaskMem(pidl); }
+        }
+        else if (SHGetFileInfo(query, attr, ref info, infoSize, flags) == IntPtr.Zero) return null;
         return FromSystemList(info.iIcon, size);
     }
 

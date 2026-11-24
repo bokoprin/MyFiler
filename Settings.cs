@@ -33,6 +33,7 @@ internal sealed class Settings
     public Dictionary<string, List<int>> ShortcutKeys { get; set; } = new();
     public int ShortcutVersion { get; set; }
     public int ContentZoomPercent { get; set; } = 100;
+    public int MenuZoomPercent { get; set; } = 100;
     /// <summary>文字の拡大・縮小1回あたりの幅（%）。キー・メニュー・タッチパッドの互換ピンチに使う。</summary>
     public int ZoomStep { get; set; } = 10;
     public static readonly int[] ZoomSteps = [10, 20, 25, 50];
@@ -57,13 +58,15 @@ internal sealed class Settings
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping, // 日本語をそのまま書く
     };
 
+    private static readonly SettingsJsonContext jsonContext = new(jsonOptions);
+
     public static Settings Load()
     {
         try
         {
             if (File.Exists(FilePath))
             {
-                var loaded = JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath), jsonOptions) ?? new();
+                var loaded = JsonSerializer.Deserialize(File.ReadAllText(FilePath), jsonContext.Settings) ?? new();
                 loaded.Normalize();
                 return loaded;
             }
@@ -87,6 +90,7 @@ internal sealed class Settings
         }
         ShortcutVersion = 2;
         // 新しい既定キーより、保存済みのカスタム割り当てを優先する。
+        foreach (var keys in ShortcutKeys.Values) keys.RemoveAll(k => Shortcuts.MenuZoomDirection((Keys)k) != 0);
         var explicitKeys = ShortcutKeys.Values.SelectMany(x => x).ToHashSet();
         foreach (var item in Shortcuts.All)
             if (!ShortcutKeys.ContainsKey(item.Id) && Shortcuts.Defaults(item).Any(k => explicitKeys.Contains((int)k)))
@@ -94,6 +98,7 @@ internal sealed class Settings
         if (Shortcuts.Validate(this) != null) ShortcutKeys.Clear();
         if (ListColumnWidths is not { Length: 4 } || ListColumnWidths.Any(w => w is < 0 or > 5000)) ListColumnWidths = null;
         ContentZoomPercent = Math.Clamp(ContentZoomPercent, 50, 300);
+        MenuZoomPercent = Math.Clamp(MenuZoomPercent, 50, 300);
         if (!ZoomSteps.Contains(ZoomStep)) ZoomStep = 10;
     }
 
@@ -110,7 +115,11 @@ internal sealed class Settings
                 document[nameof(ShortcutVersion)] = 2;
                 document[nameof(EverythingPath)] = latest.EverythingPath;
             }
-            if (!saveZoom) document[nameof(ContentZoomPercent)] = latest.ContentZoomPercent;
+            if (!saveZoom)
+            {
+                document[nameof(ContentZoomPercent)] = latest.ContentZoomPercent;
+                document[nameof(MenuZoomPercent)] = latest.MenuZoomPercent;
+            }
             if (!saveColumnWidths) document[nameof(ListColumnWidths)] = JsonSerializer.SerializeToNode(latest.ListColumnWidths);
         }
         return document.ToJsonString(jsonOptions);
@@ -138,3 +147,7 @@ internal sealed class Settings
         }
     }
 }
+
+// 初回起動で設定の型をリフレクション解析しない。
+[JsonSerializable(typeof(Settings))]
+internal partial class SettingsJsonContext : JsonSerializerContext { }

@@ -72,9 +72,17 @@ internal static class Shortcuts
     public static Dictionary<string, List<int>> Copy(Dictionary<string, List<int>> bindings) =>
         bindings.ToDictionary(x => x.Key, x => new List<int>(x.Value));
 
+    public static int MenuZoomDirection(Keys key) => key switch
+    {
+        (Keys.Control | Keys.Oemplus) or (Keys.Control | Keys.Shift | Keys.Oemplus) or (Keys.Control | Keys.Add) => 1,
+        (Keys.Control | Keys.OemMinus) or (Keys.Control | Keys.Subtract) => -1,
+        _ => 0,
+    };
+
     public static bool IsAllowed(Keys key)
     {
         if (key == Keys.None) return true;
+        if (MenuZoomDirection(key) != 0) return false;
         var code = key & Keys.KeyCode;
         var modifiers = key & Keys.Modifiers;
         if (code is WheelUp or WheelDown) return modifiers != Keys.None && (modifiers & ~(Keys.Control | Keys.Alt | Keys.Shift)) == 0;

@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using static MyFiler.NativeMethods;
 
 namespace MyFiler;
 
@@ -211,9 +212,6 @@ internal static class ShellContextMenu
     }
 
     // ---------- COM / Win32 定義 ----------
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern int SHParseDisplayName(string pszName, IntPtr pbc, out IntPtr ppidl, uint sfgaoIn, out uint psfgaoOut);
-
     [DllImport("shell32.dll")]
     private static extern int SHBindToParent(IntPtr pidl, ref Guid riid, out IntPtr ppv, out IntPtr ppidlLast);
 
