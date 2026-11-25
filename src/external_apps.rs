@@ -129,18 +129,59 @@ fn wsl_exe_path() -> String {
     combine_path(&sys, r"System32\wsl.exe")
 }
 
+/// Windows Terminal で開くときのプロファイル名とタイトル。
+/// AutoHotkey はこのタイトルのときだけ Esc で IME をオフにするため、タイトルを固定する。
+pub const NEOVIM_TITLE: &str = "Neovim";
+
+/// WSL 側の nvim を起動するコマンド（実行ファイルと引数）。
+/// Windows Terminal があれば、Neovim の Space n と同じく「Neovim」プロファイルの新しいウィンドウで、
+/// タイトルを「Neovim」に固定して開く。wt は引数中の「;」をコマンド区切りとして扱うため「\;」にする。
+/// Windows Terminal が無ければ wsl.exe を直接起動する（Windows が新しいコンソールを割り当てる）。
+pub fn wsl_neovim_command(wsl: &str, folder: &str, windows_terminal: Option<&str>) -> (String, Vec<String>) {
+    let mut args: Vec<String> = Vec::new();
+    let folder = match try_parse_wsl_path(folder) {
+        Some((distro, linux)) => {
+            args.push("-d".to_string());
+            args.push(distro);
+            linux
+        }
+        None => folder.to_string(),
+    };
+    for a in ["--cd", folder.as_str(), "--exec", "bash", "-lic", NEOVIM_IN_TMUX] {
+        args.push(a.to_string());
+    }
+    match windows_terminal {
+        None => (wsl.to_string(), args),
+        Some(wt) => {
+            let mut wt_args: Vec<String> = ["-w", "-1", "new-tab", "-p", NEOVIM_TITLE, "--title", NEOVIM_TITLE, "--suppressApplicationTitle", wsl]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            wt_args.extend(args.iter().map(|a| a.replace(';', r"\;")));
+            (wt.to_string(), wt_args)
+        }
+    }
+}
+
+/// Windows Terminal（wt.exe）。無ければ None。
+pub fn find_windows_terminal() -> Option<String> {
+    std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|d| combine_path(&d, r"Microsoft\WindowsApps\wt.exe"))
+        .filter(|p| Path::new(p).is_file())
+        .or_else(|| find_in_path("wt.exe"))
+}
+
 pub fn open_neovim(configured: &str, folder: &str) -> Result<(), String> {
     let wsl = wsl_exe_path();
     if can_open_in_wsl(folder) {
         if Path::new(&wsl).is_file() {
-            let mut cmd = Command::new(&wsl);
-            if let Some((distro, linux)) = try_parse_wsl_path(folder) {
-                cmd.args(["-d", &distro, "--cd", &linux]);
-            } else {
-                cmd.args(["--cd", folder]);
-            }
-            cmd.args(["--exec", "bash", "-lic", NEOVIM_IN_TMUX]);
-            cmd.spawn().map_err(|e| format!("Neovimを起動できませんでした。\n{}", e))?;
+            let wt = find_windows_terminal();
+            let (exe, args) = wsl_neovim_command(&wsl, folder, wt.as_deref());
+            Command::new(&exe)
+                .args(&args)
+                .spawn()
+                .map_err(|e| format!("Neovimを起動できませんでした。\n{}", e))?;
             return Ok(());
         }
         if try_parse_wsl_path(folder).is_some() {
@@ -158,13 +199,7 @@ pub fn open_neovim(configured: &str, folder: &str) -> Result<(), String> {
 }
 
 pub fn open_terminal(folder: &str) -> Result<(), String> {
-    let wt = std::env::var("LOCALAPPDATA")
-        .ok()
-        .map(|d| combine_path(&d, r"Microsoft\WindowsApps\wt.exe"))
-        .filter(|p| Path::new(p).is_file())
-        .or_else(|| find_in_path("wt.exe"));
-
-    if let Some(wt_exe) = wt {
+    if let Some(wt_exe) = find_windows_terminal() {
         Command::new(&wt_exe)
             .args(["-d", &folder.replace(';', r"\;")])
             .spawn()
@@ -214,5 +249,22 @@ mod tests {
         assert_eq!(try_parse_wsl_path(r"\\server\share\dir"), None);
         assert!(can_open_in_wsl(r"C:\work"));
         assert!(!can_open_in_wsl(r"\\server\share"));
+    }
+
+    #[test]
+    fn wsl_neovim_commands() {
+        let (exe, args) = wsl_neovim_command("wsl.exe", r"\\wsl.localhost\Ubuntu\home\me\src", None);
+        assert_eq!(exe, "wsl.exe");
+        assert_eq!(args, ["-d", "Ubuntu", "--cd", "/home/me/src", "--exec", "bash", "-lic", NEOVIM_IN_TMUX]);
+        // Windows Terminal があれば、タイトル固定の「Neovim」ウィンドウで開く（AutoHotkey が Esc で IME をオフにする）。
+        let (exe, args) = wsl_neovim_command(r"C:\Windows\System32\wsl.exe", r"C:\work\a;b", Some("wt.exe"));
+        assert_eq!(exe, "wt.exe");
+        assert_eq!(
+            args,
+            [
+                "-w", "-1", "new-tab", "-p", "Neovim", "--title", "Neovim", "--suppressApplicationTitle",
+                r"C:\Windows\System32\wsl.exe", "--cd", r"C:\work\a\;b", "--exec", "bash", "-lic", NEOVIM_IN_TMUX,
+            ]
+        );
     }
 }
