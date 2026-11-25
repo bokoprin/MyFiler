@@ -95,9 +95,9 @@ internal static class ShortcutChecks
         Check(ExternalApps.TryParseWslPath(@"\\wsl.localhost\Ubuntu\home\me\src", out var distro, out var linux) && distro == "Ubuntu" && linux == "/home/me/src" &&
             !ExternalApps.TryParseWslPath(@"\\server\share\dir", out _, out _) && !ExternalApps.TryParseWslPath(folder, out _, out _), "WSL folder detection");
         Check(ExternalApps.CreateWslNeovimStartInfo("wsl.exe", @"\\wsl.localhost\Ubuntu\home\me\src").ArgumentList
-            .SequenceEqual(new[] { "-d", "Ubuntu", "--cd", "/home/me/src", "--exec", "bash", "-lic", "exec nvim ." }), "WSL folder opens WSL nvim");
+            .SequenceEqual(new[] { "-d", "Ubuntu", "--cd", "/home/me/src", "--exec", "bash", "-lic", "exec tmux new-session nvim ." }), "WSL folder opens WSL nvim");
         Check(ExternalApps.CreateWslNeovimStartInfo("wsl.exe", @"C:\work\a b").ArgumentList
-            .SequenceEqual(new[] { "--cd", @"C:\work\a b", "--exec", "bash", "-lic", "exec nvim ." }), "Windows folder opens WSL nvim in default distribution");
+            .SequenceEqual(new[] { "--cd", @"C:\work\a b", "--exec", "bash", "-lic", "exec tmux new-session nvim ." }), "Windows folder opens WSL nvim in default distribution");
         Check(ExternalApps.CanOpenInWsl(folder) && ExternalApps.CanOpenInWsl(@"\\wsl$\Ubuntu\home") &&
             !ExternalApps.CanOpenInWsl(@"\\server\share\dir"), "drive and WSL folders use WSL nvim, network shares do not");
         if (everything)

@@ -37,7 +37,11 @@ internal static class ExternalApps
     /// WSL 内のフォルダー（\\wsl.localhost\ディストリビューション\...）は、そのディストリビューションの Linux パスで開く。
     /// 通常の Windows フォルダーは、既定のディストリビューションで wsl --cd に Windows のパスを渡す（/mnt/c/... に変換される）。
     /// ログインシェル経由で起動し、普段 WSL のターミナルで nvim を使うときと同じ環境変数にする。
+    /// nvim は新しい tmux セッションの中で起動する。Neovim の Pi・Cline 連携は tmux のペインを分割して起動するため。
+    /// nvim を終了すると tmux セッションも終わる。
     /// </summary>
+    internal const string NeovimInTmux = "exec tmux new-session nvim .";
+
     internal static ProcessStartInfo CreateWslNeovimStartInfo(string wsl, string folder)
     {
         var start = new ProcessStartInfo(wsl) { UseShellExecute = false };
@@ -47,7 +51,7 @@ internal static class ExternalApps
             start.ArgumentList.Add(distribution);
             folder = linuxFolder;
         }
-        foreach (var argument in new[] { "--cd", folder, "--exec", "bash", "-lic", "exec nvim ." })
+        foreach (var argument in new[] { "--cd", folder, "--exec", "bash", "-lic", NeovimInTmux })
             start.ArgumentList.Add(argument);
         return start;
     }
