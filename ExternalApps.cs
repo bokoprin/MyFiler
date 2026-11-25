@@ -33,17 +33,31 @@ internal static class ExternalApps
     }
 
     /// <summary>
-    /// WSL 内のフォルダー（\\wsl.localhost\ディストリビューション\...）は、WSL 側の nvim で開く。
-    /// Windows 版 nvim では cmd.exe が UNC パスを作業フォルダーにできず、:grep などの外部コマンドが C:\Windows で動いてしまうため。
+    /// フォルダーを WSL 側の nvim で開く。普段使う WSL の Neovim 設定（grep・定義ジャンプ・セッション等）をそのまま使うため。
+    /// WSL 内のフォルダー（\\wsl.localhost\ディストリビューション\...）は、そのディストリビューションの Linux パスで開く。
+    /// 通常の Windows フォルダーは、既定のディストリビューションで wsl --cd に Windows のパスを渡す（/mnt/c/... に変換される）。
     /// ログインシェル経由で起動し、普段 WSL のターミナルで nvim を使うときと同じ環境変数にする。
     /// </summary>
-    internal static ProcessStartInfo CreateWslNeovimStartInfo(string wsl, string distribution, string linuxFolder)
+    internal static ProcessStartInfo CreateWslNeovimStartInfo(string wsl, string folder)
     {
         var start = new ProcessStartInfo(wsl) { UseShellExecute = false };
-        foreach (var argument in new[] { "-d", distribution, "--cd", linuxFolder, "--exec", "bash", "-lic", "exec nvim ." })
+        if (TryParseWslPath(folder, out var distribution, out var linuxFolder))
+        {
+            start.ArgumentList.Add("-d");
+            start.ArgumentList.Add(distribution);
+            folder = linuxFolder;
+        }
+        foreach (var argument in new[] { "--cd", folder, "--exec", "bash", "-lic", "exec nvim ." })
             start.ArgumentList.Add(argument);
         return start;
     }
+
+    /// <summary>
+    /// WSL 側の nvim で開けるフォルダーか。ドライブ文字のフォルダーと WSL 内のフォルダーは開ける。
+    /// \\server\share のようなネットワーク共有は WSL の --cd で開けないため、Windows 版 nvim で開く。
+    /// </summary>
+    internal static bool CanOpenInWsl(string folder) =>
+        TryParseWslPath(folder, out _, out _) || (folder.Length >= 2 && char.IsAsciiLetter(folder[0]) && folder[1] == ':');
 
     public static void OpenNeovim(IWin32Window owner, string configured, FilePane pane)
     {
@@ -51,13 +65,17 @@ internal static class ExternalApps
         try
         {
             if (CurrentFolder(owner, pane, title) is not { } folder) return;
-            if (TryParseWslPath(folder, out var distribution, out var linuxFolder))
+            var wsl = Path.Combine(Environment.SystemDirectory, "wsl.exe");
+            if (CanOpenInWsl(folder))
             {
-                var wsl = Path.Combine(Environment.SystemDirectory, "wsl.exe");
-                if (!File.Exists(wsl))
+                if (File.Exists(wsl))
+                {
+                    using var wslProcess = Process.Start(CreateWslNeovimStartInfo(wsl, folder));
+                    return;
+                }
+                if (TryParseWslPath(folder, out _, out _))
                 { MessageBox.Show(owner, "wsl.exeが見つかりません。WSLがインストールされているか確認してください。", title); return; }
-                using var wslProcess = Process.Start(CreateWslNeovimStartInfo(wsl, distribution, linuxFolder));
-                return;
+                // WSL が無い環境では、従来どおり Windows 版 nvim で開く。
             }
             var executable = FindNeovim(configured);
             if (executable == null)
