@@ -31,17 +31,23 @@ internal static class Program
 
         ApplicationConfiguration.Initialize();
         if (SystemFonts.MessageBoxFont is { } font) Application.SetDefaultFont(font);
-        Task.Run(ZipSupport.CleanupTemp);
         Application.Run(new MainForm(startPath, initialSettings: startup.GetAwaiter().GetResult(), startupBounds: windowBounds));
     }
 
     private static Settings LoadSettingsAndPrefetch(string? startPath)
     {
         var settings = Settings.Load();
+        if (settings.ShowTree) ComputerFolder.PrefetchDrives();
         // 最初に表示するのは、パス指定があればそのフォルダー、無ければ前回の左（上）側で選ばれていたタブ
         var first = startPath ?? settings.Tabs1?.ElementAtOrDefault(settings.TabIndex1)?.Path ?? settings.Pane1?.Path;
         if (!string.IsNullOrEmpty(first) && !first.Contains(".zip", StringComparison.OrdinalIgnoreCase))
             DirectoryReader.Prefetch(first, settings.ShowHidden);
+        if (settings.DualPane)
+        {
+            var second = settings.Tabs2?.ElementAtOrDefault(settings.TabIndex2)?.Path ?? settings.Pane2?.Path;
+            if (!string.IsNullOrEmpty(second) && !second.Contains(".zip", StringComparison.OrdinalIgnoreCase))
+                DirectoryReader.Prefetch(second, settings.ShowHidden);
+        }
         return settings;
     }
 

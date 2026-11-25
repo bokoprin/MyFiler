@@ -33,6 +33,7 @@ internal sealed class FolderTree : ExplorerTreeView
     private readonly ContextMenuStrip menu = new();
     private readonly TreeNode favRoot = new("お気に入り");
     private TreeNode? pcRoot;
+    private Task? drivesLoadTask;
     private readonly Dictionary<TreeNode, Task> loading = new();
     private int syncVersion;
     // ドロップ中に同じフォルダーの上で止まったら、そのフォルダーを開く
@@ -104,15 +105,18 @@ internal sealed class FolderTree : ExplorerTreeView
         AddSpecial(Path.GetFileName(profile), profile);
 
         var pc = new TreeNode(ComputerFolder.Name) { ImageIndex = folder, SelectedImageIndex = folder };
-        foreach (var d in DriveInfo.GetDrives())
-        {
-            int img = d.DriveType == DriveType.Fixed ? IconCache.ForPath(d.Name) : folder;
-            var node = MakeFolderNode(ComputerFolder.DriveName(d), d.Name, img);
-            pc.Nodes.Add(node);
-            if (d.DriveType == DriveType.Fixed) ShowFreeSpaceTip(node, d.Name);
-        }
         Nodes.Add(pc);
         pcRoot = pc;
+        var prefetched = ComputerFolder.TakePrefetchedDrives();
+        if (prefetched is { IsCompletedSuccessfully: true })
+        {
+            PopulateDrives(pc, prefetched.Result, folder);
+            drivesLoadTask = null;
+        }
+        else
+        {
+            drivesLoadTask = LoadDrivesAsync(pc, prefetched ?? Task.Run(ComputerFolder.ReadDrives));
+        }
         favRoot.Expand();
         pc.Expand();
         EndUpdate();
@@ -122,6 +126,33 @@ internal sealed class FolderTree : ExplorerTreeView
             if (string.IsNullOrEmpty(path)) return;
             Nodes.Add(MakeFolderNode(text, path, folder));
         }
+    }
+
+    private void PopulateDrives(TreeNode pc, List<ComputerFolder.DriveSnapshot> drives, int folder)
+    {
+        foreach (var d in drives)
+        {
+            int img = d.DriveType == DriveType.Fixed ? IconCache.ForPath(d.Root) : folder;
+            var node = MakeFolderNode(d.Name, d.Root, img);
+            pc.Nodes.Add(node);
+            if (d.DriveType == DriveType.Fixed) ShowFreeSpaceTip(node, d.Root);
+        }
+    }
+
+    private async Task LoadDrivesAsync(TreeNode pc, Task<List<ComputerFolder.DriveSnapshot>> task)
+    {
+        List<ComputerFolder.DriveSnapshot> drives;
+        try { drives = await task; }
+        catch { return; }
+        if (IsDisposed || pc != pcRoot || pc.TreeView != this) return;
+        BeginUpdate();
+        try
+        {
+            pc.Nodes.Clear();
+            PopulateDrives(pc, drives, IconCache.FolderIndex);
+            pc.Expand();
+        }
+        finally { EndUpdate(); }
     }
 
     /// <summary>固定ディスクの空き容量をツールチップに出す（別スレッドで取得）。</summary>
@@ -246,6 +277,11 @@ internal sealed class FolderTree : ExplorerTreeView
             }
             var root = Path.GetPathRoot(path);
             if (string.IsNullOrEmpty(root)) return;
+            if (drivesLoadTask is { IsCompleted: false } pendingDrives)
+            {
+                await pendingDrives;
+                if (version != syncVersion || IsDisposed || pcRoot == null) return;
+            }
             var node = pcRoot.Nodes.Cast<TreeNode>().FirstOrDefault(n => n.Tag is string p && FileOps.PathEquals(p, root));
             if (node == null) return; // UNC パスなど、ツリーに無い場所
             foreach (var part in path[root.Length..].Split('\\', StringSplitOptions.RemoveEmptyEntries))

@@ -68,7 +68,7 @@ internal sealed class Settings
         {
             if (File.Exists(FilePath))
             {
-                var loaded = JsonSerializer.Deserialize(File.ReadAllText(FilePath), jsonContext.Settings) ?? new();
+                var loaded = JsonSerializer.Deserialize(File.ReadAllBytes(FilePath), jsonContext.Settings) ?? new();
                 loaded.Normalize();
                 return loaded;
             }
@@ -80,24 +80,27 @@ internal sealed class Settings
     internal void Normalize()
     {
         ShortcutKeys ??= new();
-        foreach (var id in ShortcutKeys.Keys.ToArray()) ShortcutKeys[id] ??= new();
-        if (ShortcutVersion < 2)
+        if (ShortcutKeys.Count > 0)
         {
-            if (ShortcutKeys.ContainsKey("Address") || ShortcutKeys.ContainsKey("AddressAlt") || ShortcutKeys.ContainsKey("AddressF4"))
+            foreach (var id in ShortcutKeys.Keys.ToArray()) ShortcutKeys[id] ??= new();
+            if (ShortcutVersion < 2)
             {
-                ShortcutKeys["Address"] = new[] { ("Address", Keys.Control | Keys.L), ("AddressAlt", Keys.Alt | Keys.D), ("AddressF4", Keys.F4) }
-                    .SelectMany(x => ShortcutKeys.TryGetValue(x.Item1, out var keys) ? keys : [(int)x.Item2]).Distinct().ToList();
+                if (ShortcutKeys.ContainsKey("Address") || ShortcutKeys.ContainsKey("AddressAlt") || ShortcutKeys.ContainsKey("AddressF4"))
+                {
+                    ShortcutKeys["Address"] = new[] { ("Address", Keys.Control | Keys.L), ("AddressAlt", Keys.Alt | Keys.D), ("AddressF4", Keys.F4) }
+                        .SelectMany(x => ShortcutKeys.TryGetValue(x.Item1, out var keys) ? keys : [(int)x.Item2]).Distinct().ToList();
+                }
+                ShortcutKeys.Remove("AddressAlt"); ShortcutKeys.Remove("AddressF4");
             }
-            ShortcutKeys.Remove("AddressAlt"); ShortcutKeys.Remove("AddressF4");
+            // 新しい既定キーより、保存済みのカスタム割り当てを優先する。
+            foreach (var keys in ShortcutKeys.Values) keys.RemoveAll(k => Shortcuts.MenuZoomDirection((Keys)k) != 0);
+            var explicitKeys = ShortcutKeys.Values.SelectMany(x => x).ToHashSet();
+            foreach (var item in Shortcuts.All)
+                if (!ShortcutKeys.ContainsKey(item.Id) && Shortcuts.Defaults(item).Any(k => explicitKeys.Contains((int)k)))
+                    ShortcutKeys[item.Id] = Shortcuts.Defaults(item).Where(k => !explicitKeys.Contains((int)k)).Select(k => (int)k).ToList();
+            if (Shortcuts.Validate(this) != null) ShortcutKeys.Clear();
         }
         ShortcutVersion = 2;
-        // 新しい既定キーより、保存済みのカスタム割り当てを優先する。
-        foreach (var keys in ShortcutKeys.Values) keys.RemoveAll(k => Shortcuts.MenuZoomDirection((Keys)k) != 0);
-        var explicitKeys = ShortcutKeys.Values.SelectMany(x => x).ToHashSet();
-        foreach (var item in Shortcuts.All)
-            if (!ShortcutKeys.ContainsKey(item.Id) && Shortcuts.Defaults(item).Any(k => explicitKeys.Contains((int)k)))
-                ShortcutKeys[item.Id] = Shortcuts.Defaults(item).Where(k => !explicitKeys.Contains((int)k)).Select(k => (int)k).ToList();
-        if (Shortcuts.Validate(this) != null) ShortcutKeys.Clear();
         if (ListColumnWidths is not { Length: 4 } || ListColumnWidths.Any(w => w is < 0 or > 5000)) ListColumnWidths = null;
         ContentZoomPercent = Math.Clamp(ContentZoomPercent, 50, 300);
         MenuZoomPercent = Math.Clamp(MenuZoomPercent, 50, 300);

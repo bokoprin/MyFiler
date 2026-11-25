@@ -9,9 +9,43 @@ internal static class ComputerFolder
     public static bool IsPath(string? path) => string.Equals(path, Path, StringComparison.OrdinalIgnoreCase);
     public static string DisplayPath(string path) => IsPath(path) ? Name : path;
 
-    public static string DriveName(DriveInfo drive)
+    public sealed record DriveSnapshot(string Name, string Root, DriveType DriveType);
+
+    private static Task<List<DriveSnapshot>>? prefetchedDrives;
+    private static long prefetchedDrivesStamp;
+
+    /// <summary>起動時にドライブ一覧とボリュームラベルを別スレッドで先読みしておく。</summary>
+    public static void PrefetchDrives()
     {
-        string label = drive.DriveType switch
+        Volatile.Write(ref prefetchedDrivesStamp, Environment.TickCount64);
+        Volatile.Write(ref prefetchedDrives, Task.Run(ReadDrives));
+    }
+
+    /// <summary>先読み中のドライブ一覧タスクを取り出す（5秒以内のものだけ、1回限り）。</summary>
+    public static Task<List<DriveSnapshot>>? TakePrefetchedDrives()
+    {
+        var task = Interlocked.Exchange(ref prefetchedDrives, null);
+        if (task == null || Environment.TickCount64 - Volatile.Read(ref prefetchedDrivesStamp) > 5000) return null;
+        return task;
+    }
+
+    public static List<DriveSnapshot> ReadDrives()
+    {
+        var list = new List<DriveSnapshot>();
+        foreach (var d in DriveInfo.GetDrives())
+        {
+            DriveType type;
+            try { type = d.DriveType; } catch { type = DriveType.Unknown; }
+            list.Add(new DriveSnapshot(DriveName(d, type), d.Name, type));
+        }
+        return list;
+    }
+
+    public static string DriveName(DriveInfo drive) => DriveName(drive, drive.DriveType);
+
+    private static string DriveName(DriveInfo drive, DriveType type)
+    {
+        string label = type switch
         {
             DriveType.Fixed => VolumeLabel(drive) is { Length: > 0 } volume ? volume : "ローカル ディスク",
             DriveType.Network => "ネットワーク ドライブ",

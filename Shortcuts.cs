@@ -46,6 +46,9 @@ internal static class Shortcuts
         new("Properties", "プロパティ", Keys.Alt | Keys.Enter, true),
     ];
 
+    private static readonly Dictionary<string, Shortcut> ById = All.ToDictionary(x => x.Id, StringComparer.Ordinal);
+    private static KeysConverter? keyConverter;
+
     public const Keys WheelUp = (Keys)0x1000, WheelDown = (Keys)0x1001;
     public static IEnumerable<Keys> Defaults(Shortcut item) => new[] { item.Default }
         .Concat(item.Alternatives ?? []).Where(x => x != Keys.None).Distinct();
@@ -56,22 +59,32 @@ internal static class Shortcuts
     {
         if (key == Keys.None) return "";
         var code = key & Keys.KeyCode;
-        if (code is WheelUp or WheelDown or Keys.Oemplus or Keys.OemMinus or Keys.Add or Keys.Subtract or Keys.Multiply or Keys.Divide or Keys.Decimal)
+        var modifiers = key & Keys.Modifiers;
+        string prefix = ((modifiers & Keys.Control) != 0 ? "Ctrl+" : "") +
+            ((modifiers & Keys.Alt) != 0 ? "Alt+" : "") + ((modifiers & Keys.Shift) != 0 ? "Shift+" : "");
+        // よく使うキーは KeysConverter（日本語リソース読み込み）を通さずに直接文字列化する
+        string? fast = code switch
         {
-            var modifiers = key & Keys.Modifiers;
-            string prefix = ((modifiers & Keys.Control) != 0 ? "Ctrl+" : "") +
-                ((modifiers & Keys.Alt) != 0 ? "Alt+" : "") + ((modifiers & Keys.Shift) != 0 ? "Shift+" : "");
-            return prefix + (code switch
-            {
-                WheelUp => "ホイール上", WheelDown => "ホイール下",
-                Keys.Oemplus => "＋", Keys.OemMinus => "－",
-                Keys.Add => "テンキー＋", Keys.Subtract => "テンキー－", Keys.Multiply => "テンキー×", Keys.Divide => "テンキー÷",
-                _ => "テンキー小数点",
-            });
-        }
-        return new KeysConverter().ConvertToString(key) ?? "";
+            WheelUp => "ホイール上", WheelDown => "ホイール下",
+            Keys.Oemplus => "＋", Keys.OemMinus => "－",
+            Keys.Add => "テンキー＋", Keys.Subtract => "テンキー－", Keys.Multiply => "テンキー×", Keys.Divide => "テンキー÷",
+            Keys.Decimal => "テンキー小数点",
+            >= Keys.A and <= Keys.Z => ((char)code).ToString(),
+            >= Keys.D0 and <= Keys.D9 => ((char)code).ToString(),
+            >= Keys.F1 and <= Keys.F24 => "F" + ((int)code - (int)Keys.F1 + 1),
+            Keys.Tab => "Tab",
+            Keys.Return => "Enter",
+            Keys.Delete => "Delete",
+            Keys.Left => "Left",
+            Keys.Right => "Right",
+            Keys.Up => "Up",
+            Keys.Down => "Down",
+            _ => null,
+        };
+        if (fast != null) return prefix + fast;
+        return (keyConverter ??= new KeysConverter()).ConvertToString(key) ?? "";
     }
-    public static string Label(Settings settings, string id) => string.Join(" / ", KeysFor(settings, All.Single(x => x.Id == id)).Select(Label));
+    public static string Label(Settings settings, string id) => string.Join(" / ", KeysFor(settings, ById[id]).Select(Label));
     public static Dictionary<string, List<int>> Copy(Dictionary<string, List<int>> bindings) =>
         bindings.ToDictionary(x => x.Key, x => new List<int>(x.Value));
 

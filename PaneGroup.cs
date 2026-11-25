@@ -17,7 +17,7 @@ internal sealed class PaneGroup : UserControl
     public Func<string, string>? ShortcutLabel;
     private readonly HeaderTabControl tabs = new() { Dock = DockStyle.Top, ShowToolTips = true };
     private readonly Panel host = new() { Dock = DockStyle.Fill };
-    private readonly ContextMenuStrip tabMenu = new();
+    private ContextMenuStrip? tabMenu;
     private readonly List<string> closedPaths = new();
     private FilePane? pane;
     private TabPage? displayed;
@@ -247,6 +247,7 @@ internal sealed class PaneGroup : UserControl
         else if (e.Button == MouseButtons.Right)
         {
             SaveDisplayed();
+            tabMenu ??= new ContextMenuStrip();
             foreach (ToolStripItem item in tabMenu.Items.Cast<ToolStripItem>().ToArray()) item.Dispose();
             tabMenu.Items.Clear();
             tabMenu.Items.Add(new ToolStripMenuItem("タブを閉じる", null, (s, a) => Close(page)) { ShortcutKeyDisplayString = ShortcutLabel?.Invoke("CloseTab"), Enabled = tabs.TabCount > 1 });
@@ -272,7 +273,7 @@ internal sealed class PaneGroup : UserControl
     }
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { tabMenu.Dispose(); pane?.Dispose(); }
+        if (disposing) { tabMenu?.Dispose(); pane?.Dispose(); }
         base.Dispose(disposing);
     }
 }

@@ -39,6 +39,19 @@ internal sealed class FilePane : UserControl
     public void UpdateShortcutHints()
     {
         txtFilter.PlaceholderText = "絞り込み (" + KeyLabel("Filter") + ")";
+        if (tip != null) ApplyToolTips();
+    }
+
+    private void EnsureToolTips()
+    {
+        if (tip != null) return;
+        tip = new ToolTip();
+        ApplyToolTips();
+    }
+
+    private void ApplyToolTips()
+    {
+        if (tip == null) return;
         tip.SetToolTip(btnBack, "戻る (" + KeyLabel("Back") + ")");
         tip.SetToolTip(btnForward, "進む (" + KeyLabel("Forward") + ")");
         tip.SetToolTip(btnUp, "上のフォルダーへ (" + KeyLabel("Up") + ")");
@@ -59,8 +72,8 @@ internal sealed class FilePane : UserControl
     private readonly TextBox txtFilter = new() { Dock = DockStyle.Fill, Margin = new Padding(2), PlaceholderText = "絞り込み (Ctrl+F)" };
     private readonly FileListView list = new();
     private readonly Label lblStatus = new() { Dock = DockStyle.Bottom, AutoSize = false, TextAlign = ContentAlignment.MiddleLeft };
-    private readonly ContextMenuStrip menu = new();
-    private readonly ToolTip tip = new();
+    private ContextMenuStrip? menu;
+    private ToolTip? tip;
     private readonly System.Windows.Forms.Timer reloadTimer = new() { Interval = 500 };
     private readonly System.Windows.Forms.Timer filterTimer = new() { Interval = 150 };
     private readonly Dictionary<int, ListViewItem> rowCache = new();
@@ -144,15 +157,17 @@ internal sealed class FilePane : UserControl
         list.SmallImageList = IconCache.Images;
         list.ContextMenuRequested += OnContextMenuRequested;
         int[] widths = { 300, 130, 150, 90 };
+        var headers = new ColumnHeader[ColumnTitles.Length];
         for (int i = 0; i < ColumnTitles.Length; i++)
         {
-            list.Columns.Add(new ColumnHeader
+            headers[i] = new ColumnHeader
             {
                 Text = ColumnTitles[i],
                 Width = LogicalToDeviceUnits(widths[i]),
                 TextAlign = i == ColSize ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-            });
+            };
         }
+        list.Columns.AddRange(headers);
 
         list.UserColumnWidthsChanged += (s, e) =>
         {
@@ -190,7 +205,6 @@ internal sealed class FilePane : UserControl
         list.DragOver += OnDragOver;
         list.DragLeave += (s, e) => SetDropHighlight(-1);
         list.DragDrop += OnDragDrop;
-        menu.Opening += OnMenuOpening;
 
         txtAddress.KeyDown += OnAddressKeyDown;
         txtFilter.TextChanged += (s, e) =>
@@ -345,7 +359,7 @@ internal sealed class FilePane : UserControl
         };
         b.FlatAppearance.BorderSize = 0;
         b.Click += onClick;
-        tip.SetToolTip(b, tipText);
+        b.MouseEnter += (s, e) => EnsureToolTips();
         return b;
     }
 
@@ -404,13 +418,14 @@ internal sealed class FilePane : UserControl
         txtAddress.Text = ComputerFolder.DisplayPath(state.Path);
         // コピーしてから並べ替えるため、キャッシュ済み一覧を変更しない。
         allEntries = state.Entries ?? new(); sortDirty = false;
-        ApplyView(state.Selected, state.Top);
+        bool readyPrefetch = DirectoryReader.HasReadyPrefetch(state.Path, showHidden);
+        if (!readyPrefetch) ApplyView(state.Selected, state.Top);
         UpdateHeaders(); UpdateButtons();
         // 未表示のコントロールでも、非同期の継続をUIメッセージループへ確実に戻す。
         // 破棄・タブ変更後に残った復元要求は実行しない。
         _ = Handle;
         int restoreVersion = navigationVersion;
-        if (DirectoryReader.HasReadyPrefetch(state.Path, showHidden))
+        if (readyPrefetch)
         {
             // 起動時の先読みが読み終わっているときは、その場で開いて最初の描画に間に合わせる
             // （先読みが無い・まだのとき、タブ切り替えなどは従来どおり後回しにする）
@@ -624,19 +639,32 @@ internal sealed class FilePane : UserControl
             suppressFilter = true;
             txtFilter.Text = "";
             suppressFilter = false;
-            if (zipFile == null) StartWatcher(path);
-            else StopWatcher();
+            StopWatcher();
             folderSizeCts?.Cancel(); // 前のフォルダーのサイズ計算は中止
         }
         txtAddress.Text = ComputerFolder.DisplayPath(path);
         await ApplyViewAsync(select, topIndex, scrollToTop: changed);
         if (version != navigationVersion || IsDisposed) return false;
-        if (zipFile == null && watcher == null) StartWatcher(path);
+        if (zipFile == null && watcher == null) ScheduleWatcher(path, version);
         UpdateButtons();
         RefreshDriveSpace(forceRead: !changed);
         if (changed) PathChanged?.Invoke(this, EventArgs.Empty);
         else RefreshOverlays(); // 同じフォルダーの再読み込み（ファイル変更時など）は状態マークも確認し直す
         return true;
+    }
+
+    private void ScheduleWatcher(string path, int version)
+    {
+        if (IsHandleCreated)
+        {
+            BeginInvoke(() =>
+            {
+                if (!IsDisposed && !suspended && version == navigationVersion && zipFile == null &&
+                    watcher == null && FileOps.PathEquals(CurrentPath, path))
+                    StartWatcher(path);
+            });
+        }
+        else StartWatcher(path);
     }
 
     private void StopWatcher()
@@ -1552,7 +1580,7 @@ internal sealed class FilePane : UserControl
             if (!ShellContextMenu.Show(Owner, CurrentPath, [location], screenPos, extended, [],
                 verb => InterceptShellOpen(verb, [entry])))
             {
-                menu.Show(list, list.PointToClient(screenPos));
+                EnsureMenu().Show(list, list.PointToClient(screenPos));
             }
             return;
         }
@@ -1562,7 +1590,17 @@ internal sealed class FilePane : UserControl
         {
             if (ShowExplorerMenu(screenPos, extended)) return;
         }
-        menu.Show(list, list.PointToClient(screenPos));
+        EnsureMenu().Show(list, list.PointToClient(screenPos));
+    }
+
+    private ContextMenuStrip EnsureMenu()
+    {
+        if (menu == null)
+        {
+            menu = new ContextMenuStrip();
+            menu.Opening += OnMenuOpening;
+        }
+        return menu;
     }
 
     private Point KeyboardMenuPosition()
@@ -1699,6 +1737,7 @@ internal sealed class FilePane : UserControl
 
     private void OnMenuOpening(object? sender, CancelEventArgs e)
     {
+        if (menu == null) return;
         // MyFiler 独自のメニュー（ZIP の中、または標準メニューをオフにしているとき）
         var sel = SelectedEntries();
         menu.Items.Clear();
@@ -1943,9 +1982,9 @@ internal sealed class FilePane : UserControl
             watcher?.Dispose();
             reloadTimer.Dispose();
             filterTimer.Dispose();
-            menu.Dispose();
+            menu?.Dispose();
             rowCache.Clear();
-            tip.Dispose();
+            tip?.Dispose();
         }
         base.Dispose(disposing);
     }
