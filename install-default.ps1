@@ -32,7 +32,30 @@ foreach ($cls in 'Directory', 'Drive') {
     $base = "Software\Classes\$cls\shell"
     Set-RegValue "$base\MyFiler" '' 'MyFiler で開く'
     Set-RegValue "$base\MyFiler\command" '' $cmd
-    Set-RegValue $base '' 'MyFiler'   # 既定の動作（ダブルクリック）を MyFiler に
+
+    # 他に Position=Top の項目があると、既定動詞を指定してもそれらが先頭に割り込んで既定を奪うため、
+    # 既定値は空にしつつ MyFiler にも Position=Top を付けて先頭に配置する。
+    $hasTop = $false
+    $shellKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($base)
+    if ($shellKey) {
+        try {
+            foreach ($sub in $shellKey.GetSubKeyNames()) {
+                if ($sub -eq 'MyFiler') { continue }
+                $sk = $shellKey.OpenSubKey($sub)
+                if ($sk) {
+                    try { if ($sk.GetValue('Position') -eq 'Top') { $hasTop = $true; break } }
+                    finally { $sk.Close() }
+                }
+            }
+        } finally { $shellKey.Close() }
+    }
+
+    if ($hasTop) {
+        Set-RegValue "$base\MyFiler" 'Position' 'Top'
+        Set-RegValue $base '' ''
+    } else {
+        Set-RegValue $base '' 'MyFiler'   # 既定の動作（ダブルクリック）を MyFiler に
+    }
 }
 
 # Win+E
