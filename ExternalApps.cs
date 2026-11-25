@@ -32,12 +32,33 @@ internal static class ExternalApps
         return start;
     }
 
+    /// <summary>
+    /// WSL 内のフォルダー（\\wsl.localhost\ディストリビューション\...）は、WSL 側の nvim で開く。
+    /// Windows 版 nvim では cmd.exe が UNC パスを作業フォルダーにできず、:grep などの外部コマンドが C:\Windows で動いてしまうため。
+    /// ログインシェル経由で起動し、普段 WSL のターミナルで nvim を使うときと同じ環境変数にする。
+    /// </summary>
+    internal static ProcessStartInfo CreateWslNeovimStartInfo(string wsl, string distribution, string linuxFolder)
+    {
+        var start = new ProcessStartInfo(wsl) { UseShellExecute = false };
+        foreach (var argument in new[] { "-d", distribution, "--cd", linuxFolder, "--exec", "bash", "-lic", "exec nvim ." })
+            start.ArgumentList.Add(argument);
+        return start;
+    }
+
     public static void OpenNeovim(IWin32Window owner, string configured, FilePane pane)
     {
         const string title = "Neovim";
         try
         {
             if (CurrentFolder(owner, pane, title) is not { } folder) return;
+            if (TryParseWslPath(folder, out var distribution, out var linuxFolder))
+            {
+                var wsl = Path.Combine(Environment.SystemDirectory, "wsl.exe");
+                if (!File.Exists(wsl))
+                { MessageBox.Show(owner, "wsl.exeが見つかりません。WSLがインストールされているか確認してください。", title); return; }
+                using var wslProcess = Process.Start(CreateWslNeovimStartInfo(wsl, distribution, linuxFolder));
+                return;
+            }
             var executable = FindNeovim(configured);
             if (executable == null)
             { MessageBox.Show(owner, "nvim.exeが見つかりません。オプション → ショートカットキーの設定 で場所を指定してください。", title); return; }
@@ -99,14 +120,12 @@ internal static class ExternalApps
     internal static ProcessStartInfo CreateWslStartInfo(string wsl, string folder)
     {
         var start = new ProcessStartInfo(wsl) { UseShellExecute = false };
-        var parts = folder.TrimStart('\\').Split('\\', StringSplitOptions.RemoveEmptyEntries);
-        if (folder.StartsWith(@"\\") && parts.Length >= 2 &&
-            (parts[0].Equals("wsl$", StringComparison.OrdinalIgnoreCase) || parts[0].Equals("wsl.localhost", StringComparison.OrdinalIgnoreCase)))
+        if (TryParseWslPath(folder, out var distribution, out var linuxFolder))
         {
             start.ArgumentList.Add("-d");
-            start.ArgumentList.Add(parts[1]);
+            start.ArgumentList.Add(distribution);
             start.ArgumentList.Add("--cd");
-            start.ArgumentList.Add("/" + string.Join('/', parts.Skip(2)));
+            start.ArgumentList.Add(linuxFolder);
         }
         else
         {
@@ -132,6 +151,19 @@ internal static class ExternalApps
             Program.Log(ex);
             MessageBox.Show(owner, "WSLを起動できませんでした。\n" + ex.Message, title);
         }
+    }
+
+    /// <summary>\\wsl.localhost\Ubuntu\home\me（\\wsl$\... も可）を ("Ubuntu", "/home/me") に分ける。</summary>
+    internal static bool TryParseWslPath(string folder, out string distribution, out string linuxFolder)
+    {
+        distribution = linuxFolder = "";
+        if (!folder.StartsWith(@"\\")) return false;
+        var parts = folder.TrimStart('\\').Split('\\', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 2 || !(parts[0].Equals("wsl$", StringComparison.OrdinalIgnoreCase) ||
+            parts[0].Equals("wsl.localhost", StringComparison.OrdinalIgnoreCase))) return false;
+        distribution = parts[1];
+        linuxFolder = "/" + string.Join('/', parts.Skip(2));
+        return true;
     }
 
     private static string? FindInPath(string fileName)

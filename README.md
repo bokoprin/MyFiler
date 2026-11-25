@@ -169,7 +169,7 @@ powershell -ExecutionPolicy Bypass -File uninstall-default.ps1
 - ［一覧上］の操作はファイル一覧にフォーカスがあるときに有効。文字入力欄のコピー・貼り付けなどはWindows標準の操作を使用する。
 - **Ctrl+Shift+F**（初期値）で、操作中のペインのフォルダー以下をEverythingで検索する。ファイルメニューからも実行できる。
 - Everything.exeは標準のインストール先・App Paths・PATHから自動検出する。ポータブル版などは「参照…」で指定する。ZIP内の仮想フォルダーはEverythingの検索対象にできない。
-- **Ctrl+Alt+N**（初期値）で、操作中のペインのフォルダーをNeovimで開く（`nvim .` をそのフォルダーで起動。表示先はWindowsの既定のターミナル）。ファイルメニューからも実行できる。nvim.exeはPATHなどから自動検出し、見つからない場合は設定画面の「参照…」で指定する。
+- **Ctrl+Alt+N**（初期値）で、操作中のペインのフォルダーをNeovimで開く（`nvim .` をそのフォルダーで起動。表示先はWindowsの既定のターミナル）。ファイルメニューからも実行できる。nvim.exeはPATHなどから自動検出し、見つからない場合は設定画面の「参照…」で指定する。WSL内のフォルダー（`\\wsl.localhost\Ubuntu\...`）では、WSL側のnvimをそのLinuxパスで開く（Windows版nvimではcmd.exeがUNCパスを作業フォルダーにできず、`:grep` などがC:\Windowsで動いてしまうため）。WSL側にnvimが必要。
 - **Ctrl+Alt+T**（初期値）で、操作中のペインのフォルダーをターミナルで開く。Windows Terminal（`wt -d フォルダー`）があればそれを使い、無ければ PowerShell 7（`pwsh`）、それも無ければ Windows PowerShell をそのフォルダーで起動する。
 - **Ctrl+Alt+W**（初期値）で、操作中のペインのフォルダーをWSLで開く（`wsl --cd フォルダー`。C:\... は /mnt/c/... になる）。`\\wsl.localhost\Ubuntu\home\...` のようなWSL内のフォルダーは、そのディストリビューションの Linux パスで開く。
 - Neovim・ターミナル・WSL はいずれもファイルメニューからも実行でき、キーは「ショートカットキーの設定」で変更・解除できる。ZIP内の仮想フォルダーでは使えない。

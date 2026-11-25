@@ -92,6 +92,10 @@ internal static class ShortcutChecks
             .SequenceEqual(new[] { "-d", "Ubuntu", "--cd", "/home/me/src" }), "WSL UNC path opens in its distribution");
         Check(ExternalApps.CreateWslStartInfo("wsl.exe", @"\\wsl$\Ubuntu").ArgumentList
             .SequenceEqual(new[] { "-d", "Ubuntu", "--cd", "/" }), "WSL distribution root");
+        Check(ExternalApps.TryParseWslPath(@"\\wsl.localhost\Ubuntu\home\me\src", out var distro, out var linux) && distro == "Ubuntu" && linux == "/home/me/src" &&
+            !ExternalApps.TryParseWslPath(@"\\server\share\dir", out _, out _) && !ExternalApps.TryParseWslPath(folder, out _, out _), "WSL folder detection");
+        Check(ExternalApps.CreateWslNeovimStartInfo("wsl.exe", "Ubuntu", "/home/me/src").ArgumentList
+            .SequenceEqual(new[] { "-d", "Ubuntu", "--cd", "/home/me/src", "--exec", "bash", "-lic", "exec nvim ." }), "WSL folder opens WSL nvim");
         if (everything)
         {
             var before = Windows();
