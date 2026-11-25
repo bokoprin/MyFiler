@@ -1,0 +1,449 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, SelectObject,
+};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Controls::{
+    IImageList, ImageList_Create, ImageList_Destroy,
+    ImageList_ReplaceIcon, HIMAGELIST, ILC_COLOR32, ILC_MASK, ILD_TRANSPARENT,
+};
+use windows::Win32::UI::Shell::{
+    SHGetFileInfoW, SHGetImageList, SHParseDisplayName, SHFILEINFOW, SHGFI_PIDL,
+    SHGFI_SYSICONINDEX, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SHIL_EXTRALARGE, SHIL_LARGE,
+    SHIL_SMALL,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CopyImage, DestroyIcon, DrawIconEx, GetSystemMetrics, PostMessageW, DI_NORMAL, HICON,
+    IMAGE_ICON, LR_COPYRETURNORG, SM_CXICON, SM_CXSMICON, WM_APP,
+};
+use crate::computer::is_computer_path;
+use crate::entry::FileEntry;
+use crate::shell_worker;
+use crate::winutil::{from_wide_slice, to_wide};
+
+pub const WM_APP_ICONS_UPDATED: u32 = WM_APP + 10;
+
+pub const MIN_ICON_SIZE: i32 = 16;
+pub const MAX_ICON_SIZE: i32 = 48;
+
+struct PendingIconResult {
+    generation: u32,
+    key: String,
+    hicon: isize, // HICON (0 = failed)
+}
+
+struct IconState {
+    himl: isize, // HIMAGELIST
+    size: i32,
+    generation: u32,
+    icon_map: HashMap<String, i32>,
+    base_icons: HashMap<i32, isize>, // index -> HICON (for overlay composition)
+    overlay_map: HashMap<u64, i32>,
+    pending_icons: HashSet<String>,
+    pending_types: HashSet<String>,
+    notify_hwnd: isize,
+}
+
+static STATE: OnceLock<Mutex<IconState>> = OnceLock::new();
+static TYPE_MAP: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static READY_ICONS: OnceLock<Mutex<Vec<PendingIconResult>>> = OnceLock::new();
+
+fn state() -> &'static Mutex<IconState> {
+    STATE.get_or_init(|| {
+        let sm = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(MIN_ICON_SIZE, MAX_ICON_SIZE);
+        let himl = unsafe { ImageList_Create(sm, sm, ILC_COLOR32 | ILC_MASK, 32, 32) };
+        Mutex::new(IconState {
+            himl: himl.0 as isize,
+            size: sm,
+            generation: 0,
+            icon_map: HashMap::new(),
+            base_icons: HashMap::new(),
+            overlay_map: HashMap::new(),
+            pending_icons: HashSet::new(),
+            pending_types: HashSet::new(),
+            notify_hwnd: 0,
+        })
+    })
+}
+
+fn type_map() -> &'static Mutex<HashMap<String, String>> {
+    TYPE_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ready_queue() -> &'static Mutex<Vec<PendingIconResult>> {
+    READY_ICONS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn set_notify_hwnd(hwnd: HWND) {
+    if let Ok(mut s) = state().lock() {
+        s.notify_hwnd = hwnd.0 as isize;
+    }
+}
+
+pub fn himl() -> HIMAGELIST {
+    HIMAGELIST(state().lock().map(|s| s.himl).unwrap_or(0))
+}
+
+pub fn icon_size() -> i32 {
+    state().lock().map(|s| s.size).unwrap_or(16)
+}
+
+/// アイコンサイズを変更する。サイズが変わったら HIMAGELIST を作り直して true を返す。
+pub fn set_icon_size(size: i32) -> bool {
+    let size = size.clamp(MIN_ICON_SIZE, MAX_ICON_SIZE);
+    let mut s = state().lock().unwrap();
+    if s.size == size {
+        return false;
+    }
+    s.generation = s.generation.wrapping_add(1);
+    s.size = size;
+    s.icon_map.clear();
+    s.overlay_map.clear();
+    s.pending_icons.clear();
+    for (_, h) in s.base_icons.drain() {
+        if h != 0 {
+            unsafe { let _ = DestroyIcon(HICON(h as *mut _)); }
+        }
+    }
+    if s.himl != 0 {
+        unsafe { let _ = ImageList_Destroy(HIMAGELIST(s.himl)); }
+    }
+    let new_himl = unsafe { ImageList_Create(size, size, ILC_COLOR32 | ILC_MASK, 32, 32) };
+    s.himl = new_himl.0 as isize;
+    true
+}
+
+/// バックグラウンドで取得完了したアイコンを UI スレッドの ImageList へ反映する。
+pub fn drain_ready_icons() -> bool {
+    let items: Vec<PendingIconResult> = {
+        let mut q = ready_queue().lock().unwrap();
+        if q.is_empty() {
+            return false;
+        }
+        std::mem::take(&mut *q)
+    };
+    let mut s = state().lock().unwrap();
+    let mut changed = false;
+    for item in items {
+        s.pending_icons.remove(&item.key);
+        if item.generation != s.generation {
+            if item.hicon != 0 {
+                unsafe { let _ = DestroyIcon(HICON(item.hicon as *mut _)); }
+            }
+            continue;
+        }
+        if item.hicon == 0 {
+            s.icon_map.insert(item.key, -1);
+            continue;
+        }
+        let hicon = HICON(item.hicon as *mut _);
+        let idx = unsafe { ImageList_ReplaceIcon(HIMAGELIST(s.himl), -1, hicon) };
+        if idx >= 0 {
+            s.icon_map.insert(item.key, idx);
+            s.base_icons.insert(idx, item.hicon);
+            changed = true;
+        } else {
+            unsafe { let _ = DestroyIcon(hicon); }
+            s.icon_map.insert(item.key, -1);
+        }
+    }
+    changed
+}
+
+pub fn folder_index() -> i32 {
+    get_icon("<dir>", "folder", 0x10, true)
+}
+
+pub fn for_path(path: &str) -> i32 {
+    let key = format!("path:{}", path.to_lowercase());
+    get_icon(&key, path, 0, false)
+}
+
+pub fn for_entry(e: &FileEntry) -> i32 {
+    if let Some(loc) = &e.location_path {
+        return for_path(loc);
+    }
+    if e.is_dir {
+        return folder_index();
+    }
+    let ext = e.ext().to_lowercase();
+    let query = format!("x{}", ext);
+    get_icon(&ext, &query, 0x80, true)
+}
+
+fn get_icon(key: &str, query: &str, attr: u32, use_attr: bool) -> i32 {
+    let mut s = state().lock().unwrap();
+    if let Some(&idx) = s.icon_map.get(key) {
+        return idx;
+    }
+    if s.icon_map.len() + s.pending_icons.len() >= 512 {
+        return -1;
+    }
+    if !s.pending_icons.insert(key.to_string()) {
+        return -1;
+    }
+    let cur_gen = s.generation;
+    let size = s.size;
+    let notify = s.notify_hwnd;
+    let key_owned = key.to_string();
+    let query_owned = query.to_string();
+    drop(s);
+
+    let ok = shell_worker::post(move || {
+        let hicon = load_hicon(&query_owned, attr, use_attr, size);
+        if let Ok(mut q) = ready_queue().lock() {
+            q.push(PendingIconResult {
+                generation: cur_gen,
+                key: key_owned,
+                hicon: hicon.0 as isize,
+            });
+        }
+        if notify != 0 {
+            unsafe {
+                let _ = PostMessageW(HWND(notify as *mut _), WM_APP_ICONS_UPDATED, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+    if !ok {
+        if let Ok(mut s) = state().lock() {
+            s.pending_icons.remove(key);
+        }
+    }
+    -1
+}
+
+pub fn type_name(e: &FileEntry) -> String {
+    if e.is_computer() {
+        return "システム フォルダー".to_string();
+    }
+    if e.location_path.is_some() {
+        return "ドライブ".to_string();
+    }
+    if e.is_dir {
+        return "ファイル フォルダー".to_string();
+    }
+    let ext = e.ext().to_lowercase();
+    if let Ok(tm) = type_map().lock() {
+        if let Some(cached) = tm.get(&ext) {
+            return cached.clone();
+        }
+    }
+    let should_query = {
+        let mut s = state().lock().unwrap();
+        s.pending_types.len() < 512 && s.pending_types.insert(ext.clone())
+    };
+    if should_query {
+        let notify = state().lock().map(|s| s.notify_hwnd).unwrap_or(0);
+        let ext_owned = ext.clone();
+        let _ = shell_worker::post(move || {
+            let name = read_type_sync(&ext_owned);
+            if let Ok(mut tm) = type_map().lock() {
+                if tm.len() < 1024 {
+                    tm.insert(ext_owned.clone(), name);
+                }
+            }
+            if let Ok(mut s) = state().lock() {
+                s.pending_types.remove(&ext_owned);
+            }
+            if notify != 0 {
+                unsafe {
+                    let _ = PostMessageW(HWND(notify as *mut _), WM_APP_ICONS_UPDATED, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+    }
+    if ext.len() > 1 {
+        format!("{} ファイル", ext[1..].to_uppercase())
+    } else {
+        "ファイル".to_string()
+    }
+}
+
+fn read_type_sync(ext: &str) -> String {
+    let query = to_wide(&format!("x{}", ext));
+    let mut info = SHFILEINFOW::default();
+    unsafe {
+        SHGetFileInfoW(
+            PCWSTR(query.as_ptr()),
+            windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES,
+        );
+    }
+    let s = from_wide_slice(&info.szTypeName);
+    if s.is_empty() {
+        format!("{} ファイル", ext)
+    } else {
+        s
+    }
+}
+
+fn system_image_list(size: i32) -> Option<IImageList> {
+    let sm = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    let lg = unsafe { GetSystemMetrics(SM_CXICON) };
+    let kind = if size <= sm {
+        SHIL_SMALL
+    } else if size <= lg {
+        SHIL_LARGE
+    } else {
+        SHIL_EXTRALARGE
+    };
+    unsafe { SHGetImageList::<IImageList>(kind as i32).ok() }
+}
+
+fn load_hicon(query: &str, attr: u32, use_attr: bool, size: i32) -> HICON {
+    let mut info = SHFILEINFOW::default();
+    let mut flags = SHGFI_SYSICONINDEX;
+    if use_attr {
+        flags |= SHGFI_USEFILEATTRIBUTES;
+    }
+    let ok = if is_computer_path(Some(query)) {
+        let w = to_wide(query);
+        let mut pidl = std::ptr::null_mut();
+        let hr = unsafe { SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None) };
+        if hr.is_err() || pidl.is_null() {
+            return HICON::default();
+        }
+        let r = unsafe {
+            SHGetFileInfoW(
+                PCWSTR(pidl as *const u16),
+                windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+                Some(&mut info),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                flags | SHGFI_PIDL,
+            )
+        };
+        unsafe { CoTaskMemFree(Some(pidl as *const _)); }
+        r != 0
+    } else {
+        let w = to_wide(query);
+        let r = unsafe {
+            SHGetFileInfoW(
+                PCWSTR(w.as_ptr()),
+                windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(attr),
+                Some(&mut info),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                flags,
+            )
+        };
+        r != 0
+    };
+    if !ok {
+        return HICON::default();
+    }
+    from_system_list(info.iIcon, size)
+}
+
+pub fn from_system_list(index: i32, size: i32) -> HICON {
+    let Some(list) = system_image_list(size) else {
+        return HICON::default();
+    };
+    let hicon = unsafe { list.GetIcon(index, ILD_TRANSPARENT.0).unwrap_or_default() };
+    if hicon.is_invalid() {
+        return HICON::default();
+    }
+    // 必要なサイズにリサイズ（CopyImage で高品質スケーリング）
+    let resized = unsafe {
+        CopyImage(
+            windows::Win32::Foundation::HANDLE(hicon.0),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_COPYRETURNORG,
+        )
+    };
+    match resized {
+        Ok(h) if !h.is_invalid() => {
+            if h.0 != hicon.0 {
+                unsafe { let _ = DestroyIcon(hicon); }
+            }
+            HICON(h.0)
+        }
+        _ => hicon,
+    }
+}
+
+/// base_index にオーバーレイマーク（システムイメージリスト上の overlay_icon 番目）を重ねたアイコン番号を返す。
+pub fn with_overlay(base_index: i32, overlay_icon: i32) -> i32 {
+    if base_index < 0 || overlay_icon <= 0 {
+        return base_index;
+    }
+    let key = ((base_index as u64) << 32) | (overlay_icon as u32 as u64);
+    let mut s = state().lock().unwrap();
+    if let Some(&cached) = s.overlay_map.get(&key) {
+        return cached;
+    }
+    if s.overlay_map.len() >= 512 {
+        return base_index;
+    }
+    let Some(&base_h) = s.base_icons.get(&base_index) else {
+        return base_index;
+    };
+    let size = s.size;
+    let himl = HIMAGELIST(s.himl);
+    let overlay_h = from_system_list(overlay_icon, size);
+    if overlay_h.is_invalid() {
+        s.overlay_map.insert(key, base_index);
+        return base_index;
+    }
+    // GDI でベースアイコン＋オーバーレイアイコンを合成して ImageList へ追加
+    let composite = compose_icons(HICON(base_h as *mut _), overlay_h, size);
+    unsafe { let _ = DestroyIcon(overlay_h); }
+    let result = if !composite.is_invalid() {
+        let idx = unsafe { ImageList_ReplaceIcon(himl, -1, composite) };
+        unsafe { let _ = DestroyIcon(composite); }
+        if idx >= 0 { idx } else { base_index }
+    } else {
+        base_index
+    };
+    s.overlay_map.insert(key, result);
+    result
+}
+
+fn compose_icons(base: HICON, overlay: HICON, size: i32) -> HICON {
+    use windows::Win32::Graphics::Gdi::{CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS};
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+    unsafe {
+        let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() { return HICON::default(); }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size,
+                biHeight: -size,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let hbm_color = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default();
+        if hbm_color.is_invalid() {
+            let _ = DeleteDC(hdc);
+            return HICON::default();
+        }
+        let old = SelectObject(hdc, hbm_color);
+        let _ = DrawIconEx(hdc, 0, 0, base, size, size, 0, None, DI_NORMAL);
+        let _ = DrawIconEx(hdc, 0, 0, overlay, size, size, 0, None, DI_NORMAL);
+        SelectObject(hdc, old);
+        let hbm_mask = CreateCompatibleBitmap(hdc, size, size);
+        let info = ICONINFO {
+            fIcon: true.into(),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let icon = CreateIconIndirect(&info).unwrap_or_default();
+        let _ = DeleteObject(hbm_color);
+        let _ = DeleteObject(hbm_mask);
+        let _ = DeleteDC(hdc);
+        icon
+    }
+}

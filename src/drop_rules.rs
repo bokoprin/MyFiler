@@ -1,0 +1,51 @@
+use crate::winutil::{parent_dir, path_equals, path_root};
+
+pub const DROPEFFECT_NONE: u32 = 0;
+pub const DROPEFFECT_COPY: u32 = 1;
+pub const DROPEFFECT_MOVE: u32 = 2;
+
+pub const MK_SHIFT_KEY: u32 = 0x0004;
+pub const MK_CONTROL_KEY: u32 = 0x0008;
+
+/// ファイルのドラッグ＆ドロップ規則（一覧・フォルダーツリー・タブ見出しで共通）。
+pub fn decide(key_state: u32, allowed: u32, sources: &[String], target: &str) -> u32 {
+    if sources.is_empty() || target.is_empty() {
+        return DROPEFFECT_NONE;
+    }
+    let target_lower = target.to_lowercase();
+    for s in sources {
+        if path_equals(s, target) {
+            return DROPEFFECT_NONE;
+        }
+        let prefix = format!("{}\\", s.trim_end_matches('\\').to_lowercase());
+        if target_lower.starts_with(&prefix) {
+            return DROPEFFECT_NONE;
+        }
+    }
+
+    let mut effect = if (key_state & MK_CONTROL_KEY) != 0 {
+        DROPEFFECT_COPY
+    } else if (key_state & MK_SHIFT_KEY) != 0 {
+        DROPEFFECT_MOVE
+    } else {
+        let target_root = path_root(target);
+        let same_root = target_root.is_some()
+            && sources.iter().all(|s| {
+                match (path_root(s), &target_root) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    _ => false,
+                }
+            });
+        if same_root { DROPEFFECT_MOVE } else { DROPEFFECT_COPY }
+    };
+
+    if (allowed & effect) == 0 {
+        effect = if (allowed & DROPEFFECT_COPY) != 0 { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+    }
+    if effect == DROPEFFECT_MOVE
+        && sources.iter().all(|s| parent_dir(s).map(|p| path_equals(&p, target)).unwrap_or(false))
+    {
+        return DROPEFFECT_NONE;
+    }
+    effect
+}

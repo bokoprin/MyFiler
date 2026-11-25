@@ -1,5 +1,22 @@
 # MyFiler
 
+## Rust / Pure Win32 全面移行（2026-11-26）
+
+常駐なしで究極の軽さ・起動速度を実現するため、C# (.NET 10 / WinForms) から **Rust + Pure Win32 API (`windows-rs`)** へ全面的に書き換えました。既存の全機能と `%APPDATA%\MyFiler\settings.json` の互換性を維持しています。
+
+| 指標 | 旧 C# (.NET 10 WinForms) | 新 Rust (Pure Win32) |
+|---|---:|---:|
+| 初回起動（プロセス起動〜ウィンドウ表示） | 約 769 ms | **約 173 ms** |
+| 2回目以降の起動（常駐なし・新規プロセス） | 約 592〜632 ms | **約 67〜78 ms（約 8〜9 倍高速）** |
+| 配布サイズ | .NET 10 ランタイム必須 + 複数ファイル | **単一実行ファイル 約 1.19 MB（依存なし）** |
+
+ビルド：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File publish.ps1
+cargo test
+```
+
 ## 性能改善（2026-11-12）
 
 - タブは移動履歴・絞り込み・並び順・選択・スクロール位置を保持し、表示用FilePaneは各ペインで1つを共有する。

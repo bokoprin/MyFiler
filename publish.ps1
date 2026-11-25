@@ -1,5 +1,4 @@
-﻿# MyFiler を publish フォルダーにビルドする。
-# ReadyToRun（事前コンパイル）で起動を速くしている。
+﻿# MyFiler (Rust / Win32 ネイティブ) を publish フォルダーにビルドする。
 # 使い方:  powershell -ExecutionPolicy Bypass -File publish.ps1
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
@@ -10,9 +9,14 @@ if ($running) {
     exit 1
 }
 
-dotnet publish -c Release -r win-x64 --self-contained false `
-    -p:PublishReadyToRun=true -p:DebugType=none -o publish
+cargo build --release
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+$pubDir = Join-Path $PSScriptRoot 'publish'
+if (-not (Test-Path $pubDir)) { New-Item -ItemType Directory $pubDir | Out-Null }
+# 旧 .NET 版の残骸があれば掃除して単一 exe にする
+Get-ChildItem $pubDir -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+Copy-Item (Join-Path $PSScriptRoot 'target\release\MyFiler.exe') (Join-Path $pubDir 'MyFiler.exe') -Force
 
 Write-Host ""
 Write-Host "完成: $PSScriptRoot\publish\MyFiler.exe" -ForegroundColor Green
