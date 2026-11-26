@@ -1549,6 +1549,13 @@ impl AppWindow {
         // 古い ZIP 一時フォルダーの掃除
         std::thread::spawn(zip_support::cleanup_temp);
 
+        // 最初の右クリックメニューを速く出すための準備（自分の exe とそのフォルダーで、ローカルのみ）。
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                shell_menu::warm_up(exe.to_string_lossy().into_owned(), dir.to_string_lossy().into_owned());
+            }
+        }
+
         // クリップボード切り取り状態の初回同期
         self.groups[0].pane.update_cut_clipboard();
         self.groups[1].pane.update_cut_clipboard();

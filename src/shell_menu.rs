@@ -186,6 +186,31 @@ where
     true
 }
 
+/// 右クリックメニューの準備を別スレッドで先に済ませる。
+/// 最初の右クリックでは、エクスプローラーの拡張（TortoiseGit・ウイルス対策・「プログラムから開く」など）の
+/// DLL 読み込みと初期化に 1 秒前後かかる。ファイル・フォルダー・背景のメニューを一度作って捨てておくと、
+/// DLL がプロセスに読み込まれた状態になり、最初の右クリックも速く出る。メニューは表示も実行もしない。
+pub fn warm_up(file: String, folder: String) {
+    let _ = std::thread::Builder::new().name("MyFiler menu warm-up".into()).spawn(move || {
+        // 起動直後の一覧の読み込みと競合しないよう少し待つ。
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        unsafe { let _ = windows::Win32::System::Ole::OleInitialize(None); }
+        let menus = [
+            get_item_menu(HWND::default(), std::slice::from_ref(&file)).map(|m| (m, CMF_ITEMMENU)),
+            get_item_menu(HWND::default(), std::slice::from_ref(&folder)).map(|m| (m, CMF_ITEMMENU)),
+            get_background_menu(HWND::default(), &folder).map(|m| (m, CMF_NORMAL)),
+        ];
+        for (cm, extra) in menus.into_iter().flatten() {
+            if let Ok(hmenu) = unsafe { CreatePopupMenu() } {
+                unsafe {
+                    let _ = cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_CANRENAME | extra);
+                    let _ = DestroyMenu(hmenu);
+                }
+            }
+        }
+    });
+}
+
 fn get_item_menu(owner: HWND, paths: &[String]) -> Option<IContextMenu> {
     let mut pidls = Vec::with_capacity(paths.len());
     for p in paths {
