@@ -1943,6 +1943,11 @@ fn handle_pre_translate_message(msg: &MSG) -> bool {
                         a.open_selected(g);
                         return true;
                     }
+                    // Esc で選択を解除する（Neovim などを表示中のフォルダー全体で開きたいとき用）。
+                    if vk == 0x1B && mods == 0 {
+                        a.groups[g].pane.set_item_state(-1, 0, LVIS_SELECTED.0);
+                        return true;
+                    }
                 }
                 // メニューズーム (Ctrl+±) → コンテンツズームとしても利便性高く扱う
                 let mz = shortcuts::menu_zoom_direction(key);

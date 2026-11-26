@@ -189,7 +189,7 @@ powershell -ExecutionPolicy Bypass -File uninstall-default.ps1
 - **Ctrl+Alt+N**（初期値）で、操作中のペインのフォルダーをWSL側のNeovimで開く（WSLのログインシェルで、新しいtmuxセッションの中に `nvim .` をそのフォルダーで起動。普段WSLで使っているNeovimの設定と、tmuxが必要なPi・Cline連携（Space a i など）がそのまま使える。nvimを終了するとtmuxセッションも終わる。Windows Terminalがあれば、Neovimの `Space n` と同じく「Neovim」プロファイルの新しいウィンドウで、タイトルを「Neovim」に固定して開く。AutoHotkeyはこのタイトルのときだけEscでIMEをオフにする）。通常のWindowsフォルダーは既定のディストリビューションの `/mnt/c/...` として開き、WSL内のフォルダー（`\\wsl.localhost\Ubuntu\...`）はそのLinuxパスで開く。ネットワーク共有（`\\server\share`）やWSLが無い環境では、Windows版のnvim.exe（PATHなどから自動検出、見つからない場合は設定画面の「参照…」で指定）で開く。ファイルメニューからも実行できる。
 - **Ctrl+Alt+T**（初期値）で、操作中のペインのフォルダーをターミナルで開く。Windows Terminal（`wt -d フォルダー`）があればそれを使い、無ければ PowerShell 7（`pwsh`）、それも無ければ Windows PowerShell をそのフォルダーで起動する。
 - **Ctrl+Alt+W**（初期値）で、操作中のペインのフォルダーをWSLで開く（`wsl --cd フォルダー`。C:\... は /mnt/c/... になる）。`\\wsl.localhost\Ubuntu\home\...` のようなWSL内のフォルダーは、そのディストリビューションの Linux パスで開く。
-- Neovim・ターミナル・WSL はいずれもファイルメニューからも実行でき、キーは「ショートカットキーの設定」で変更・解除できる。ZIP内の仮想フォルダーでは使えない。フォルダーを1つだけ選んでいるときは、Everything・Neovim・ターミナル・WSL のいずれも、表示中のフォルダーではなく選んだフォルダーを対象にする。
+- Neovim・ターミナル・WSL はいずれもファイルメニューからも実行でき、キーは「ショートカットキーの設定」で変更・解除できる。ZIP内の仮想フォルダーでは使えない。フォルダーを1つだけ選んでいるときは、Everything・Neovim・ターミナル・WSL のいずれも、表示中のフォルダーではなく選んだフォルダーを対象にする。選択はEscでまとめて解除できる（Ctrl+クリックで1つずつ外すこともできる）。
 - 設定は `%APPDATA%\MyFiler\settings.json` に保存。以前の単一キーの設定は自動変換し、アドレスバーの複数キーも1つの動作へ統合する。開いている別ウィンドウへのキー変更の反映は再起動後。
 
 タッチパッドのドライバーがピンチを実際のCtrlキー入力＋マウスホイールと同じ入力へ変換する機種では、通常のCtrl＋ホイールと識別できない場合がある。その場合は上記のホイール割り当てでも利用できる。実機のジェスチャ動作は機種ごとの確認が必要。
@@ -225,6 +225,7 @@ dotnet tests/bin/Release/net10.0-windows/MyFiler.Checks.dll --shortcuts --everyt
 | Ctrl+N | 現在のフォルダーを新しいウィンドウで開く |
 | Ctrl+Shift+F | Everythingで現在のフォルダー以下を検索 |
 | Ctrl+Alt+N | Neovimで現在のフォルダーを開く |
+| Esc | ファイル一覧の選択を解除する |
 | Ctrl+Alt+T | ターミナルで現在のフォルダーを開く |
 | Ctrl+Alt+W | WSLで現在のフォルダーを開く |
 | Ctrl+T / Ctrl+W | 新しいタブ / タブを閉じる |
