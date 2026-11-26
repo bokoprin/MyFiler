@@ -210,6 +210,15 @@ pub fn run(startup_path: Option<String>, settings: Settings, startup_bounds: Opt
 
     let (tx, rx) = mpsc::channel();
     let tree = FolderTree::create(hwnd, content_font);
+    // ツリー上端に親フォルダーを固定表示する。行のクリックはツリーのクリックと同じく、そのフォルダーを開く。
+    crate::tree_sticky::attach(tree.hwnd, std::rc::Rc::new(|item| {
+        with_app(|a| {
+            if let Some(p) = a.tree.node_path(item) {
+                let g = a.active_group;
+                a.navigate_pane(g, &p, true, None, false);
+            }
+        });
+    }));
     if !settings.show_tree {
         unsafe { let _ = ShowWindow(tree.hwnd, SW_HIDE); }
     }

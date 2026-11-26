@@ -20,6 +20,7 @@ mod settings;
 mod shell_menu;
 mod shell_worker;
 mod shortcuts;
+mod tree_sticky;
 mod ui_helpers;
 mod undo_history;
 mod winutil;
