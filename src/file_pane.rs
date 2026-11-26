@@ -188,6 +188,8 @@ pub struct FilePane {
     pub reload_pending: bool,
     watcher: Option<WatcherHandle>,
     pub filter_dirty_since: Option<u64>,
+    /// 入力が止まったら今のフォルダー以下を検索する（インクリメンタル検索）
+    pub incr_search_since: Option<u64>,
     pub fs_dirty_since: Option<u64>,
     /// 検索結果を表示中なら Some
     pub search: Option<SearchInfo>,
@@ -305,6 +307,7 @@ impl FilePane {
             reload_pending: false,
             watcher: None,
             filter_dirty_since: None,
+            incr_search_since: None,
             fs_dirty_since: None,
             search: None,
             grep_mode: false,

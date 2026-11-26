@@ -830,9 +830,59 @@ impl AppWindow {
             let keys = sp.selected_keys();
             sp.rebuild_view(Some(&keys), sp.top_index(), false);
         }
-        self.start_search(dst, SearchInfo::new(root, query, opts));
+        // 入力中の検索で同じ条件の結果が出ていれば、探し直さずにそのまま使う
+        let same = self.groups[dst].pane.search.as_ref().is_some_and(|s| {
+            s.root == root && s.query == query && s.opts == opts
+        });
+        if !same {
+            self.start_search(dst, SearchInfo::new(root, query, opts));
+        }
         self.set_active_group(dst);
         self.groups[dst].pane.focus_list();
+    }
+
+    /// 検索欄への入力が止まったら、今のフォルダー以下を探して隣のペインに出す。
+    /// 入力は続けられるように、フォーカスと検索欄の文字はそのままにする。
+    fn incremental_search(&mut self, src: usize) {
+        let p = &self.groups[src].pane;
+        if p.search.is_some() || self.settings.search_grep {
+            return;
+        }
+        let query = get_window_text(p.txt_filter).trim().to_string();
+        if query.is_empty() || p.current_path.is_empty() || p.in_zip() || computer::is_computer_path(Some(&p.current_path)) {
+            return;
+        }
+        let opts = self.search_options();
+        // 正規表現の入力途中などで式が不正なら何もしない（Enter のときに知らせる）
+        if Matcher::new(&query, opts).is_err() {
+            return;
+        }
+        let root = p.current_path.clone();
+        let txt = p.txt_filter;
+        let had_focus = unsafe { GetFocus() } == txt;
+        let dst = 1 - src;
+        if let Some(s) = &self.groups[dst].pane.search {
+            if s.root == root && s.query == query && s.opts == opts {
+                return;
+            }
+        }
+        if !self.settings.dual_pane {
+            self.toggle_dual_pane();
+        }
+        if self.groups[dst].pane.search.is_none() {
+            let (sc, sa) = (self.groups[dst].pane.sort_col, self.groups[dst].pane.sort_asc);
+            self.groups[dst].add_tab(root.clone(), true, sc, sa);
+        }
+        self.start_search(dst, SearchInfo::new(root, query, opts));
+        // 2画面への切り替えなどで入力欄からフォーカスが外れたときだけ戻す
+        unsafe {
+            if had_focus && GetFocus() != txt {
+                let _ = SetFocus(txt);
+            }
+        }
+        if self.active_group != src {
+            self.set_active_group(src);
+        }
     }
 
     /// pane_idx のペインを検索結果表示にして、別スレッドで探し始める。
@@ -1830,6 +1880,12 @@ impl AppWindow {
                     self.groups[i].pane.rebuild_view(None, 0, false);
                 }
             }
+            if let Some(t) = self.groups[i].pane.incr_search_since {
+                if now.saturating_sub(t) >= 350 {
+                    self.groups[i].pane.incr_search_since = None;
+                    self.incremental_search(i);
+                }
+            }
             if let Some(t) = self.groups[i].pane.fs_dirty_since {
                 if now.saturating_sub(t) >= 500 {
                     self.groups[i].pane.fs_dirty_since = None;
@@ -2164,6 +2220,7 @@ fn handle_pre_translate_message(msg: &MSG) -> bool {
                     if focused == a.groups[g].pane.txt_filter {
                         if vk == VK_RETURN && !get_window_text(a.groups[g].pane.txt_filter).trim().is_empty() {
                             a.groups[g].pane.filter_dirty_since = None;
+                            a.groups[g].pane.incr_search_since = None;
                             a.run_search(g);
                             return true;
                         }
@@ -2176,6 +2233,7 @@ fn handle_pre_translate_message(msg: &MSG) -> bool {
                         if vk == 0x1B {
                             set_window_text(a.groups[g].pane.txt_filter, "");
                             a.groups[g].pane.filter_dirty_since = None;
+                            a.groups[g].pane.incr_search_since = None;
                             a.groups[g].pane.rebuild_view(None, 0, false);
                             a.groups[g].pane.focus_list();
                             return true;
@@ -2440,6 +2498,10 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     if id == base + OFF_FILTER as u32 && code == EN_CHANGE {
                         if !a.groups[g].pane.suppress_filter {
                             a.groups[g].pane.filter_dirty_since = Some(tick_ms());
+                            // 検索結果タブの中の絞り込みと grep は Enter のときだけ検索する
+                            if a.groups[g].pane.search.is_none() && !a.settings.search_grep {
+                                a.groups[g].pane.incr_search_since = Some(tick_ms());
+                            }
                         }
                         return;
                     }

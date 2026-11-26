@@ -123,13 +123,33 @@ fn first_line(s: &str) -> String {
     s.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or(s).trim().to_string()
 }
 
+/// .gz を展開したときに読む上限（これを超える分は探さない）
+const GZ_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
 /// ファイルの中身を文字列にする。バイナリと思われるもの・大きすぎるものは None。
+/// .gz は展開した中身を探す。
 pub fn read_text(path: &str, size: u64) -> Option<String> {
     if size > GREP_MAX_BYTES {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
+    if bytes.starts_with(&[0x1F, 0x8B]) && path.to_ascii_lowercase().ends_with(".gz") {
+        return decode_text(&gunzip(&bytes)?);
+    }
     decode_text(&bytes)
+}
+
+/// gzip を展開する（複数のメンバーが続くものにも対応）。壊れていれば None。
+fn gunzip(bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::with_capacity(bytes.len() * 4);
+    let mut dec = flate2::read::MultiGzDecoder::new(bytes).take(GZ_MAX_BYTES);
+    match dec.read_to_end(&mut out) {
+        Ok(_) => Some(out),
+        // 途中で壊れていても、読めたところまでは探す
+        Err(_) if !out.is_empty() => Some(out),
+        Err(_) => None,
+    }
 }
 
 pub fn decode_text(bytes: &[u8]) -> Option<String> {
@@ -494,6 +514,16 @@ mod tests {
         let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode("予定表 Hello");
         std::fs::write(root.join("sub").join("深い").join("c.txt"), &sjis).unwrap();
         std::fs::write(root.join("sub").join("bin.dat"), [0u8, 1, 2, b'h', b'e', b'l', b'l', b'o']).unwrap();
+        // .gz（2つのメンバーをつなげたもの）の中身も探す
+        let mut gz = Vec::new();
+        for part in ["first line
+", "trace Hello gz
+"] {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            std::io::Write::write_all(&mut e, part.as_bytes()).unwrap();
+            gz.extend(e.finish().unwrap());
+        }
+        std::fs::write(root.join("sub").join("trace_log.3.gz"), &gz).unwrap();
         let root_s = root.to_string_lossy().into_owned();
         let cancel = AtomicBool::new(false);
 
@@ -510,10 +540,11 @@ mod tests {
         let dirs = collect("深", opts(false, false, false));
         assert_eq!(dirs.len(), 1);
         let grep = collect("hello", opts(false, false, true));
-        assert_eq!(grep.len(), 2, "{:?}", grep);
+        assert_eq!(grep.len(), 3, "{:?}", grep);
+        assert!(grep.iter().any(|p| p.ends_with("trace_log.3.gz")));
         let grep_cs = collect("Hello", opts(true, false, true));
-        assert_eq!(grep_cs.len(), 1);
-        assert!(grep_cs[0].ends_with("c.txt"));
+        assert_eq!(grep_cs.len(), 2, "{:?}", grep_cs);
+        assert!(grep_cs.iter().any(|p| p.ends_with("c.txt")));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
