@@ -328,6 +328,13 @@ pub fn show_shortcut_dialog(owner: HWND, settings: &Settings) -> Option<Shortcut
             WS_TABSTOP | WINDOW_STYLE((ES_READONLY | ES_AUTOHSCROLL) as u32),
             right_x, scale_dpi(186, dpi), right_w, scale_dpi(26, dpi), ID_SC_CAPTURE,
         );
+        let cue = to_wide("ここをクリックしてキーを押す／Ctrl+ホイール");
+        SendMessageW(
+            state.ed_capture,
+            windows::Win32::UI::Controls::EM_SETCUEBANNER,
+            WPARAM(1),
+            LPARAM(cue.as_ptr() as isize),
+        );
 
         let bh = scale_dpi(28, dpi);
         mk(&wbtn, "追加", WINDOW_EX_STYLE(0), WS_TABSTOP, right_x, scale_dpi(220, dpi), scale_dpi(90, dpi), bh, ID_SC_ADD);
@@ -358,31 +365,47 @@ pub fn show_shortcut_dialog(owner: HWND, settings: &Settings) -> Option<Shortcut
         let _ = EnableWindow(owner, false);
         let mut msg = MSG::default();
         while !state.done && GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if msg.hwnd == state.ed_capture {
-                if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
-                    let vk = msg.wParam.0 as i32;
-                    let mut mods = 0i32;
-                    if (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 { mods |= MOD_CONTROL; }
-                    if (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 { mods |= MOD_SHIFT; }
-                    if (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 { mods |= MOD_ALT; }
-                    let key = vk | mods;
-                    if shortcuts::is_allowed(key) && vk != 0x1B {
-                        state.captured_key = key;
-                        set_window_text(state.ed_capture, &shortcuts::label_key(key));
-                        continue;
-                    }
-                } else if msg.message == WM_MOUSEWHEEL {
-                    let delta = ((msg.wParam.0 >> 16) as u16) as i16;
-                    let mut mods = 0i32;
-                    if (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 { mods |= MOD_CONTROL; }
-                    if (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 { mods |= MOD_SHIFT; }
-                    if (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 { mods |= MOD_ALT; }
-                    let key = (if delta > 0 { WHEEL_UP } else { WHEEL_DOWN }) | mods;
+            let focused = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus();
+            let capture_focused = focused == state.ed_capture;
+            if capture_focused && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
+                let vk = msg.wParam.0 as i32;
+                let mut mods = 0i32;
+                if (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 { mods |= MOD_CONTROL; }
+                if (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 { mods |= MOD_SHIFT; }
+                if (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 { mods |= MOD_ALT; }
+                let key = vk | mods;
+                let is_mod_only = matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C);
+                if vk != 0x1B && !is_mod_only {
                     if shortcuts::is_allowed(key) {
                         state.captured_key = key;
                         set_window_text(state.ed_capture, &shortcuts::label_key(key));
-                        continue;
+                    } else {
+                        state.captured_key = KEY_NONE;
+                        let hint = if shortcuts::menu_zoom_direction(key) != 0 {
+                            "Ctrl+＋/－ はメニュー拡大縮小専用です"
+                        } else {
+                            "Ctrl / Alt / F1〜F24 等を指定してください"
+                        };
+                        set_window_text(state.ed_capture, hint);
                     }
+                    continue;
+                }
+            } else if (capture_focused || msg.hwnd == state.ed_capture) && msg.message == WM_MOUSEWHEEL {
+                let delta = ((msg.wParam.0 >> 16) as u16) as i16;
+                let mk = (msg.wParam.0 & 0xFFFF) as u32;
+                let mut mods = 0i32;
+                if (mk & 0x0008) != 0 || (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 { mods |= MOD_CONTROL; }
+                if (mk & 0x0004) != 0 || (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 { mods |= MOD_SHIFT; }
+                if (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 { mods |= MOD_ALT; }
+                let key = (if delta > 0 { WHEEL_UP } else { WHEEL_DOWN }) | mods;
+                if shortcuts::is_allowed(key) {
+                    state.captured_key = key;
+                    set_window_text(state.ed_capture, &shortcuts::label_key(key));
+                    continue;
+                } else {
+                    state.captured_key = KEY_NONE;
+                    set_window_text(state.ed_capture, "ホイールは Ctrl 等の修飾キーと一緒に回してください");
+                    continue;
                 }
             }
             if !IsDialogMessageW(hwnd, &msg).as_bool() {
@@ -406,6 +429,23 @@ pub fn show_shortcut_dialog(owner: HWND, settings: &Settings) -> Option<Shortcut
         delete_font(&mut state.font);
         res
     }
+}
+
+fn try_add_captured(st: &mut ShortcutDlgState) -> bool {
+    if st.captured_key == KEY_NONE {
+        return false;
+    }
+    let def = &ALL_SHORTCUTS[st.selected_idx];
+    let mut list = current_keys(st, st.selected_idx);
+    if !list.contains(&st.captured_key) {
+        list.push(st.captured_key);
+        st.bindings.insert(def.id.to_string(), list);
+        refresh_action_list(st);
+        refresh_key_list(st);
+    }
+    st.captured_key = KEY_NONE;
+    set_window_text(st.ed_capture, "");
+    true
 }
 
 fn current_keys(st: &ShortcutDlgState, idx: usize) -> Vec<i32> {
@@ -494,17 +534,8 @@ unsafe extern "system" fn sc_dlg_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                         }
                     }
                     ID_SC_ADD => {
-                        if st.captured_key != KEY_NONE {
-                            let def = &ALL_SHORTCUTS[st.selected_idx];
-                            let mut list = current_keys(st, st.selected_idx);
-                            if !list.contains(&st.captured_key) {
-                                list.push(st.captured_key);
-                                st.bindings.insert(def.id.to_string(), list);
-                                refresh_action_list(st);
-                                refresh_key_list(st);
-                            }
-                            st.captured_key = KEY_NONE;
-                            set_window_text(st.ed_capture, "");
+                        if !try_add_captured(st) {
+                            unsafe { let _ = SetFocus(st.ed_capture); }
                         }
                     }
                     ID_SC_REMOVE => {
@@ -538,6 +569,8 @@ unsafe extern "system" fn sc_dlg_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                         }
                     }
                     ID_SC_OK => {
+                        // 「追加」を押し忘れて直接 OK を押した場合も、入力欄のキーを取り込む
+                        let _ = try_add_captured(st);
                         let tmp = Settings { shortcut_keys: st.bindings.clone(), ..Settings::default() };
                         if let Some(err) = shortcuts::validate(&tmp) {
                             msg_box(hwnd, &err, "ショートカットキーの設定", MB_OK | MB_ICONWARNING);
