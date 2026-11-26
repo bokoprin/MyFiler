@@ -857,7 +857,7 @@ impl AppWindow {
         let main_hwnd = self.hwnd.0 as isize;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let (truncated, scanned) = search::run(&info.root, &matcher, info.opts, show_hidden, &cancel, |batch, scanned| {
+            let outcome = search::run_best(&info.root, &matcher, &info.query, info.opts, show_hidden, &cancel, |batch, scanned| {
                 post_ui_callback(main_hwnd, &tx, move || {
                     with_app(|a| {
                         let p = &mut a.groups[pane_idx].pane;
@@ -879,8 +879,9 @@ impl AppWindow {
                     p.load_cancel = None;
                     if let Some(s) = &mut p.search {
                         s.complete = true;
-                        s.truncated = truncated;
-                        s.scanned_dirs = scanned;
+                        s.truncated = outcome.truncated;
+                        s.scanned_dirs = outcome.scanned_dirs;
+                        s.everything = outcome.everything;
                     }
                     p.update_status();
                     a.groups[pane_idx].update_current_tab_title();

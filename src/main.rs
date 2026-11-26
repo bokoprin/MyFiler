@@ -8,6 +8,7 @@ mod dir_reader;
 mod drive_space;
 mod drop_rules;
 mod entry;
+mod everything_ipc;
 mod external_apps;
 mod file_ops;
 mod file_pane;

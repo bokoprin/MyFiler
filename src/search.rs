@@ -1,5 +1,6 @@
 //! 今のフォルダー以下を探す（ファイル名、または中身）。
 //! 別スレッドで動かし、見つかった分を少しずつ on_batch に渡す。
+use std::collections::HashMap;
 use std::os::windows::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -32,11 +33,13 @@ pub struct SearchInfo {
     pub truncated: bool,
     pub scanned_dirs: u64,
     pub error: Option<String>,
+    /// Everything の索引で探した
+    pub everything: bool,
 }
 
 impl SearchInfo {
     pub fn new(root: String, query: String, opts: SearchOptions) -> Self {
-        Self { root, query, opts, complete: false, truncated: false, scanned_dirs: 0, error: None }
+        Self { root, query, opts, complete: false, truncated: false, scanned_dirs: 0, error: None, everything: false }
     }
 
     pub fn tab_title(&self) -> String {
@@ -50,7 +53,10 @@ impl SearchInfo {
         let mut s = if let Some(e) = &self.error {
             format!("検索できません: {}", e)
         } else if self.complete {
-            format!("「{}」を{}含む {} 件", self.query, what, crate::format::with_commas(count as u64))
+            let via = if self.everything { "（Everything で検索）" } else { "" };
+            format!("「{}」を{}含む {} 件{}", self.query, what, crate::format::with_commas(count as u64), via)
+        } else if self.scanned_dirs == 0 {
+            format!("検索中... {} 件", crate::format::with_commas(count as u64))
         } else {
             format!("検索中... {} 件（{} フォルダー）", crate::format::with_commas(count as u64), crate::format::with_commas(self.scanned_dirs))
         };
@@ -151,6 +157,199 @@ fn memchr_nul(b: &[u8]) -> bool {
     b.contains(&0)
 }
 
+/// 検索の結果のまとめ。
+pub struct Outcome {
+    pub truncated: bool,
+    pub scanned_dirs: u64,
+    pub everything: bool,
+}
+
+/// root 以下を探す。名前の検索で Everything が使えればその索引に問い合わせ、
+/// 使えなければ（起動していない・索引に無い場所・中身の検索）フォルダーを順に調べる。
+pub fn run_best(
+    root: &str,
+    matcher: &Matcher,
+    query: &str,
+    opts: SearchOptions,
+    show_hidden: bool,
+    cancel: &AtomicBool,
+    mut on_batch: impl FnMut(Vec<FileEntry>, u64),
+) -> Outcome {
+    if !opts.grep {
+        if let Some(truncated) = run_everything(root, matcher, query, opts, show_hidden, cancel, &mut on_batch) {
+            return Outcome { truncated, scanned_dirs: 0, everything: true };
+        }
+    }
+    let (truncated, scanned_dirs) = run(root, matcher, opts, show_hidden, cancel, on_batch);
+    Outcome { truncated, scanned_dirs, everything: false }
+}
+
+/// Everything に渡す検索文字列。root 以下に限る語 + 名前の条件。
+/// Everything の結果は最後に自前の条件でもう一度確かめるので、ここは「漏れがない」ことだけを守る。
+fn everything_query(root: &str, query: &str, opts: SearchOptions) -> Option<String> {
+    if root.contains('"') {
+        return None;
+    }
+    let mut r = root.to_string();
+    if !r.ends_with('\\') {
+        r.push('\\');
+    }
+    let mut out = format!("\"{}\"", r);
+    if opts.regex {
+        if query.contains('"') {
+            return None;
+        }
+        out.push_str(&format!(" regex:\"{}\"", query.trim()));
+        return Some(out);
+    }
+    for term in query.split_whitespace() {
+        if term.contains('"') {
+            return None;
+        }
+        // 演算子や関数（| ! < > : など）と解釈されないように囲む
+        if term.chars().any(|c| "|!<>:()&".contains(c)) || term.starts_with('-') {
+            out.push_str(&format!(" \"{}\"", term));
+        } else {
+            out.push(' ');
+            out.push_str(term);
+        }
+    }
+    Some(out)
+}
+
+/// 8.3 形式の短い名前を含むパスを長い名前にする（できなければそのまま）。
+fn long_path(path: &str) -> String {
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { windows::Win32::Storage::FileSystem::GetLongPathNameW(windows::core::PCWSTR(wide.as_ptr()), Some(&mut buf)) } as usize;
+    if n == 0 || n >= buf.len() {
+        return path.to_string();
+    }
+    String::from_utf16_lossy(&buf[..n])
+}
+
+/// ハンドルを開かない GetFileAttributesW で属性を軽く調べる。無ければ None。
+fn file_attributes(path: &str) -> Option<u32> {
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let a = unsafe { windows::Win32::Storage::FileSystem::GetFileAttributesW(windows::core::PCWSTR(wide.as_ptr())) };
+    if a == u32::MAX { None } else { Some(a) }
+}
+
+/// root より下で、隠し・システム属性のフォルダーの中にあるか（root 自身とその上は見ない）。
+fn under_hidden(root_lower: &str, dir: &str, cache: &mut HashMap<String, bool>) -> bool {
+    let key = dir.trim_end_matches('\\').to_lowercase();
+    if key.len() <= root_lower.len() || !key.starts_with(root_lower) {
+        return false;
+    }
+    if let Some(&v) = cache.get(&key) {
+        return v;
+    }
+    let attrs = file_attributes(dir).unwrap_or(0);
+    let own = attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0;
+    let trimmed = dir.trim_end_matches('\\');
+    let v = own
+        || match trimmed.rfind('\\') {
+            Some(i) => under_hidden(root_lower, &trimmed[..i], cache),
+            None => false,
+        };
+    cache.insert(key, v);
+    v
+}
+
+/// Everything で探す。使えなかったときは None（そのときは何も on_batch に渡していない）。
+fn run_everything(
+    root: &str,
+    matcher: &Matcher,
+    query: &str,
+    opts: SearchOptions,
+    show_hidden: bool,
+    cancel: &AtomicBool,
+    on_batch: &mut impl FnMut(Vec<FileEntry>, u64),
+) -> Option<bool> {
+    const PAGE: u32 = 5000;
+    // Everything は正式な長い名前で索引を持つので、短い名前（PROGRA~1 など）は長い名前にして聞く
+    // 相対パスでは Everything の結果と突き合わせられないので、絶対パスのときだけ使う
+    let b = root.as_bytes();
+    if !(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' || root.starts_with("\\\\")) {
+        return None;
+    }
+    let long_root = long_path(root);
+    let search = everything_query(&long_root, query, opts)?;
+    let client = crate::everything_ipc::Client::connect()?;
+    let first = client.query(&search, 0, PAGE, cancel)?;
+    if first.total == 0 {
+        // 0 件のとき、その場所が Everything の索引に入っているかを確かめる（ネットワークドライブなど）
+        let root_q = everything_query(&long_root, "", SearchOptions::default())?;
+        let probe = client.query(&root_q, 0, 1, cancel)?;
+        let has_children = std::fs::read_dir(root).map(|mut d| d.next().is_some()).unwrap_or(false);
+        if probe.total == 0 && has_children {
+            return None;
+        }
+    }
+    let root_lower = root.trim_end_matches('\\').to_lowercase();
+    let root_trim = root.trim_end_matches('\\');
+    let long_trim = long_root.trim_end_matches('\\');
+    let long_lower = long_trim.to_lowercase();
+    // 結果のパスは開いているフォルダーと同じ書き方に戻す（「場所」列を相対で出すため）
+    let to_root_form = |p: &str| -> String {
+        let n = long_trim.len();
+        if p.len() >= n && p.is_char_boundary(n) && p[..n].to_lowercase() == long_lower {
+            format!("{}{}", root_trim, &p[n..])
+        } else {
+            p.to_string()
+        }
+    };
+    let mut hidden_cache = HashMap::new();
+    let mut parents: HashMap<String, Arc<str>> = HashMap::new();
+    let mut total = 0usize;
+    let mut offset = 0u32;
+    let mut page = first;
+    loop {
+        let got = page.items.len() as u32;
+        let page_total = page.total;
+        let mut batch = Vec::new();
+        for it in page.items {
+            if !matcher.is_match(&it.name) {
+                continue;
+            }
+            // 属性はこちらで調べる（索引が古くて、もう無い項目は出さない）
+            let Some(attributes) = file_attributes(&crate::winutil::combine_path(&it.path, &it.name)) else { continue };
+            let parent = parents.entry(it.path.clone()).or_insert_with(|| Arc::from(to_root_form(&it.path).as_str())).clone();
+            if !show_hidden
+                && (attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0
+                    || under_hidden(&root_lower, &parent, &mut hidden_cache))
+            {
+                continue;
+            }
+            batch.push(FileEntry {
+                name: it.name,
+                parent_path: parent,
+                location_path: None,
+                is_dir: it.is_dir,
+                size: it.size,
+                computed_folder_size: None,
+                modified_ft: it.modified_ft,
+                attributes,
+                zip_inner: None,
+            });
+            total += 1;
+            if total >= MAX_RESULTS {
+                on_batch(batch, 0);
+                return Some(true);
+            }
+        }
+        on_batch(batch, 0);
+        offset += got;
+        if got == 0 || offset >= page_total || cancel.load(Ordering::Relaxed) {
+            return Some(false);
+        }
+        match client.query(&search, offset, PAGE, cancel) {
+            Some(p) => page = p,
+            None => return Some(false),
+        }
+    }
+}
+
 /// root 以下を探す。on_batch(見つかった分, 調べたフォルダー数) は約 0.3 秒ごとに呼ばれる。
 /// 戻り値は (打ち切ったか, 調べたフォルダー数)。
 pub fn run(
@@ -234,6 +433,16 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn everything_query_text() {
+        let o = SearchOptions::default();
+        assert_eq!(everything_query(r"C:\a", "foo *.pdf", o).unwrap(), r#""C:\a\" foo *.pdf"#);
+        assert_eq!(everything_query(r"C:\", "a|b !x", o).unwrap(), r#""C:\" "a|b" "!x""#);
+        let re = SearchOptions { regex: true, ..o };
+        assert_eq!(everything_query(r"D:\x\", r"^\d+", re).unwrap(), r#""D:\x\" regex:"^\d+""#);
+        assert!(everything_query(r"C:\a", "x\"y", o).is_none());
+    }
 
     fn opts(case_sensitive: bool, regex: bool, grep: bool) -> SearchOptions {
         SearchOptions { case_sensitive, regex, grep }
