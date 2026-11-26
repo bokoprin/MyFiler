@@ -296,7 +296,7 @@ fn system_image_list(size: i32) -> Option<IImageList> {
 }
 
 fn load_hicon(query: &str, attr: u32, use_attr: bool, size: i32) -> HICON {
-    let mut info = SHFILEINFOW::default();
+    let mut info = SHFILEINFOW { iIcon: -1, ..Default::default() };
     let mut flags = SHGFI_SYSICONINDEX;
     if use_attr {
         flags |= SHGFI_USEFILEATTRIBUTES;
@@ -332,6 +332,10 @@ fn load_hicon(query: &str, attr: u32, use_attr: bool, size: i32) -> HICON {
         };
         r != 0
     };
+    // SHGFI_SYSICONINDEX の戻り値はシステムイメージリストのハンドル。WSL のフォルダー（\\wsl.localhost\...）を
+    // 開いた直後などは、アイコン番号（iIcon）は正しく返るのに戻り値だけ 0 になることがある。
+    // 戻り値だけで失敗とすると、その結果がキャッシュされてフォルダーのアイコンがずっと出ないため、番号が取れていれば使う。
+    let ok = ok || info.iIcon >= 0;
     if !ok {
         return HICON::default();
     }
