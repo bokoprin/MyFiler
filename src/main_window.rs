@@ -1138,7 +1138,12 @@ impl AppWindow {
             msg_box(self.hwnd, "ZIP内のフォルダーは開けません。通常のフォルダーに移動してください。", kind, MB_OK | MB_ICONWARNING);
             return;
         }
-        let folder = &pane.current_path;
+        // フォルダーを1つだけ選んでいれば、そのフォルダーを開く。それ以外は表示中のフォルダーを開く。
+        let selected_dir = match pane.selected_entries().as_slice() {
+            [e] if e.is_dir && e.zip_inner.is_none() => Some(e.full_path()).filter(|p| Path::new(p).is_dir()),
+            _ => None,
+        };
+        let folder = selected_dir.as_deref().unwrap_or(&pane.current_path);
         if !Path::new(folder).is_dir() {
             msg_box(self.hwnd, "開くフォルダーが読み込まれていません。", kind, MB_OK | MB_ICONWARNING);
             return;
