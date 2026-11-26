@@ -246,7 +246,7 @@ dotnet tests/bin/Release/net10.0-windows/MyFiler.Checks.dll --shortcuts --everyt
 | Esc | ファイル一覧の選択を解除する |
 | Ctrl+Alt+T | ターミナルで現在のフォルダーを開く |
 | Ctrl+Alt+W | WSLで現在のフォルダーを開く |
-| Ctrl+T / Ctrl+W | 新しいタブ / タブを閉じる |
+| Ctrl+T / Ctrl+W | 新しいタブ / タブを閉じる（右のタブが残り1つなら1画面にする） |
 | Ctrl+Tab / Ctrl+Shift+Tab | 次 / 前のタブ |
 | Ctrl+Shift+T | 閉じたタブを開く |
 | フォルダーを中クリック | 新しいタブで開く |

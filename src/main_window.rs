@@ -1255,7 +1255,10 @@ impl AppWindow {
             }
             "CloseTab" => {
                 let sel = self.groups[idx].selected;
-                if self.groups[idx].close_tab(sel) {
+                if idx == 1 && self.settings.dual_pane && self.groups[1].tabs.len() <= 1 {
+                    // 右（下）の最後のタブなら、2画面表示の切り替えと同じく1画面にする
+                    self.toggle_dual_pane();
+                } else if self.groups[idx].close_tab(sel) {
                     let cur = self.groups[idx].selected;
                     self.switch_tab(idx, cur);
                     self.groups[idx].pane.focus_list();
