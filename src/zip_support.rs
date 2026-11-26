@@ -11,28 +11,64 @@ use windows::Win32::System::Time::SystemTimeToFileTime;
 use crate::entry::{FileEntry, FILE_ATTRIBUTE_DIRECTORY};
 use crate::winutil::{combine_path, filetime_to_u64, tick_ms};
 
-pub fn is_zip(path: &str) -> bool {
-    path.len() >= 4 && path[path.len() - 4..].eq_ignore_ascii_case(".zip")
+/// フォルダーのように中を開けるアーカイブの拡張子。
+const ARCHIVE_EXTS: [&str; 3] = [".zip", ".7z", ".rar"];
+
+fn ends_with_ci(path: &str, ext: &str) -> bool {
+    path.len() >= ext.len()
+        && path.is_char_boundary(path.len() - ext.len())
+        && path[path.len() - ext.len()..].eq_ignore_ascii_case(ext)
 }
 
-/// path が ZIP の中（または ZIP そのもの）を指していれば、(zip_file, inner) に分ける。
+/// ZIP・7z・rar のどれか（拡張子で判定）。
+pub fn is_archive(path: &str) -> bool {
+    ARCHIVE_EXTS.iter().any(|e| ends_with_ci(path, e))
+}
+
+/// ZIP は zip クレート、それ以外は libarchive で読む。
+fn is_zip_format(path: &str) -> bool {
+    ends_with_ci(path, ".zip")
+}
+
+/// path がアーカイブの中（またはアーカイブそのもの）を指していれば、(archive_file, inner) に分ける。
 pub fn try_split(path: &str) -> Option<(String, String)> {
     let lower = path.to_lowercase();
-    let mut from = 0usize;
-    while let Some(rel) = lower[from..].find(".zip") {
-        let end = from + rel + 4;
-        if end == path.len() || path.as_bytes()[end] == b'\\' || path.as_bytes()[end] == b'/' {
-            let candidate = &path[..end];
-            if Path::new(candidate).is_file() {
-                let inner = if end == path.len() {
-                    String::new()
-                } else {
-                    path[end + 1..].replace('\\', "/").trim_matches('/').to_string()
-                };
-                return Some((candidate.to_string(), inner));
+    if lower.len() != path.len() {
+        // 小文字化で長さが変わる文字があると位置がずれるので、そのときは ASCII だけ小文字にする
+        return try_split_ascii(path);
+    }
+    try_split_with(path, &lower)
+}
+
+fn try_split_ascii(path: &str) -> Option<(String, String)> {
+    let lower = path.to_ascii_lowercase();
+    try_split_with(path, &lower)
+}
+
+fn try_split_with(path: &str, lower: &str) -> Option<(String, String)> {
+    // 区切り（または末尾）の直前で拡張子が終わる位置を、短い方から順に調べる
+    let mut ends: Vec<usize> = Vec::new();
+    for ext in ARCHIVE_EXTS {
+        let mut from = 0usize;
+        while let Some(rel) = lower[from..].find(ext) {
+            let end = from + rel + ext.len();
+            if end == path.len() || path.as_bytes()[end] == b'\\' || path.as_bytes()[end] == b'/' {
+                ends.push(end);
             }
+            from = end;
         }
-        from = end;
+    }
+    ends.sort_unstable();
+    for end in ends {
+        let candidate = &path[..end];
+        if Path::new(candidate).is_file() {
+            let inner = if end == path.len() {
+                String::new()
+            } else {
+                path[end + 1..].replace('\\', "/").trim_matches('/').to_string()
+            };
+            return Some((candidate.to_string(), inner));
+        }
     }
     None
 }
@@ -104,7 +140,7 @@ fn get_index(zip_file: &str, cancel: &AtomicBool) -> Result<ZipIndex, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
-    let meta = fs::metadata(zip_file).map_err(|e| format!("ZIP を開けません: {}", e))?;
+    let meta = fs::metadata(zip_file).map_err(|e| format!("アーカイブを開けません: {}", e))?;
     let length = meta.len();
     let stamp = meta.modified().map(system_time_to_filetime).unwrap_or(0);
     let key = zip_file.to_lowercase();
@@ -122,29 +158,11 @@ fn get_index(zip_file: &str, cancel: &AtomicBool) -> Result<ZipIndex, String> {
         map.remove(&key);
     }
 
-    let file = File::open(zip_file).map_err(|e| format!("ZIP を開けません: {}", e))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("ZIP の読み込みに失敗: {}", e))?;
-    let mut items = Vec::with_capacity(archive.len());
-    let mut estimated_bytes = 0u64;
-    for i in 0..archive.len() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".into());
-        }
-        let entry = archive.by_index_raw(i).map_err(|e| format!("ZIP 項目エラー: {}", e))?;
-        let raw_name = decode_zip_name(entry.name_raw()).replace('\\', "/");
-        let is_dir = raw_name.ends_with('/');
-        let name = raw_name.trim_matches('/').to_string();
-        if name.is_empty() {
-            continue;
-        }
-        estimated_bytes += 96 + (name.len() as u64) * 2;
-        items.push(ZipItem {
-            name,
-            is_dir,
-            size: entry.size(),
-            modified_ft: zip_dt_to_filetime(entry.last_modified()),
-        });
-    }
+    let (items, estimated_bytes) = if is_zip_format(zip_file) {
+        read_zip_items(zip_file, cancel)?
+    } else {
+        read_libarchive_items(zip_file, cancel)?
+    };
 
     let mut index = ZipIndex {
         stamp,
@@ -175,6 +193,51 @@ fn get_index(zip_file: &str, cancel: &AtomicBool) -> Result<ZipIndex, String> {
         }
     }
     Ok(index)
+}
+
+fn read_libarchive_items(file: &str, cancel: &AtomicBool) -> Result<(Vec<ZipItem>, u64), String> {
+    let mut rd = crate::libarchive::Reader::open(file)?;
+    let mut items = Vec::new();
+    let mut estimated_bytes = 0u64;
+    while let Some(e) = rd.next() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let e = e?;
+        if e.name.is_empty() || e.name == "." {
+            continue;
+        }
+        estimated_bytes += 96 + (e.name.len() as u64) * 2;
+        items.push(ZipItem { name: e.name, is_dir: e.is_dir, size: e.size, modified_ft: e.modified_ft });
+    }
+    Ok((items, estimated_bytes))
+}
+
+fn read_zip_items(zip_file: &str, cancel: &AtomicBool) -> Result<(Vec<ZipItem>, u64), String> {
+    let file = File::open(zip_file).map_err(|e| format!("ZIP を開けません: {}", e))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("ZIP の読み込みに失敗: {}", e))?;
+    let mut items = Vec::with_capacity(archive.len());
+    let mut estimated_bytes = 0u64;
+    for i in 0..archive.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let entry = archive.by_index_raw(i).map_err(|e| format!("ZIP 項目エラー: {}", e))?;
+        let raw_name = decode_zip_name(entry.name_raw()).replace('\\', "/");
+        let is_dir = raw_name.ends_with('/');
+        let name = raw_name.trim_matches('/').to_string();
+        if name.is_empty() {
+            continue;
+        }
+        estimated_bytes += 96 + (name.len() as u64) * 2;
+        items.push(ZipItem {
+            name,
+            is_dir,
+            size: entry.size(),
+            modified_ft: zip_dt_to_filetime(entry.last_modified()),
+        });
+    }
+    Ok((items, estimated_bytes))
 }
 
 /// ZIP 内のフォルダー（inner = "" ならルート）の直下の項目を返す。
@@ -233,7 +296,7 @@ pub fn enumerate(zip_file: &str, inner: &str, cancel: &AtomicBool) -> Result<Vec
     }
 
     if !found {
-        return Err(format!("ZIP の中にフォルダーが見つかりません: {}", inner));
+        return Err(format!("アーカイブの中にフォルダーが見つかりません: {}", inner));
     }
 
     for (_, (name, ft, _)) in dirs {
@@ -262,6 +325,9 @@ pub fn extract(zip_file: &str, inner_paths: &[String], dest_dir: &str) -> Result
         .to_lowercase()
         + "\\";
 
+    if !is_zip_format(zip_file) {
+        return extract_libarchive(zip_file, Some(inner_paths), dest_dir, &dest_root);
+    }
     let file = File::open(zip_file).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     let names: Vec<String> = (0..archive.len())
@@ -316,6 +382,15 @@ pub fn extract(zip_file: &str, inner_paths: &[String], dest_dir: &str) -> Result
 /// ZIP 全体を dest_dir へ展開する。
 pub fn extract_all(zip_file: &str, dest_dir: &str) -> Result<(), String> {
     fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    if !is_zip_format(zip_file) {
+        let dest_root = fs::canonicalize(dest_dir)
+            .unwrap_or_else(|_| Path::new(dest_dir).to_path_buf())
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .to_lowercase()
+            + "\\";
+        return extract_libarchive(zip_file, None, dest_dir, &dest_root).map(|_| ());
+    }
     let file = File::open(zip_file).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     for i in 0..archive.len() {
@@ -337,6 +412,83 @@ pub fn extract_all(zip_file: &str, dest_dir: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// libarchive で読む形式の展開。inner_paths が None なら全部。
+/// アーカイブは先頭から順にしか読めないので、1 回の読み通しで選択項目すべてを書き出す。
+fn extract_libarchive(file: &str, inner_paths: Option<&[String]>, dest_dir: &str, dest_root: &str) -> Result<Vec<String>, String> {
+    let selected = inner_paths.unwrap_or(&[]);
+    // (選択項目の小文字, 切り取り位置)
+    let picks: Vec<(String, usize)> = selected
+        .iter()
+        .map(|p| (p.to_lowercase(), p.rfind('/').map(|i| i + 1).unwrap_or(0)))
+        .collect();
+    let mut result: Vec<String> = selected
+        .iter()
+        .map(|p| {
+            let cut = p.rfind('/').map(|i| i + 1).unwrap_or(0);
+            combine_path(dest_dir, &p[cut..].replace('/', "\\"))
+        })
+        .collect();
+    let mut rd = crate::libarchive::Reader::open(file)?;
+    let mut first_err: Option<String> = None;
+    while let Some(e) = rd.next() {
+        let e = e?;
+        let lower = e.name.to_lowercase();
+        let cut = if inner_paths.is_none() {
+            Some(0)
+        } else {
+            picks
+                .iter()
+                .find(|(p, _)| lower == *p || (lower.starts_with(p.as_str()) && lower.as_bytes().get(p.len()) == Some(&b'/')))
+                .map(|(_, c)| *c)
+        };
+        let Some(cut) = cut else { continue };
+        if cut > e.name.len() || !e.name.is_char_boundary(cut) {
+            continue;
+        }
+        let rel = e.name[cut..].replace('/', "\\");
+        if rel.is_empty() || rel.split('\\').any(|c| c == "..") {
+            continue;
+        }
+        let target = combine_path(dest_dir, &rel);
+        if e.is_dir {
+            let _ = fs::create_dir_all(&target);
+            continue;
+        }
+        if let Some(parent) = Path::new(&target).parent() {
+            let _ = fs::create_dir_all(parent);
+            if let Ok(canon_parent) = fs::canonicalize(parent) {
+                let cp = canon_parent.to_string_lossy().trim_start_matches(r"\\?\").to_lowercase() + "\\";
+                let root = dest_root.trim_start_matches(r"\\?\");
+                if !cp.starts_with(root) && cp != root {
+                    continue;
+                }
+            }
+        }
+        match File::create(&target) {
+            Ok(mut out) => {
+                if let Err(err) = rd.copy_data(&mut out) {
+                    drop(out);
+                    let _ = fs::remove_file(&target);
+                    first_err.get_or_insert(err);
+                }
+            }
+            Err(err) => {
+                first_err.get_or_insert(err.to_string());
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    for top in &result {
+        if !Path::new(top).exists() {
+            let _ = fs::create_dir_all(top);
+        }
+    }
+    result.dedup();
+    Ok(result)
 }
 
 fn temp_root() -> String {
@@ -363,5 +515,67 @@ pub fn cleanup_temp() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_ext() {
+        assert!(is_archive(r"C:\a\b.ZIP"));
+        assert!(is_archive(r"C:\a\b.7z"));
+        assert!(is_archive(r"C:\a\b.rar"));
+        assert!(!is_archive(r"C:\a\b.tar"));
+        assert!(!is_archive("z"));
+    }
+
+    /// Windows 標準の tar.exe で 7z を作り、一覧と展開ができることを確かめる。
+    #[test]
+    fn seven_zip_list_and_extract() {
+        let root = std::env::temp_dir().join(format!("myfiler-7z-test-{}", std::process::id()));
+        let src = root.join("src");
+        fs::create_dir_all(src.join("sub").join("深い")).unwrap();
+        fs::write(src.join("a.txt"), "hello").unwrap();
+        fs::write(src.join("sub").join("深い").join("b.txt"), "日本語").unwrap();
+        let arc = root.join("t.7z");
+        let ok = std::process::Command::new(r"C:\Windows\System32\tar.exe")
+            .args(["--format", "7zip", "-cf"])
+            .arg(&arc)
+            .args(["a.txt", "sub"])
+            .current_dir(&src)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            let _ = fs::remove_dir_all(&root);
+            return; // tar.exe が無い環境では確かめない
+        }
+        let arc_s = arc.to_string_lossy().to_string();
+        let cancel = AtomicBool::new(false);
+
+        let top = enumerate(&arc_s, "", &cancel).unwrap();
+        let mut names: Vec<(String, bool)> = top.iter().map(|e| (e.name.clone(), e.is_dir)).collect();
+        names.sort();
+        assert_eq!(names, vec![("a.txt".to_string(), false), ("sub".to_string(), true)]);
+        let deep = enumerate(&arc_s, "sub/深い", &cancel).unwrap();
+        assert_eq!(deep.len(), 1);
+        assert_eq!(deep[0].name, "b.txt");
+        assert_eq!(deep[0].size, "日本語".len() as u64);
+
+        let inner = format!(r"{}\sub", arc_s);
+        assert_eq!(try_split(&inner), Some((arc_s.clone(), "sub".to_string())));
+
+        let out = root.join("out").to_string_lossy().to_string();
+        let tops = extract(&arc_s, &["sub/深い".to_string()], &out).unwrap();
+        assert_eq!(tops, vec![combine_path(&out, "深い")]);
+        assert_eq!(fs::read_to_string(Path::new(&out).join("深い").join("b.txt")).unwrap(), "日本語");
+
+        let all = root.join("all").to_string_lossy().to_string();
+        extract_all(&arc_s, &all).unwrap();
+        assert_eq!(fs::read_to_string(Path::new(&all).join("a.txt")).unwrap(), "hello");
+        assert!(Path::new(&all).join("sub").join("深い").join("b.txt").is_file());
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -157,7 +157,7 @@ pub fn matches_filter(name: &str, filter: &str) -> bool {
     true
 }
 
-fn wildcard_match(pattern: &str, text: &str) -> bool {
+pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -202,7 +202,7 @@ fn key_of(path: &str) -> String {
 }
 
 pub fn prefetch(path: &str, show_hidden: bool) {
-    if path.is_empty() || path.to_lowercase().contains(".zip") {
+    if path.is_empty() || { let l = path.to_lowercase(); l.contains(".zip") || l.contains(".7z") || l.contains(".rar") } {
         return;
     }
     if !is_computer_path(Some(path)) && !Path::new(path).exists() {

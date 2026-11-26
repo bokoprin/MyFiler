@@ -35,6 +35,24 @@ use crate::winutil::{
     tick_ms, to_wide, trim_end_sep, user_profile_dir,
 };
 use crate::zip_support;
+use crate::search::SearchInfo;
+use crate::winutil::path_equals as path_eq;
+
+/// 検索したフォルダーからの相対的な場所（そのフォルダー自身なら「.」）。
+fn relative_location(root: &str, parent: &str) -> String {
+    let r = trim_end_sep(root);
+    let p = trim_end_sep(parent);
+    if p.len() >= r.len() && p[..r.len()].eq_ignore_ascii_case(r) {
+        let rest = p[r.len()..].trim_start_matches('\\');
+        if p.len() == r.len() {
+            return ".".to_string();
+        }
+        if p.as_bytes().get(r.len()) == Some(&b'\\') || r.ends_with('\\') {
+            return rest.to_string();
+        }
+    }
+    p.to_string()
+}
 
 const SS_OWNERDRAW: u32 = 0x000D;
 const SS_CENTERIMAGE: u32 = 0x0200;
@@ -54,6 +72,12 @@ pub const OFF_FILTER: isize = 6;
 pub const OFF_LIST: isize = 7;
 pub const OFF_STATUS: isize = 8;
 pub const OFF_ACTIVE_BAR: isize = 9;
+pub const OFF_CRUMB: isize = 10;
+pub const OFF_SEARCH_OPTS: isize = 11;
+
+/// 検索結果タブだけに出す「場所」列（列番号は末尾、表示は名前の右）
+pub const COL_LOCATION: usize = 4;
+const LOCATION_COL_WIDTH: i32 = 260;
 
 #[derive(Clone)]
 pub struct TabSession {
@@ -69,6 +93,8 @@ pub struct TabSession {
     pub entries: Option<Vec<FileEntry>>,
     pub estimated_bytes: usize,
     pub last_use: u64,
+    /// 検索結果タブなら検索の情報（path は検索したフォルダー）
+    pub search: Option<SearchInfo>,
 }
 
 impl TabSession {
@@ -86,6 +112,7 @@ impl TabSession {
             entries: None,
             estimated_bytes: 0,
             last_use: tick_ms(),
+            search: None,
         }
     }
     pub fn drop_data(&mut self) {
@@ -126,7 +153,10 @@ pub struct FilePane {
     pub btn_up: HWND,
     pub btn_refresh: HWND,
     pub txt_address: HWND,
+    pub crumb: HWND,
+    pub editing_address: bool,
     pub txt_filter: HWND,
+    pub btn_search_opts: HWND,
     pub list: HWND,
     pub lbl_status: HWND,
     pub visible: bool,
@@ -159,6 +189,10 @@ pub struct FilePane {
     watcher: Option<WatcherHandle>,
     pub filter_dirty_since: Option<u64>,
     pub fs_dirty_since: Option<u64>,
+    /// 検索結果を表示中なら Some
+    pub search: Option<SearchInfo>,
+    /// 中身の検索がオンのときは、入力中に名前で絞り込まない
+    pub grep_mode: bool,
     // LVN_GETDISPINFOW 用の文字列バッファ（描画呼び出し中の寿命を保つ）
     disp_buf: Vec<u16>,
 }
@@ -198,7 +232,11 @@ impl FilePane {
         let btn_up = mk(&wbtn, "↑", WINDOW_EX_STYLE(0), WINDOW_STYLE(BS_PUSHBUTTON as u32), OFF_UP);
         let btn_refresh = mk(&wbtn, "↻", WINDOW_EX_STYLE(0), WINDOW_STYLE(BS_PUSHBUTTON as u32), OFF_REFRESH);
         let txt_address = mk(&wedit, "", WS_EX_CLIENTEDGE, WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32), OFF_ADDRESS);
+        let crumb = crate::breadcrumb::create(parent, base_id + OFF_CRUMB);
+        set_font(crumb, font, false);
+        unsafe { let _ = ShowWindow(txt_address, SW_HIDE); }
         let txt_filter = mk(&wedit, "", WS_EX_CLIENTEDGE, WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32), OFF_FILTER);
+        let btn_search_opts = mk(&wbtn, "▾", WINDOW_EX_STYLE(0), WINDOW_STYLE(BS_PUSHBUTTON as u32), OFF_SEARCH_OPTS);
         let list = mk(
             &wlv,
             "",
@@ -232,7 +270,10 @@ impl FilePane {
             btn_up,
             btn_refresh,
             txt_address,
+            crumb,
+            editing_address: false,
             txt_filter,
+            btn_search_opts,
             list,
             lbl_status,
             visible: true,
@@ -265,6 +306,8 @@ impl FilePane {
             watcher: None,
             filter_dirty_since: None,
             fs_dirty_since: None,
+            search: None,
+            grep_mode: false,
             disp_buf: Vec::new(),
         };
         pane.init_columns(dpi);
@@ -301,14 +344,19 @@ impl FilePane {
     pub fn set_font_all(&self, font: HFONT) {
         for h in [
             self.btn_back, self.btn_fwd, self.btn_up, self.btn_refresh,
-            self.txt_address, self.txt_filter, self.list, self.lbl_status,
+            self.txt_address, self.crumb, self.txt_filter, self.btn_search_opts, self.list, self.lbl_status,
         ] {
             set_font(h, font, true);
         }
     }
 
     pub fn update_shortcut_hints(&self, settings: &Settings) {
-        let cue = format!("絞り込み ({})", shortcuts::label_id(settings, "Filter"));
+        let key = shortcuts::label_id(settings, "Filter");
+        let cue = if self.grep_mode {
+            format!("中身を検索: Enter ({})", key)
+        } else {
+            format!("絞り込み・Enter で検索 ({})", key)
+        };
         let w = to_wide(&cue);
         unsafe {
             SendMessageW(self.txt_filter, EM_SETCUEBANNER, WPARAM(0), LPARAM(w.as_ptr() as isize));
@@ -320,9 +368,14 @@ impl FilePane {
         let cmd = if visible { SW_SHOW } else { SW_HIDE };
         for h in [
             self.active_bar, self.btn_back, self.btn_fwd, self.btn_up, self.btn_refresh,
-            self.txt_address, self.txt_filter, self.list, self.lbl_status,
+            self.txt_filter, self.btn_search_opts, self.list, self.lbl_status,
         ] {
             unsafe { let _ = ShowWindow(h, cmd); }
+        }
+        unsafe {
+            let (show_edit, show_crumb) = if !visible { (false, false) } else { (self.editing_address, !self.editing_address) };
+            let _ = ShowWindow(self.txt_address, if show_edit { SW_SHOW } else { SW_HIDE });
+            let _ = ShowWindow(self.crumb, if show_crumb { SW_SHOW } else { SW_HIDE });
         }
         if !visible {
             self.stop_watcher();
@@ -353,14 +406,55 @@ impl FilePane {
                 let _ = MoveWindow(btn, x, y, btn_w, nav_h, true);
                 x += btn_w + gap;
             }
-            let addr_w = (rc.right - x - filter_w - gap).max(40);
+            let opt_w = (fh + scale_dpi(6, dpi)).max(scale_dpi(20, dpi));
+            let addr_w = (rc.right - x - filter_w - opt_w - gap).max(40);
             let _ = MoveWindow(self.txt_address, x, y, addr_w, nav_h, true);
+            let _ = MoveWindow(self.crumb, x, y, addr_w, nav_h, true);
             let _ = MoveWindow(self.txt_filter, x + addr_w + gap, y, filter_w, nav_h, true);
+            let _ = MoveWindow(self.btn_search_opts, x + addr_w + gap + filter_w, y, opt_w, nav_h, true);
             y += nav_h + gap;
 
             let list_h = (rc.bottom - y - status_h).max(10);
             let _ = MoveWindow(self.list, rc.left, y, w, list_h, true);
             let _ = MoveWindow(self.lbl_status, rc.left + scale_dpi(4, dpi), y + list_h, (w - scale_dpi(8, dpi)).max(1), status_h, true);
+        }
+    }
+
+    /// アドレス欄（文字）とパンくずの両方に場所を設定する。
+    pub fn set_address(&self, path: &str) {
+        if !self.editing_address {
+            set_window_text(self.txt_address, computer::display_path(path));
+        }
+        crate::breadcrumb::set_path(self.crumb, path);
+    }
+
+    /// パンくずを隠して文字入力のアドレス欄に切り替える。
+    pub fn begin_address_edit(&mut self) {
+        if !self.editing_address {
+            self.editing_address = true;
+            set_window_text(self.txt_address, computer::display_path(&self.current_path));
+        }
+        unsafe {
+            let _ = ShowWindow(self.txt_address, SW_SHOW);
+            let _ = ShowWindow(self.crumb, SW_HIDE);
+            let _ = SetFocus(self.txt_address);
+            SendMessageW(self.txt_address, EM_SETSEL, WPARAM(0), LPARAM(-1));
+        }
+    }
+
+    /// 文字入力をやめてパンくずに戻す。
+    pub fn end_address_edit(&mut self) {
+        if !self.editing_address {
+            return;
+        }
+        self.editing_address = false;
+        set_window_text(self.txt_address, computer::display_path(&self.current_path));
+        crate::breadcrumb::set_path(self.crumb, &self.current_path);
+        if self.visible {
+            unsafe {
+                let _ = ShowWindow(self.crumb, SW_SHOW);
+                let _ = ShowWindow(self.txt_address, SW_HIDE);
+            }
         }
     }
 
@@ -402,7 +496,8 @@ impl FilePane {
         unsafe {
             let hdr = HWND(SendMessageW(self.list, LVM_GETHEADER, WPARAM(0), LPARAM(0)).0 as *mut _);
             if hdr.is_invalid() { return; }
-            for i in 0..4 {
+            let n = SendMessageW(hdr, HDM_GETITEMCOUNT, WPARAM(0), LPARAM(0)).0.max(0) as usize;
+            for i in 0..n {
                 let mut hdi = HDITEMW { mask: HDI_FORMAT, ..Default::default() };
                 SendMessageW(hdr, HDM_GETITEMW, WPARAM(i), LPARAM(&mut hdi as *mut _ as isize));
                 hdi.fmt.0 &= !(HDF_SORTUP.0 | HDF_SORTDOWN.0);
@@ -424,7 +519,11 @@ impl FilePane {
     }
 
     pub fn writable_folder(&self) -> Option<&str> {
-        if self.current_path.is_empty() || self.zip_file.is_some() || computer::is_computer_path(Some(&self.current_path)) {
+        if self.current_path.is_empty()
+            || self.zip_file.is_some()
+            || self.search.is_some()
+            || computer::is_computer_path(Some(&self.current_path))
+        {
             None
         } else {
             Some(&self.current_path)
@@ -489,8 +588,100 @@ impl FilePane {
         unsafe { SendMessageW(self.list, LVM_GETTOPINDEX, WPARAM(0), LPARAM(0)).0 as i32 }
     }
 
+    /// 選択を覚えておくときの鍵。検索結果は別フォルダーに同じ名前があるのでフルパスにする。
+    pub fn key_of(&self, e: &FileEntry) -> String {
+        if self.search.is_some() { e.full_path() } else { e.selection_key().to_string() }
+    }
+
+    pub fn selected_keys(&self) -> Vec<String> {
+        self.selected_entries().into_iter().map(|e| self.key_of(e)).collect()
+    }
+
+    /// 「場所」列を出し入れする。
+    pub fn set_location_column(&mut self, on: bool) {
+        let hdr = unsafe { HWND(SendMessageW(self.list, LVM_GETHEADER, WPARAM(0), LPARAM(0)).0 as *mut _) };
+        let count = unsafe { SendMessageW(hdr, HDM_GETITEMCOUNT, WPARAM(0), LPARAM(0)).0 as usize };
+        let has = count > COL_LOCATION;
+        if on == has {
+            return;
+        }
+        self.applying_col_widths = true;
+        unsafe {
+            if on {
+                let mut wt = to_wide("場所");
+                let col = LVCOLUMNW {
+                    mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT,
+                    fmt: LVCFMT_LEFT,
+                    cx: scale_dpi(LOCATION_COL_WIDTH, window_dpi(self.list)),
+                    pszText: windows::core::PWSTR(wt.as_mut_ptr()),
+                    ..Default::default()
+                };
+                SendMessageW(self.list, LVM_INSERTCOLUMNW, WPARAM(COL_LOCATION), LPARAM(&col as *const _ as isize));
+                let order: [i32; 5] = [0, COL_LOCATION as i32, 1, 2, 3];
+                SendMessageW(self.list, LVM_SETCOLUMNORDERARRAY, WPARAM(order.len()), LPARAM(order.as_ptr() as isize));
+            } else {
+                SendMessageW(self.list, LVM_DELETECOLUMN, WPARAM(COL_LOCATION), LPARAM(0));
+                if self.sort_col == COL_LOCATION {
+                    self.sort_col = COL_NAME;
+                    self.sort_asc = true;
+                }
+            }
+        }
+        self.applying_col_widths = false;
+        self.update_sort_header();
+    }
+
+    /// 検索結果の表示を始める（中身は空にして、見つかった分を append_search_results で足す）。
+    pub fn begin_search(&mut self, info: SearchInfo, push_history: bool) {
+        self.stop_watcher();
+        if let Some(c) = self.load_cancel.take() { c.store(true, Ordering::Relaxed); }
+        if let Some(c) = self.folder_size_cancel.take() { c.store(true, Ordering::Relaxed); }
+        self.nav_version = self.nav_version.wrapping_add(1);
+        if push_history && self.search.is_none() && !self.current_path.is_empty() && !path_eq(&self.current_path, &info.root) {
+            self.back_stack.push(self.current_path.clone());
+            self.forward_stack.clear();
+        }
+        self.folder_size_status = None;
+        self.overlays.clear();
+        self.any_overlay = false;
+        self.current_path = info.root.clone();
+        self.zip_file = None;
+        self.all_entries.clear();
+        self.search = Some(info);
+        self.set_location_column(true);
+        self.suppress_filter = true;
+        set_window_text(self.txt_filter, "");
+        self.suppress_filter = false;
+        let root = self.current_path.clone();
+        self.set_address(&root);
+        self.rebuild_view(None, 0, true);
+        self.update_buttons();
+    }
+
+    /// 見つかった分を足す（選択とスクロール位置はそのまま）。
+    pub fn append_search_results(&mut self, mut found: Vec<FileEntry>, scanned: u64) {
+        if let Some(s) = &mut self.search {
+            s.scanned_dirs = scanned;
+        }
+        if found.is_empty() {
+            self.update_status();
+            return;
+        }
+        let sel = self.selected_keys();
+        let top = self.top_index();
+        self.all_entries.append(&mut found);
+        self.rebuild_view(Some(&sel), top, false);
+    }
+
+    /// 検索結果の表示をやめる（普通のフォルダー表示に戻るとき）。
+    pub fn end_search(&mut self) {
+        if self.search.take().is_some() {
+            self.set_location_column(false);
+        }
+    }
+
     pub fn capture_session(&self) -> TabSession {
-        let selected: Vec<String> = self.selected_entries().into_iter().map(|e| e.selection_key().to_string()).collect();
+        let selected: Vec<String> = self.selected_keys();
         let est: usize = self.all_entries.iter().map(|e| 96 + e.name.len() * 2).sum();
         TabSession {
             path: self.current_path.clone(),
@@ -505,11 +696,16 @@ impl FilePane {
             entries: Some(self.all_entries.clone()),
             estimated_bytes: est,
             last_use: tick_ms(),
+            search: self.search.clone(),
         }
     }
 
     pub fn apply_session_immediate(&mut self, s: &TabSession) {
         self.stop_watcher();
+        // 前のタブの読み込み・検索結果が後から届いても捨てる
+        self.nav_version = self.nav_version.wrapping_add(1);
+        self.search = s.search.clone();
+        self.set_location_column(self.search.is_some());
         if let Some(c) = self.load_cancel.take() { c.store(true, Ordering::Relaxed); }
         if let Some(c) = self.folder_size_cancel.take() { c.store(true, Ordering::Relaxed); }
         self.folder_size_status = None;
@@ -520,7 +716,7 @@ impl FilePane {
         self.suppress_filter = true;
         set_window_text(self.txt_filter, &s.filter);
         self.suppress_filter = false;
-        set_window_text(self.txt_address, computer::display_path(&s.path));
+        self.set_address(&s.path);
         self.current_path = s.path.clone();
         self.zip_file = s.zip_file.clone();
         self.all_entries = s.entries.clone().unwrap_or_default();
@@ -534,13 +730,21 @@ impl FilePane {
         let filter = get_window_text(self.txt_filter);
         let col = self.sort_col;
         let asc = self.sort_asc;
-        if col == COL_TYPE {
+        if col == COL_LOCATION {
+            self.all_entries.sort_by(|a, b| {
+                let o = crate::winutil::cmp_logical(&a.parent_path, &b.parent_path)
+                    .then_with(|| compare_entries(a, b, COL_NAME, true, None));
+                if asc { o } else { o.reverse() }
+            });
+        } else if col == COL_TYPE {
             self.all_entries.sort_by(|a, b| compare_entries(a, b, col, asc, Some(&icon_cache::type_name)));
         } else {
             self.all_entries.sort_by(|a, b| compare_entries(a, b, col, asc, None));
         }
 
         self.view.clear();
+        // 中身の検索モードでは、普通のフォルダーを入力中の文字で絞り込まない
+        let filter = if self.grep_mode && self.search.is_none() { String::new() } else { filter };
         if filter.trim().is_empty() {
             self.view.extend(0..self.all_entries.len());
         } else {
@@ -562,7 +766,7 @@ impl FilePane {
             if !keys.is_empty() {
                 let key_set: HashSet<String> = keys.iter().map(|k| k.to_lowercase()).collect();
                 for (vi, &ei) in self.view.iter().enumerate() {
-                    if key_set.contains(&self.all_entries[ei].selection_key().to_lowercase()) {
+                    if key_set.contains(&self.key_of(&self.all_entries[ei]).to_lowercase()) {
                         let mask = if first_sel.is_none() { LVIS_SELECTED.0 | LVIS_FOCUSED.0 } else { LVIS_SELECTED.0 };
                         self.set_item_state(vi as i32, mask, mask);
                         if first_sel.is_none() {
@@ -594,6 +798,8 @@ impl FilePane {
         let sel = self.selected_entries();
         let mut text = if let Some(fs) = &self.folder_size_status {
             fs.clone()
+        } else if let Some(s) = self.search.as_ref().filter(|_| sel.is_empty()) {
+            s.status_text(total)
         } else if sel.is_empty() {
             format!("{} 個の項目", with_commas(total as u64))
         } else {
@@ -632,6 +838,10 @@ impl FilePane {
                         format_column_size(entry.size)
                     }
                 }
+                COL_LOCATION => match &self.search {
+                    Some(s) => relative_location(&s.root, &entry.parent_path),
+                    None => String::new(),
+                },
                 _ => String::new(),
             };
             self.disp_buf = to_wide(&text);

@@ -93,49 +93,91 @@ pub fn resolve_shortcut(lnk_path: &str) -> Option<String> {
     }
 }
 
-pub fn copy(owner: HWND, sources: &[String], dest_dir: &str) -> bool {
+/// バックグラウンドで実行できるファイル操作の内容。
+#[derive(Clone, Debug)]
+pub struct PlannedOp {
+    pub func: u32,
+    pub sources: Vec<String>,
+    pub dest: Option<String>,
+    pub flags: u32,
+}
+
+/// 実行結果（UI スレッドで `finish` に渡して元に戻す履歴とエラー表示を行う）。
+pub struct OpOutcome {
+    pub func: u32,
+    pub flags: u32,
+    pub ok: bool,
+    pub completed: Vec<OpResult>,
+    pub err: Option<String>,
+    pub collision: bool,
+}
+
+pub fn plan_copy(sources: &[String], dest_dir: &str) -> Option<PlannedOp> {
     if sources.is_empty() {
-        return false;
+        return None;
     }
     let same_dir = sources.iter().all(|s| parent_dir(s).map(|p| path_equals(&p, dest_dir)).unwrap_or(false));
     let mut flags = FOF_ALLOWUNDO.0 as u32;
     if same_dir {
         flags |= FOF_RENAMEONCOLLISION.0 as u32;
     }
-    run_and_record(owner, FO_COPY, sources, Some(dest_dir), flags)
+    Some(PlannedOp { func: FO_COPY, sources: sources.to_vec(), dest: Some(dest_dir.to_string()), flags })
 }
 
-pub fn move_items(owner: HWND, sources: &[String], dest_dir: &str) -> bool {
+pub fn plan_move(sources: &[String], dest_dir: &str) -> Option<PlannedOp> {
     let list: Vec<String> = sources
         .iter()
         .filter(|s| !parent_dir(s).map(|p| path_equals(&p, dest_dir)).unwrap_or(false))
         .cloned()
         .collect();
     if list.is_empty() {
-        return false;
+        return None;
     }
-    run_and_record(owner, FO_MOVE, &list, Some(dest_dir), FOF_ALLOWUNDO.0 as u32)
+    Some(PlannedOp { func: FO_MOVE, sources: list, dest: Some(dest_dir.to_string()), flags: FOF_ALLOWUNDO.0 as u32 })
 }
 
-pub fn delete_items(owner: HWND, paths: &[String], permanent: bool) -> bool {
+pub fn plan_delete(paths: &[String], permanent: bool) -> Option<PlannedOp> {
     if paths.is_empty() {
-        return false;
+        return None;
     }
     let flags = if permanent {
         FOF_WANTNUKEWARNING.0 as u32
     } else {
         (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_WANTNUKEWARNING.0) as u32 | FOFX_RECYCLEONDELETE.0
     };
-    run_and_record(owner, FO_DELETE, paths, None, flags)
+    Some(PlannedOp { func: FO_DELETE, sources: paths.to_vec(), dest: None, flags })
+}
+
+pub fn copy(owner: HWND, sources: &[String], dest_dir: &str) -> bool {
+    plan_copy(sources, dest_dir).map(|op| run_sync(owner, &op)).unwrap_or(false)
+}
+
+pub fn move_items(owner: HWND, sources: &[String], dest_dir: &str) -> bool {
+    plan_move(sources, dest_dir).map(|op| run_sync(owner, &op)).unwrap_or(false)
+}
+
+pub fn delete_items(owner: HWND, paths: &[String], permanent: bool) -> bool {
+    plan_delete(paths, permanent).map(|op| run_sync(owner, &op)).unwrap_or(false)
 }
 
 pub fn rename_item(owner: HWND, path: &str, new_name: &str) -> bool {
     let dir = parent_dir(path).unwrap_or_default();
     let dest = combine_path(&dir, new_name);
-    run_and_record(owner, FO_RENAME, &[path.to_string()], Some(&dest), FOF_ALLOWUNDO.0 as u32)
+    let op = PlannedOp { func: FO_RENAME, sources: vec![path.to_string()], dest: Some(dest), flags: FOF_ALLOWUNDO.0 as u32 };
+    run_sync(owner, &op)
 }
 
-fn run_and_record(owner: HWND, func: u32, sources: &[String], dest: Option<&str>, flags: u32) -> bool {
+fn run_sync(owner: HWND, op: &PlannedOp) -> bool {
+    let out = execute(owner, op);
+    finish(owner, &out)
+}
+
+/// 実際のファイル操作を行う（どのスレッドからでも可。COM 初期化済みであること）。
+pub fn execute(owner: HWND, op: &PlannedOp) -> OpOutcome {
+    let func = op.func;
+    let flags = op.flags;
+    let sources = &op.sources;
+    let dest = op.dest.as_deref();
     let collision = if func == FO_RENAME {
         dest.map(|to| !path_equals(&sources[0], to) && Path::new(to).exists()).unwrap_or(false)
     } else if let Some(to) = dest {
@@ -144,18 +186,22 @@ fn run_and_record(owner: HWND, func: u32, sources: &[String], dest: Option<&str>
     } else {
         false
     };
-
     let (ok, completed, err) = run_shell_file_op(owner, func, sources, dest, flags);
-    if func == FO_DELETE && (flags & FOF_ALLOWUNDO.0 as u32) == 0 && !completed.is_empty() {
+    OpOutcome { func, flags, ok, completed, err, collision }
+}
+
+/// 元に戻す履歴の記録とエラー表示（UI スレッドで呼ぶ）。
+pub fn finish(owner: HWND, out: &OpOutcome) -> bool {
+    if out.func == FO_DELETE && (out.flags & FOF_ALLOWUNDO.0 as u32) == 0 && !out.completed.is_empty() {
         undo_history::barrier("完全削除");
     } else {
-        undo_history::record(func, &completed, collision);
+        undo_history::record(out.func, &out.completed, out.collision);
     }
-    if let Some(msg) = err {
+    if let Some(msg) = &out.err {
         log_error(&format!("FileOps: {}", msg));
         msg_box(owner, &format!("ファイル操作に失敗しました。\n{}", msg), "MyFiler", MB_OK | MB_ICONWARNING);
     }
-    ok
+    out.ok
 }
 
 fn item_display_name(item: Option<&IShellItem>, sigdn: windows::Win32::UI::Shell::SIGDN) -> Option<String> {

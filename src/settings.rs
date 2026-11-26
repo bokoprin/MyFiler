@@ -90,6 +90,12 @@ pub struct Settings {
     pub neovim_path: String,
     #[serde(default)]
     pub favorites: Vec<String>,
+    #[serde(default)]
+    pub search_case_sensitive: bool,
+    #[serde(default)]
+    pub search_regex: bool,
+    #[serde(default)]
+    pub search_grep: bool,
 }
 
 impl Default for Settings {
@@ -120,6 +126,9 @@ impl Default for Settings {
             everything_path: String::new(),
             neovim_path: String::new(),
             favorites: Vec::new(),
+            search_case_sensitive: false,
+            search_regex: false,
+            search_grep: false,
         }
     }
 }

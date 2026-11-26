@@ -76,7 +76,7 @@ pub const ALL_SHORTCUTS: &[ShortcutDef] = &[
     ShortcutDef { id: "UpList", name: "上のフォルダー（一覧上）", default_key: VK_BACK, list_only: true, alternatives: &[] },
     ShortcutDef { id: "Refresh", name: "最新の情報に更新", default_key: VK_F5, list_only: false, alternatives: &[] },
     ShortcutDef { id: "Address", name: "アドレスバーへ", default_key: MOD_CONTROL | 'L' as i32, list_only: false, alternatives: &[MOD_ALT | 'D' as i32, VK_F4] },
-    ShortcutDef { id: "Filter", name: "絞り込み欄へ", default_key: MOD_CONTROL | 'F' as i32, list_only: false, alternatives: &[] },
+    ShortcutDef { id: "Filter", name: "検索・絞り込み", default_key: MOD_CONTROL | 'F' as i32, list_only: false, alternatives: &[] },
     ShortcutDef { id: "Rename", name: "名前の変更", default_key: VK_F2, list_only: true, alternatives: &[] },
     ShortcutDef { id: "Delete", name: "ごみ箱へ削除", default_key: VK_DELETE, list_only: true, alternatives: &[] },
     ShortcutDef { id: "DeletePermanently", name: "完全に削除", default_key: MOD_SHIFT | VK_DELETE, list_only: true, alternatives: &[] },

@@ -108,11 +108,18 @@ impl PaneGroup {
         }
     }
 
+    fn title_of(t: &TabSession) -> String {
+        match &t.search {
+            Some(s) => s.tab_title(),
+            None => Self::format_tab_title(&t.path),
+        }
+    }
+
     pub fn sync_tab_headers(&self) {
         unsafe {
             SendMessageW(self.tabs_hwnd, TCM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
             for (i, t) in self.tabs.iter().enumerate() {
-                let mut w = to_wide(&Self::format_tab_title(&t.path));
+                let mut w = to_wide(&Self::title_of(t));
                 let item = TCITEMW {
                     mask: TCIF_TEXT,
                     pszText: windows::core::PWSTR(w.as_mut_ptr()),
@@ -129,7 +136,8 @@ impl PaneGroup {
     pub fn update_current_tab_title(&mut self) {
         if let Some(tab) = self.tabs.get_mut(self.selected) {
             tab.path = self.pane.current_path.clone();
-            let mut w = to_wide(&Self::format_tab_title(&tab.path));
+            tab.search = self.pane.search.clone();
+            let mut w = to_wide(&Self::title_of(tab));
             let item = TCITEMW {
                 mask: TCIF_TEXT,
                 pszText: windows::core::PWSTR(w.as_mut_ptr()),

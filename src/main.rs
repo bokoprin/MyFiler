@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 #![allow(dead_code)]
 
+mod breadcrumb;
 mod computer;
 mod dialogs;
 mod dir_reader;
@@ -12,10 +13,12 @@ mod file_ops;
 mod file_pane;
 mod folder_tree;
 mod format;
+mod libarchive;
 mod icon_cache;
 mod main_window;
 mod overlay_service;
 mod pane_group;
+mod search;
 mod settings;
 mod shell_menu;
 mod shell_worker;
