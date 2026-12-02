@@ -193,7 +193,16 @@ fn get_icon(key: &str, query: &str, attr: u32, use_attr: bool) -> i32 {
     drop(s);
 
     let ok = shell_worker::post(move || {
-        let hicon = load_hicon(&query_owned, attr, use_attr, size);
+        // 起動直後などは SHGetFileInfo が一時的に失敗することがある。失敗はキャッシュされて
+        // その種類のアイコンがずっと出なくなるため、少し待って何度かやり直す。
+        let mut hicon = load_hicon(&query_owned, attr, use_attr, size);
+        for wait_ms in [50u64, 150, 300] {
+            if !hicon.is_invalid() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+            hicon = load_hicon(&query_owned, attr, use_attr, size);
+        }
         if let Ok(mut q) = ready_queue().lock() {
             q.push(PendingIconResult {
                 generation: cur_gen,

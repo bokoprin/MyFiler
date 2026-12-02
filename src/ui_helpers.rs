@@ -9,7 +9,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl, RegisterDragDrop,
-    RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE,
+    RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
@@ -322,7 +322,8 @@ pub fn start_file_drag(paths: &[String]) {
             if let Ok(data_obj) = SHCreateDataObject::<_, IDataObject>(Some(parent_pidl as *const _), Some(&children), None) {
                 let source: IDropSource = SimpleDropSource.into();
                 let mut effect = DROPEFFECT_NONE;
-                let _ = DoDragDrop(&data_obj, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE, &mut effect);
+                // ランチャー（CLaunch 等）はショートカット登録として LINK で受け取るため LINK も許可する
+                let _ = DoDragDrop(&data_obj, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &mut effect);
             }
             windows::Win32::System::Com::CoTaskMemFree(Some(parent_pidl as *const _));
         }
