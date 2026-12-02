@@ -1308,6 +1308,9 @@ impl AppWindow {
                 if idx == 1 && self.settings.dual_pane && self.groups[1].tabs.len() <= 1 {
                     // 右（下）の最後のタブなら、2画面表示の切り替えと同じく1画面にする
                     self.toggle_dual_pane();
+                } else if self.groups[idx].tabs.len() <= 1 {
+                    // 閉じるタブが最後の1つなら、メニューの「終了」と同じくウィンドウを閉じる
+                    unsafe { let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)); }
                 } else if self.groups[idx].close_tab(sel) {
                     let cur = self.groups[idx].selected;
                     self.switch_tab(idx, cur);
