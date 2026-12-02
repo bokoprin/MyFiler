@@ -77,6 +77,25 @@ fn ready_queue() -> &'static Mutex<Vec<PendingIconResult>> {
     READY_ICONS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// システムイメージリストを起動時に一度だけ準備する（shell32 の FileIconInit、序数 660）。
+/// 準備前に複数スレッドから SHGetFileInfo を呼ぶと、起動直後に一時的に失敗することがあるため、
+/// ほかのスレッドがアイコンを取りに行く前にメインスレッドで済ませておく。
+pub fn init_system_icons() {
+    use windows::core::PCSTR;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    unsafe {
+        let Ok(h) = LoadLibraryExW(windows::core::w!("shell32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
+            return;
+        };
+        let Some(f) = GetProcAddress(h, PCSTR(660usize as *const u8)) else {
+            return;
+        };
+        let file_icon_init: unsafe extern "system" fn(windows::Win32::Foundation::BOOL) -> windows::Win32::Foundation::BOOL =
+            std::mem::transmute(f);
+        let _ = file_icon_init(true.into());
+    }
+}
+
 pub fn set_notify_hwnd(hwnd: HWND) {
     if let Ok(mut s) = state().lock() {
         s.notify_hwnd = hwnd.0 as isize;

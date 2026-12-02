@@ -73,6 +73,7 @@ fn parse_args() -> (Option<String>, Option<RECT>) {
 
 fn main() {
     let (start_path, bounds) = parse_args();
+    icon_cache::init_system_icons();
 
     // 設定読み込みと初期フォルダー・ドライブ一覧の先読みを UI 初期化と並行して即開始
     let sp_clone = start_path.clone();
