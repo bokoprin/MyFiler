@@ -31,6 +31,7 @@ fn default_tree_width() -> i32 { 220 }
 fn default_pane_ratio() -> f64 { 0.5 }
 fn default_zoom_percent() -> i32 { 100 }
 fn default_zoom_step() -> i32 { 10 }
+fn default_active_tab_color() -> u32 { 0x00D6F9FF } // COLORREF for #FFF9D6
 
 /// C# 版 %APPDATA%\MyFiler\settings.json と 100% 互換の設定構造体。
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -82,6 +83,8 @@ pub struct Settings {
     pub content_zoom_percent: i32,
     #[serde(default = "default_zoom_percent")]
     pub menu_zoom_percent: i32,
+    #[serde(default = "default_active_tab_color")]
+    pub active_tab_color: u32,
     #[serde(default = "default_zoom_step")]
     pub zoom_step: i32,
     #[serde(default)]
@@ -122,6 +125,7 @@ impl Default for Settings {
             shortcut_version: 2,
             content_zoom_percent: 100,
             menu_zoom_percent: 100,
+            active_tab_color: default_active_tab_color(),
             zoom_step: 10,
             everything_path: String::new(),
             neovim_path: String::new(),
@@ -260,12 +264,30 @@ impl Settings {
         }
         self.content_zoom_percent = self.content_zoom_percent.clamp(50, 300);
         self.menu_zoom_percent = self.menu_zoom_percent.clamp(50, 300);
+        if self.active_tab_color > 0x00FFFFFF {
+            self.active_tab_color = default_active_tab_color();
+        }
         if !ZOOM_STEPS.contains(&self.zoom_step) {
             self.zoom_step = 10;
         }
     }
 
     pub fn save(&mut self, save_shortcuts: bool, save_column_widths: bool, save_zoom: bool) {
+        self.save_with_tab_color(save_shortcuts, save_column_widths, save_zoom, false);
+    }
+
+    pub fn set_active_tab_color(&mut self, color: u32) {
+        self.active_tab_color = color;
+        self.save_with_tab_color(false, false, false, true);
+    }
+
+    fn save_with_tab_color(
+        &mut self,
+        save_shortcuts: bool,
+        save_column_widths: bool,
+        save_zoom: bool,
+        save_tab_color: bool,
+    ) {
         self.shortcut_version = 2;
         let path = Self::file_path();
         let mut to_save = self.clone();
@@ -283,6 +305,9 @@ impl Settings {
             }
             if !save_column_widths {
                 to_save.list_column_widths = latest.list_column_widths;
+            }
+            if !save_tab_color {
+                to_save.active_tab_color = latest.active_tab_color;
             }
         }
         let dir = settings_dir();

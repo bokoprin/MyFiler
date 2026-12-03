@@ -1,6 +1,11 @@
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{HFONT, ScreenToClient};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateSolidBrush, DeleteObject,
+    DrawFocusRect, DrawTextW, FillRect, GetSysColor,
+    HFONT, RestoreDC, SaveDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -40,7 +45,8 @@ impl PaneGroup {
                 WINDOW_EX_STYLE(0),
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
-                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WINDOW_STYLE(TCS_TABS | TCS_SINGLELINE),
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS
+                    | WINDOW_STYLE(TCS_TABS | TCS_SINGLELINE | TCS_OWNERDRAWFIXED),
                 0, 0, 100, 26,
                 parent,
                 HMENU((ID_TABS_BASE + index as isize) as *mut _),
@@ -60,6 +66,56 @@ impl PaneGroup {
             pane,
             visible: true,
             dragging_tab: None,
+        }
+    }
+
+    pub fn draw_tab(item: &DRAWITEMSTRUCT, active_color: Option<u32>) {
+        let hwnd = item.hwndItem;
+        let mut title = [0u16; 64];
+        let mut tab = TCITEMW {
+            mask: TCIF_TEXT,
+            pszText: PWSTR(title.as_mut_ptr()),
+            cchTextMax: title.len() as i32,
+            ..Default::default()
+        };
+        unsafe {
+            if SendMessageW(hwnd, TCM_GETITEMW, WPARAM(item.itemID as usize), LPARAM(&mut tab as *mut _ as isize)).0 == 0 {
+                return;
+            }
+            let dc = item.hDC;
+            let saved = SaveDC(dc);
+            if saved == 0 {
+                return;
+            }
+            let selected = SendMessageW(hwnd, TCM_GETCURSEL, WPARAM(0), LPARAM(0)).0 == item.itemID as isize;
+            let (background, text_color) = if let Some(background) = active_color.filter(|_| selected) {
+                (background, contrasting_text_color(background))
+            } else if selected {
+                (GetSysColor(COLOR_WINDOW), COLORREF(GetSysColor(COLOR_WINDOWTEXT)))
+            } else {
+                (GetSysColor(COLOR_BTNFACE), COLORREF(GetSysColor(COLOR_BTNTEXT)))
+            };
+            let brush = CreateSolidBrush(COLORREF(background));
+            FillRect(dc, &item.rcItem, brush);
+            let _ = DeleteObject(brush);
+            let font = SendMessageW(hwnd, WM_GETFONT, WPARAM(0), LPARAM(0)).0;
+            if font != 0 {
+                SelectObject(dc, HFONT(font as *mut _));
+            }
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, text_color);
+            let mut bounds = item.rcItem;
+            let len = title.iter().position(|&c| c == 0).unwrap_or(title.len());
+            DrawTextW(
+                dc,
+                &mut title[..len],
+                &mut bounds,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            if item.itemState.0 & (ODS_FOCUS.0 | ODS_NOFOCUSRECT.0) == ODS_FOCUS.0 {
+                let _ = DrawFocusRect(dc, &item.rcItem);
+            }
+            let _ = RestoreDC(dc, saved);
         }
     }
 
@@ -289,4 +345,13 @@ impl PaneGroup {
             })
             .collect()
     }
+}
+
+fn contrasting_text_color(background: u32) -> COLORREF {
+    let linear = |shift: u32| {
+        let srgb = ((background >> shift) & 0xff) as f64 / 255.0;
+        if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
+    };
+    let luminance = 0.2126 * linear(0) + 0.7152 * linear(8) + 0.0722 * linear(16);
+    if luminance >= 0.179 { COLORREF(0) } else { COLORREF(0x00FFFFFF) }
 }

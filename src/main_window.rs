@@ -81,6 +81,7 @@ const CMD_ADD_FAVORITE: u32 = 4301;
 const CMD_FAV_BASE: u32 = 4400;
 
 const CMD_SHORTCUTS: u32 = 4501;
+const CMD_ACTIVE_TAB_COLOR: u32 = 4502;
 const CMD_HELP: u32 = 4601;
 
 const ZOOM_PRESETS: [i32; 6] = [100, 125, 150, 200, 250, 300];
@@ -441,6 +442,7 @@ fn build_menu_bar(settings: &Settings) -> (HMENU, HMENU, HMENU, HMENU, HMENU, HM
 
         // オプション / ヘルプ
         add(opt, CMD_SHORTCUTS, "ショートカットキーの設定(&K)");
+        add(opt, CMD_ACTIVE_TAB_COLOR, "アクティブなタブの色(&C)…");
         add_sc(help, CMD_HELP, "キー操作一覧(&K)", "Help");
 
         let append_top = |sub: HMENU, label: &str| {
@@ -601,6 +603,9 @@ impl AppWindow {
         self.groups[1].pane.set_active(idx == 1);
         self.update_title();
         if changed {
+            for group in &self.groups {
+                unsafe { let _ = InvalidateRect(group.tabs_hwnd, None, false); }
+            }
             self.sync_tree();
         }
     }
@@ -1015,6 +1020,7 @@ impl AppWindow {
         self.groups[group_idx].selected = new_tab;
         unsafe {
             SendMessageW(self.groups[group_idx].tabs_hwnd, TCM_SETCURSEL, WPARAM(new_tab), LPARAM(0));
+            let _ = InvalidateRect(self.groups[group_idx].tabs_hwnd, None, false);
         }
         self.show_selected_tab(group_idx);
         if group_idx == self.active_group {
@@ -1535,15 +1541,20 @@ impl AppWindow {
     }
 
     fn copy_paths(&self, idx: usize) {
-        let sel = self.groups[idx].pane.selected_entries();
+        let pane = &self.groups[idx].pane;
+        let sel = pane.selected_entries();
         let text = if sel.is_empty() {
-            self.groups[idx].pane.current_path.clone()
+            if pane.current_path.is_empty() {
+                return;
+            }
+            format!("\"{}\"", pane.current_path)
         } else {
-            sel.into_iter().map(|e| e.full_path()).collect::<Vec<_>>().join("\r\n")
+            sel.into_iter()
+                .map(|e| format!("\"{}\"", e.full_path()))
+                .collect::<Vec<_>>()
+                .join("\r\n")
         };
-        if !text.is_empty() {
-            file_ops::set_clipboard_text(self.hwnd, &text);
-        }
+        file_ops::set_clipboard_text(self.hwnd, &text);
     }
 
     fn show_selected_properties(&self, idx: usize) {
@@ -2384,6 +2395,14 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         }
         WM_DRAWITEM => {
             let dis = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+            if dis.CtlType == ODT_TAB {
+                let active_color = with_app(|a| {
+                    (dis.hwndItem == a.groups[a.active_group].tabs_hwnd)
+                        .then_some(a.settings.active_tab_color)
+                }).flatten();
+                PaneGroup::draw_tab(dis, active_color);
+                return LRESULT(1);
+            }
             with_app(|a| {
                 let is_active = (dis.hwndItem == a.groups[0].pane.active_bar && a.groups[0].pane.active)
                     || (dis.hwndItem == a.groups[1].pane.active_bar && a.groups[1].pane.active);
@@ -2489,6 +2508,18 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as u32;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if id == CMD_ACTIVE_TAB_COLOR {
+                if let Some(current) = with_app(|a| a.settings.active_tab_color)
+                    && let Some(color) = dialogs::choose_tab_color(hwnd, current)
+                {
+                    with_app(|a| {
+                        a.settings.set_active_tab_color(color);
+                        let tabs = a.groups[a.active_group].tabs_hwnd;
+                        unsafe { let _ = InvalidateRect(tabs, None, false); }
+                    });
+                }
+                return LRESULT(0);
+            }
             with_app(|a| {
                 // ペイン内ボタン・テキスト変更
                 for g in 0..2 {

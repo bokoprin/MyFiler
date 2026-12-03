@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, HFONT};
 const EM_SETSEL: u32 = 0x00B1;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW};
+use windows::Win32::UI::Controls::Dialogs::{
+    ChooseColorW, GetOpenFileNameW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
+    OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::file_ops::msg_box;
@@ -13,6 +16,19 @@ use crate::settings::Settings;
 use crate::shortcuts::{self, ALL_SHORTCUTS, KEY_NONE, MOD_ALT, MOD_CONTROL, MOD_SHIFT, WHEEL_DOWN, WHEEL_UP};
 use crate::ui_helpers::{create_ui_font, delete_font, get_window_text, scale_dpi, set_font, set_window_text, window_dpi};
 use crate::winutil::{from_wide_slice, to_wide};
+
+pub fn choose_tab_color(owner: HWND, current: u32) -> Option<u32> {
+    let mut custom_colors = [COLORREF(0x00FFFFFF); 16];
+    let mut options = CHOOSECOLORW {
+        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: owner,
+        rgbResult: COLORREF(current),
+        lpCustColors: custom_colors.as_mut_ptr(),
+        Flags: CC_FULLOPEN | CC_RGBINIT,
+        ..Default::default()
+    };
+    unsafe { ChooseColorW(&mut options) }.as_bool().then_some(options.rgbResult.0)
+}
 
 // ================= 名前入力ダイアログ =================
 
