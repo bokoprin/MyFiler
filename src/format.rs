@@ -1,16 +1,32 @@
 /// 画面に出す数値・日時の書式（ステータス欄・空き容量・サイズ列で共通）。
 
-pub fn with_commas(n: u64) -> String {
-    let s = n.to_string();
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len + len / 3);
-    for (i, &b) in bytes.iter().enumerate() {
+#[inline]
+pub fn write_with_commas(out: &mut String, n: u64) {
+    let mut tmp = [0u8; 20];
+    let mut pos = tmp.len();
+    let mut v = n;
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    while v > 0 {
+        pos -= 1;
+        tmp[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    let digits = &tmp[pos..];
+    let len = digits.len();
+    for (i, &b) in digits.iter().enumerate() {
         if i > 0 && (len - i) % 3 == 0 {
             out.push(',');
         }
         out.push(b as char);
     }
+}
+
+pub fn with_commas(n: u64) -> String {
+    let mut out = String::with_capacity(26);
+    write_with_commas(&mut out, n);
     out
 }
 
@@ -26,7 +42,6 @@ pub fn format_size(size: u64) -> String {
     if u == 0 {
         format!("{} バイト", with_commas(size))
     } else {
-        // 小数点以下最大2桁・末尾の0は削る（C# の "0.##" と同じ）
         let rounded = (v * 100.0).round() / 100.0;
         let s = format!("{:.2}", rounded);
         let trimmed = s.trim_end_matches('0').trim_end_matches('.');
@@ -34,17 +49,39 @@ pub fn format_size(size: u64) -> String {
     }
 }
 
-/// 一覧の「サイズ」列の書式（エクスプローラーと同じ KB 単位・切り上げ）。
-pub fn format_column_size(size: u64) -> String {
-    format!("{} KB", with_commas(size.saturating_add(1023) / 1024))
+/// 一覧の「サイズ」列の書式を既存バッファへ直接書く（ヒープ確保ゼロ）。
+#[inline]
+pub fn write_column_size(out: &mut String, size: u64) {
+    write_with_commas(out, size.saturating_add(1023) / 1024);
+    out.push_str(" KB");
 }
 
-/// 100ns 単位のローカル日時（または 0 = 表示なし）を "YYYY/MM/DD HH:MM" に整形する。
-pub fn format_datetime(year: u16, month: u16, day: u16, hour: u16, minute: u16) -> String {
+/// 日時を既存バッファへ直接書く（core::fmt 不使用・完全ゼロオーバーヘッド）。
+#[inline]
+pub fn write_datetime(out: &mut String, year: u16, month: u16, day: u16, hour: u16, minute: u16) {
     if year == 0 {
-        return String::new();
+        return;
     }
-    format!("{:04}/{:02}/{:02} {:02}:{:02}", year, month, day, hour, minute)
+    let buf = [
+        b'0' + ((year / 1000) % 10) as u8,
+        b'0' + ((year / 100) % 10) as u8,
+        b'0' + ((year / 10) % 10) as u8,
+        b'0' + (year % 10) as u8,
+        b'/',
+        b'0' + ((month / 10) % 10) as u8,
+        b'0' + (month % 10) as u8,
+        b'/',
+        b'0' + ((day / 10) % 10) as u8,
+        b'0' + (day % 10) as u8,
+        b' ',
+        b'0' + ((hour / 10) % 10) as u8,
+        b'0' + (hour % 10) as u8,
+        b':',
+        b'0' + ((minute / 10) % 10) as u8,
+        b'0' + (minute % 10) as u8,
+    ];
+    // 全バイト ASCII なので UTF-8 として常に有効
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf) });
 }
 
 #[cfg(test)]
@@ -52,13 +89,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn size_formatting() {
+    fn size_and_datetime_formatting() {
         assert_eq!(format_size(0), "0 バイト");
         assert_eq!(format_size(1023), "1,023 バイト");
         assert_eq!(format_size(1024), "1 KB");
         assert_eq!(format_size(1536), "1.5 KB");
-        assert_eq!(format_column_size(0), "0 KB");
-        assert_eq!(format_column_size(1), "1 KB");
-        assert_eq!(format_column_size(1025), "2 KB");
+        let mut buf = String::new();
+        write_column_size(&mut buf, 0);
+        assert_eq!(buf, "0 KB");
+        buf.clear();
+        write_column_size(&mut buf, 1025);
+        assert_eq!(buf, "2 KB");
+        buf.clear();
+        write_datetime(&mut buf, 2026, 12, 8, 9, 5);
+        assert_eq!(buf, "2026/12/08 09:05");
     }
 }

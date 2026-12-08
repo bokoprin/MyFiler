@@ -9,8 +9,13 @@ use windows::Win32::Storage::FileSystem::{
     FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
 };
 use crate::computer::{self, is_computer_path, COMPUTER_NAME, COMPUTER_PATH};
-use crate::entry::{FileEntry, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN};
-use crate::winutil::{combine_path, desktop_dir, filetime_to_u64, from_wide_slice, path_equals, tick_ms, to_wide, trim_end_sep};
+use crate::entry::{FileEntry, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, NO_FOLDER_SIZE};
+use crate::winutil::{combine_path, contains_ascii_ci, desktop_dir, filetime_to_u64, from_wide_slice, path_equals, tick_ms, to_wide, trim_end_sep};
+
+#[inline]
+fn is_dot_or_dotdot_u16(c: &[u16]) -> bool {
+    c[0] == b'.' as u16 && (c[1] == 0 || (c[1] == b'.' as u16 && c[2] == 0))
+}
 
 /// 高速ディレクトリ列挙（FindFirstFileExW + FindExInfoBasic + FIND_FIRST_EX_LARGE_FETCH）。
 pub fn read_directory(path: &str, show_hidden: bool, cancel: &AtomicBool) -> Result<Vec<FileEntry>, String> {
@@ -28,18 +33,16 @@ pub fn read_directory(path: &str, show_hidden: bool, cancel: &AtomicBool) -> Res
             out.push(FileEntry {
                 name: d.name,
                 parent_path: Arc::clone(&parent),
-                location_path: Some(d.root),
-                is_dir: true,
-                size: 0,
-                computed_folder_size: None,
-                modified_ft: 0,
+                location_path: Some(d.root.into_boxed_str()),
                 zip_inner: None,
+                is_dir: true,
+                size: NO_FOLDER_SIZE,
+                modified_ft: 0,
             });
         }
         return Ok(out);
     }
 
-    // ジャンクションやシンボリックリンク経由で開いた場合も元のパスを維持する
     let full = trim_end_sep(path).to_string();
     let pattern = combine_path(&full, "*");
     let wpat = to_wide(&pattern);
@@ -74,27 +77,24 @@ pub fn read_directory(path: &str, show_hidden: bool, cancel: &AtomicBool) -> Res
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
-        let name = from_wide_slice(&data.cFileName);
-        if name != "." && name != ".." {
-            let attr = data.dwFileAttributes;
-            if show_hidden || (attr & FILE_ATTRIBUTE_HIDDEN) == 0 {
-                let is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                let size = if is_dir {
-                    0
-                } else {
-                    ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
-                };
-                result.push(FileEntry {
-                    name,
-                    parent_path: Arc::clone(&parent),
-                    location_path: None,
-                    is_dir,
-                    size,
-                    computed_folder_size: None,
-                    modified_ft: filetime_to_u64(data.ftLastWriteTime),
-                    zip_inner: None,
-                });
-            }
+        let attr = data.dwFileAttributes;
+        if (show_hidden || (attr & FILE_ATTRIBUTE_HIDDEN) == 0) && !is_dot_or_dotdot_u16(&data.cFileName) {
+            let name = from_wide_slice(&data.cFileName);
+            let is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            let size = if is_dir {
+                0
+            } else {
+                ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
+            };
+            result.push(FileEntry {
+                name,
+                parent_path: Arc::clone(&parent),
+                location_path: None,
+                zip_inner: None,
+                is_dir,
+                size,
+                modified_ft: filetime_to_u64(data.ftLastWriteTime),
+            });
         }
         let next = unsafe { FindNextFileW(handle, &mut data) };
         if next.is_err() {
@@ -110,47 +110,134 @@ pub fn read_directory(path: &str, show_hidden: bool, cancel: &AtomicBool) -> Res
         result.push(FileEntry {
             name: COMPUTER_NAME.to_string(),
             parent_path: Arc::clone(&parent),
-            location_path: Some(COMPUTER_PATH.to_string()),
-            is_dir: false,
-            size: 0,
-            computed_folder_size: None,
-            modified_ft: 0,
+            location_path: Some(COMPUTER_PATH.into()),
             zip_inner: None,
+            is_dir: false,
+            size: NO_FOLDER_SIZE,
+            modified_ft: 0,
         });
     }
     Ok(result)
 }
 
-/// 絞り込みマッチャー：スペース区切りで AND、* / ? を含む語はワイルドカード、それ以外は部分一致（大文字小文字区別なし）。
-pub fn matches_filter(name: &str, filter: &str) -> bool {
-    let trimmed = filter.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let name_lower = if name.is_ascii() {
-        name.to_ascii_lowercase()
-    } else {
-        name.to_lowercase()
-    };
-    for term in trimmed.split_whitespace() {
-        let t = if term.is_ascii() {
-            term.to_ascii_lowercase()
-        } else {
-            term.to_lowercase()
-        };
-        if t.contains('*') || t.contains('?') {
-            if !wildcard_match(&t, &name_lower) {
-                return false;
+enum FilterTerm {
+    AsciiSubstr(Vec<u8>),
+    UnicodeSubstr(String),
+    AsciiWildcard(Vec<u8>),
+    UnicodeWildcard(Vec<char>),
+}
+
+/// 事前コンパイル済み絞り込みフィルタ（大量エントリに対してゼロアロケーションで高速判定）。
+pub struct CompiledFilter {
+    terms: Vec<FilterTerm>,
+}
+
+impl CompiledFilter {
+    pub fn new(filter: &str) -> Self {
+        let mut terms = Vec::new();
+        for raw in filter.split_whitespace() {
+            let has_wild = raw.contains('*') || raw.contains('?');
+            if raw.is_ascii() {
+                let lower: Vec<u8> = raw.bytes().map(|b| b.to_ascii_lowercase()).collect();
+                if has_wild {
+                    terms.push(FilterTerm::AsciiWildcard(lower));
+                } else {
+                    terms.push(FilterTerm::AsciiSubstr(lower));
+                }
+            } else {
+                let lower = raw.to_lowercase();
+                if has_wild {
+                    terms.push(FilterTerm::UnicodeWildcard(lower.chars().collect()));
+                } else {
+                    terms.push(FilterTerm::UnicodeSubstr(lower));
+                }
             }
-        } else if !name_lower.contains(&t) {
+        }
+        Self { terms }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty()
+    }
+
+    #[inline]
+    pub fn matches(&self, name: &str) -> bool {
+        if self.terms.is_empty() {
+            return true;
+        }
+        let mut lower_cache: Option<String> = None;
+        for term in &self.terms {
+            match term {
+                FilterTerm::AsciiSubstr(needle) => {
+                    if !contains_ascii_ci(name.as_bytes(), needle) {
+                        if name.is_ascii() {
+                            return false;
+                        }
+                        let lc = lower_cache.get_or_insert_with(|| name.to_lowercase());
+                        if !crate::winutil::contains_bytes(lc.as_bytes(), needle) {
+                            return false;
+                        }
+                    }
+                }
+                FilterTerm::AsciiWildcard(pat) => {
+                    if name.is_ascii() {
+                        if !wildcard_match_ascii_ci(pat, name.as_bytes()) {
+                            return false;
+                        }
+                    } else {
+                        let lc = lower_cache.get_or_insert_with(|| name.to_lowercase());
+                        let p: Vec<char> = pat.iter().map(|&b| b as char).collect();
+                        if !wildcard_match_chars(&p, lc) {
+                            return false;
+                        }
+                    }
+                }
+                FilterTerm::UnicodeSubstr(needle) => {
+                    let lc = lower_cache.get_or_insert_with(|| name.to_lowercase());
+                    if !lc.contains(needle.as_str()) {
+                        return false;
+                    }
+                }
+                FilterTerm::UnicodeWildcard(pat) => {
+                    let lc = lower_cache.get_or_insert_with(|| name.to_lowercase());
+                    if !wildcard_match_chars(pat, lc) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+#[inline]
+fn wildcard_match_ascii_ci(p: &[u8], t: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti].to_ascii_lowercase()) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
             return false;
         }
     }
-    true
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
-pub fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
+fn wildcard_match_chars(p: &[char], text: &str) -> bool {
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
@@ -174,6 +261,11 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+pub fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    wildcard_match_chars(&p, text)
 }
 
 // ---------- 起動時の先読み ----------
@@ -234,11 +326,13 @@ mod tests {
 
     #[test]
     fn filter_matching() {
-        assert!(matches_filter("report_2026.pdf", ""));
-        assert!(matches_filter("report_2026.pdf", "rep 2026"));
-        assert!(!matches_filter("report_2026.pdf", "rep 2025"));
-        assert!(matches_filter("report_2026.pdf", "*.pdf"));
-        assert!(!matches_filter("report_2026.txt", "*.pdf"));
-        assert!(matches_filter("abc.txt", "a?c.*"));
+        assert!(CompiledFilter::new("").matches("report_2026.pdf"));
+        assert!(CompiledFilter::new("rep 2026").matches("report_2026.pdf"));
+        assert!(!CompiledFilter::new("rep 2025").matches("report_2026.pdf"));
+        assert!(CompiledFilter::new("*.pdf").matches("report_2026.pdf"));
+        assert!(!CompiledFilter::new("*.pdf").matches("report_2026.txt"));
+        assert!(CompiledFilter::new("a?c.*").matches("abc.txt"));
+        assert!(CompiledFilter::new("会議 *.pdf").matches("2026_会議資料.PDF"));
+        assert!(CompiledFilter::new("K").matches("K.txt"));
     }
 }

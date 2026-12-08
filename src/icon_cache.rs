@@ -190,6 +190,18 @@ pub fn for_path(path: &str) -> i32 {
     get_icon(&key, path, 0, false)
 }
 
+#[inline]
+fn lower_ascii_stack<'a>(s: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
+    if s.len() <= buf.len() && s.is_ascii() {
+        for (i, b) in s.bytes().enumerate() {
+            buf[i] = b.to_ascii_lowercase();
+        }
+        Some(unsafe { std::str::from_utf8_unchecked(&buf[..s.len()]) })
+    } else {
+        None
+    }
+}
+
 pub fn for_entry(e: &FileEntry) -> i32 {
     if let Some(loc) = &e.location_path {
         return for_path(loc);
@@ -198,11 +210,18 @@ pub fn for_entry(e: &FileEntry) -> i32 {
         return folder_index();
     }
     let ext_raw = e.ext();
-    let ext = if ext_raw.is_ascii() {
-        ext_raw.to_ascii_lowercase()
-    } else {
-        ext_raw.to_lowercase()
-    };
+    let mut stack = [0u8; 32];
+    if let Some(ext) = lower_ascii_stack(ext_raw, &mut stack) {
+        // キャッシュヒット時はヒープ確保ゼロで即リターン
+        if let Ok(s) = state().lock() {
+            if let Some(&idx) = s.icon_map.get(ext) {
+                return idx;
+            }
+        }
+        let query = format!("x{}", ext);
+        return get_icon(ext, &query, 0x80, true);
+    }
+    let ext = ext_raw.to_lowercase();
     let query = format!("x{}", ext);
     get_icon(&ext, &query, 0x80, true)
 }
@@ -257,34 +276,42 @@ fn get_icon(key: &str, query: &str, attr: u32, use_attr: bool) -> i32 {
     -1
 }
 
-pub fn type_name(e: &FileEntry) -> String {
+/// 種類名を既存バッファへ直接書き込む（通常拡張子のキャッシュヒット時はヒープ確保ゼロ）。
+pub fn write_type_name(e: &FileEntry, out: &mut String) {
     if e.is_computer() {
-        return "システム フォルダー".to_string();
+        out.push_str("システム フォルダー");
+        return;
     }
     if e.location_path.is_some() {
-        return "ドライブ".to_string();
+        out.push_str("ドライブ");
+        return;
     }
     if e.is_dir {
-        return "ファイル フォルダー".to_string();
+        out.push_str("ファイル フォルダー");
+        return;
     }
     let ext_raw = e.ext();
-    let ext = if ext_raw.is_ascii() {
-        ext_raw.to_ascii_lowercase()
+    let mut stack = [0u8; 32];
+    let owned_ext;
+    let ext: &str = if let Some(s) = lower_ascii_stack(ext_raw, &mut stack) {
+        s
     } else {
-        ext_raw.to_lowercase()
+        owned_ext = ext_raw.to_lowercase();
+        &owned_ext
     };
     if let Ok(tm) = type_map().lock() {
-        if let Some(cached) = tm.get(&ext) {
-            return cached.clone();
+        if let Some(cached) = tm.get(ext) {
+            out.push_str(cached);
+            return;
         }
     }
+    let ext_owned = ext.to_string();
     let (should_query, notify) = if let Ok(mut s) = state().lock() {
-        (s.pending_types.len() < 512 && s.pending_types.insert(ext.clone()), s.notify_hwnd)
+        (s.pending_types.len() < 512 && s.pending_types.insert(ext_owned.clone()), s.notify_hwnd)
     } else {
         (false, 0)
     };
     if should_query {
-        let ext_owned = ext.clone();
         let _ = shell_worker::post(move || {
             let name = read_type_sync(&ext_owned);
             if let Ok(mut tm) = type_map().lock() {
@@ -303,10 +330,24 @@ pub fn type_name(e: &FileEntry) -> String {
         });
     }
     if ext.len() > 1 {
-        format!("{} ファイル", ext[1..].to_uppercase())
+        let label = &ext[1..];
+        if label.is_ascii() {
+            for b in label.bytes() {
+                out.push(b.to_ascii_uppercase() as char);
+            }
+        } else {
+            out.push_str(&label.to_uppercase());
+        }
+        out.push_str(" ファイル");
     } else {
-        "ファイル".to_string()
+        out.push_str("ファイル");
     }
+}
+
+pub fn type_name(e: &FileEntry) -> String {
+    let mut s = String::with_capacity(24);
+    write_type_name(e, &mut s);
+    s
 }
 
 fn read_type_sync(ext: &str) -> String {

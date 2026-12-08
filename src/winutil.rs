@@ -11,7 +11,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Time::FileTimeToSystemTime;
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Profile, FOLDERID_RoamingAppData,
-    KF_FLAG_DEFAULT, SHGetKnownFolderPath, StrCmpLogicalW,
+    KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -22,6 +22,7 @@ pub fn to_wide(s: &str) -> Vec<u16> {
 }
 
 /// 既存バッファを再利用して NUL 終端 UTF-16 に変換する（ホットパスでのヒープ確保回避用）。
+#[inline]
 pub fn to_wide_into(s: &str, buf: &mut Vec<u16>) {
     buf.clear();
     buf.extend(s.encode_utf16());
@@ -54,17 +55,66 @@ pub fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
     sl >= xl && s.is_char_boundary(sl - xl) && s[sl - xl..].eq_ignore_ascii_case(suffix)
 }
 
-/// UTF-8 文字境界を保ったまま、先頭が ASCII 大文字小文字無視で prefix と一致するか判定する。
+/// ゼロアロケーションのバイト列部分一致検索（大文字小文字区別あり）。
 #[inline]
-pub fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
-    let pl = prefix.len();
-    s.len() >= pl && s.is_char_boundary(pl) && s[..pl].eq_ignore_ascii_case(prefix)
+pub fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let first = needle[0];
+    let last = needle[nlen - 1];
+    let end = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= end {
+        if haystack[i] == first && haystack[i + nlen - 1] == last {
+            if nlen <= 2 || &haystack[i + 1..i + nlen - 1] == &needle[1..nlen - 1] {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// ゼロアロケーションの ASCII 大文字小文字無視部分一致検索（needle_lower は小文字済み）。
+#[inline]
+pub fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let first = needle_lower[0];
+    let last = needle_lower[nlen - 1];
+    let end = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= end {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i + nlen - 1].to_ascii_lowercase() == last
+        {
+            let mut j = 1;
+            let mid_end = nlen.saturating_sub(1);
+            while j < mid_end && haystack[i + j].to_ascii_lowercase() == needle_lower[j] {
+                j += 1;
+            }
+            if j >= mid_end {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 pub fn trim_end_sep(s: &str) -> &str {
     let t = s.trim_end_matches(['\\', '/']);
     if t.len() == 2 && t.as_bytes()[1] == b':' {
-        // ドライブルート "C:\" は残す
         if s.len() >= 3 && s.is_char_boundary(3) { &s[..3] } else { s }
     } else if t.is_empty() && !s.is_empty() {
         s
@@ -73,6 +123,7 @@ pub fn trim_end_sep(s: &str) -> &str {
     }
 }
 
+#[inline]
 pub fn path_equals(a: &str, b: &str) -> bool {
     let a = trim_end_sep(a);
     let b = trim_end_sep(b);
@@ -110,7 +161,6 @@ pub fn parent_dir(path: &str) -> Option<String> {
         if parent.len() == 2 && parent.as_bytes()[1] == b':' {
             return Some(format!("{}\\", parent));
         }
-        // UNC \\server\share の親は無し
         if path.starts_with(r"\\") && !parent[2..].contains('\\') {
             return None;
         }
@@ -127,6 +177,7 @@ pub fn file_name(path: &str) -> &str {
     }
 }
 
+#[inline]
 pub fn extension(name: &str) -> &str {
     if let Some(dot) = name.rfind('.') {
         if dot > 0 && dot < name.len() - 1 {
@@ -140,51 +191,106 @@ pub fn combine_path(base: &str, name: &str) -> String {
     if base.is_empty() {
         return name.to_string();
     }
-    if base.ends_with('\\') || base.ends_with('/') {
-        format!("{}{}", base, name)
-    } else {
-        format!("{}\\{}", base, name)
+    let mut out = String::with_capacity(base.len() + 1 + name.len());
+    out.push_str(base);
+    if !base.ends_with('\\') && !base.ends_with('/') {
+        out.push('\\');
     }
+    out.push_str(name);
+    out
 }
 
-/// Windows 自然順比較（エクスプローラーと同じ StrCmpLogicalW）。
-/// スタック固定長バッファを使い、通常のファイル名ではヒープ確保を行わない。
+/// 既存バッファへパス結合を書き込む（ループ内でのヒープ確保回避用）。
+#[inline]
+pub fn combine_path_into(out: &mut String, base: &str, name: &str) {
+    out.clear();
+    if base.is_empty() {
+        out.push_str(name);
+        return;
+    }
+    out.push_str(base);
+    if !base.ends_with('\\') && !base.ends_with('/') {
+        out.push('\\');
+    }
+    out.push_str(name);
+}
+
+/// 純 Rust・ゼロアロケーション・FFI ゼロの自然順比較（エクスプローラーの StrCmpLogicalW 相当）。
+#[inline]
 pub fn cmp_logical(a: &str, b: &str) -> Ordering {
-    let mut sa = [0u16; 260];
-    let mut sb = [0u16; 260];
-    let mut va = Vec::new();
-    let mut vb = Vec::new();
-    let pa = encode_stack_or_vec(a, &mut sa, &mut va);
-    let pb = encode_stack_or_vec(b, &mut sb, &mut vb);
-    let r = unsafe { StrCmpLogicalW(PCWSTR(pa), PCWSTR(pb)) };
-    r.cmp(&0)
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    let mut tie_break = Ordering::Equal;
+
+    while ia < ab.len() && ib < bb.len() {
+        let ca = ab[ia];
+        let cb = bb[ib];
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let sa = ia;
+            while ia < ab.len() && ab[ia].is_ascii_digit() {
+                ia += 1;
+            }
+            let sb = ib;
+            while ib < bb.len() && bb[ib].is_ascii_digit() {
+                ib += 1;
+            }
+            let na = trim_leading_zeros(&ab[sa..ia]);
+            let nb = trim_leading_zeros(&bb[sb..ib]);
+            match na.len().cmp(&nb.len()).then_with(|| na.cmp(nb)) {
+                Ordering::Equal => {
+                    if tie_break == Ordering::Equal {
+                        tie_break = (ia - sa).cmp(&(ib - sb));
+                    }
+                }
+                ord => return ord,
+            }
+            continue;
+        }
+        if ca < 0x80 && cb < 0x80 {
+            let la = ca.to_ascii_lowercase();
+            let lb = cb.to_ascii_lowercase();
+            if la != lb {
+                return la.cmp(&lb);
+            }
+            ia += 1;
+            ib += 1;
+        } else {
+            let cha = a[ia..].chars().next().unwrap();
+            let chb = b[ib..].chars().next().unwrap();
+            ia += cha.len_utf8();
+            ib += chb.len_utf8();
+            if cha != chb {
+                let ord = cha.to_lowercase().cmp(chb.to_lowercase());
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+    ab.len().cmp(&bb.len()).then(tie_break)
 }
 
 #[inline]
-fn encode_stack_or_vec(s: &str, stack: &mut [u16; 260], heap: &mut Vec<u16>) -> *const u16 {
-    let mut n = 0usize;
-    for u in s.encode_utf16() {
-        if n + 1 >= stack.len() {
-            heap.clear();
-            heap.extend(s.encode_utf16());
-            heap.push(0);
-            return heap.as_ptr();
-        }
-        stack[n] = u;
-        n += 1;
+fn trim_leading_zeros(s: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < s.len() && s[i] == b'0' {
+        i += 1;
     }
-    stack[n] = 0;
-    stack.as_ptr()
+    &s[i..]
 }
 
-/// 比較用の 64bit FILETIME + 表示用 SYSTEMTIME の変換。
+#[inline]
 pub fn filetime_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }
 
-pub fn filetime_to_local_str(ft_u64: u64) -> String {
+/// FILETIME をローカル日時文字列として既存バッファへ直接書き込む（core::fmt 不使用・ヒープ確保ゼロ）。
+#[inline]
+pub fn write_filetime_local(out: &mut String, ft_u64: u64) {
     if ft_u64 == 0 {
-        return String::new();
+        return;
     }
     let ft = FILETIME {
         dwLowDateTime: ft_u64 as u32,
@@ -196,10 +302,9 @@ pub fn filetime_to_local_str(ft_u64: u64) -> String {
         if FileTimeToLocalFileTime(&ft, &mut local_ft).is_ok()
             && FileTimeToSystemTime(&local_ft, &mut st).is_ok()
         {
-            return crate::format::format_datetime(st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+            crate::format::write_datetime(out, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
         }
     }
-    String::new()
 }
 
 fn known_folder(id: &windows::core::GUID) -> String {
@@ -290,12 +395,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn utf8_safe_suffix_prefix() {
+    fn natural_ordering() {
+        assert_eq!(cmp_logical("file2.txt", "file10.txt"), Ordering::Less);
+        assert_eq!(cmp_logical("File2.txt", "file2.txt"), Ordering::Equal);
+        assert_eq!(cmp_logical("a01", "a1"), Ordering::Greater);
+        assert_eq!(cmp_logical("資料2", "資料10"), Ordering::Less);
+        assert_eq!(cmp_logical("999999999999999999999", "1000000000000000000000"), Ordering::Less);
+    }
+
+    #[test]
+    fn fast_byte_search() {
+        assert!(contains_bytes(b"hello world", b"world"));
+        assert!(!contains_bytes(b"hello world", b"World"));
+        assert!(contains_ascii_ci(b"Hello World", b"world"));
+        assert!(!contains_ascii_ci(b"Hello", b"worlds"));
+    }
+
+    #[test]
+    fn utf8_safe_suffix() {
         assert!(ends_with_ignore_ascii_case(r"C:\test.LNK", ".lnk"));
         assert!(!ends_with_ignore_ascii_case(r"C:\ああ", ".lnk"));
         assert!(!ends_with_ignore_ascii_case("あ", ".lnk"));
-        assert!(starts_with_ignore_ascii_case(r"C:\Windows", r"c:\win"));
-        assert!(!starts_with_ignore_ascii_case("あいう", "abcdef"));
     }
 
     #[test]

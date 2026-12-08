@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Storage::FileSystem::LocalFileTimeToFileTime;
 use windows::Win32::System::Time::SystemTimeToFileTime;
-use crate::entry::FileEntry;
+use crate::entry::{FileEntry, NO_FOLDER_SIZE};
 use crate::winutil::{combine_path, ends_with_ignore_ascii_case, filetime_to_u64, tick_ms};
 
 /// フォルダーのように中を開けるアーカイブの拡張子。
@@ -316,9 +316,8 @@ pub fn enumerate(zip_file: &str, inner: &str, cancel: &AtomicBool) -> Result<Vec
                 location_path: None,
                 is_dir: false,
                 size: it.size,
-                computed_folder_size: None,
                 modified_ft: it.modified_ft,
-                zip_inner: Some(it.name.clone()),
+                zip_inner: Some(it.name.clone().into_boxed_str()),
             });
         }
     }
@@ -333,10 +332,9 @@ pub fn enumerate(zip_file: &str, inner: &str, cancel: &AtomicBool) -> Result<Vec
             parent_path: Arc::clone(&base_path),
             location_path: None,
             is_dir: true,
-            size: 0,
-            computed_folder_size: None,
+            size: NO_FOLDER_SIZE,
             modified_ft: ft,
-            zip_inner: Some(format!("{}{}", prefix, name)),
+            zip_inner: Some(format!("{}{}", prefix, name).into_boxed_str()),
         });
     }
     Ok(result)

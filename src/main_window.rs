@@ -739,6 +739,7 @@ impl AppWindow {
                 pane.current_path = target.clone();
                 pane.zip_file = zip_file;
                 pane.all_entries = entries;
+                pane.sorted_state = None;
                 pane.folder_size_status = None;
                 pane.overlays.clear();
                 pane.any_overlay = false;
@@ -1113,7 +1114,7 @@ impl AppWindow {
         }
         // ファイルを開く（ZIP 内なら一時展開してから開く）
         if let Some(zip_file) = self.groups[pane_idx].pane.zip_file.clone() {
-            let inners: Vec<String> = entries.iter().filter_map(|e| e.zip_inner.clone()).collect();
+            let inners: Vec<String> = entries.iter().filter_map(|e| e.zip_inner.as_deref().map(str::to_string)).collect();
             let tmp = zip_support::new_temp_dir();
             let main_hwnd = self.hwnd.0 as isize;
             let tx = self.tx.clone();
@@ -1541,7 +1542,7 @@ impl AppWindow {
         }
         if let Some(zip_file) = &pane.zip_file {
             if cut { return; }
-            let inners: Vec<String> = sel.iter().filter_map(|e| e.zip_inner.clone()).collect();
+            let inners: Vec<String> = sel.iter().filter_map(|e| e.zip_inner.as_deref().map(str::to_string)).collect();
             let tmp = zip_support::new_temp_dir();
             if let Ok(paths) = zip_support::extract(zip_file, &inners, &tmp) {
                 file_ops::set_clipboard_files(self.hwnd, &paths, false);
@@ -1745,10 +1746,11 @@ impl AppWindow {
                 for (name, sz) in results {
                     for e in &mut p.all_entries {
                         if e.is_dir && e.name.eq_ignore_ascii_case(&name) {
-                            e.computed_folder_size = Some(sz);
+                            e.set_computed_folder_size(sz);
                         }
                     }
                 }
+                p.sorted_state = None;
                 p.folder_size_status = Some(format!("合計サイズ: {}", format_size(grand)));
                 p.update_status();
                 unsafe { let _ = InvalidateRect(p.list, None, false); }
@@ -3023,7 +3025,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                                 let sel: Vec<FileEntry> = pane.selected_entries().into_iter().cloned().collect();
                                 if !sel.is_empty() {
                                     let paths: Vec<String> = if let Some(zf) = &pane.zip_file {
-                                        let inners: Vec<String> = sel.iter().filter_map(|e| e.zip_inner.clone()).collect();
+                                        let inners: Vec<String> = sel.iter().filter_map(|e| e.zip_inner.as_deref().map(str::to_string)).collect();
                                         let tmp = zip_support::new_temp_dir();
                                         zip_support::extract(zf, &inners, &tmp).unwrap_or_default()
                                     } else {

@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HFONT, InvalidateRect, ScreenToClient};
@@ -19,7 +19,7 @@ use crate::computer::{self, COMPUTER_PATH};
 use crate::dir_reader;
 use crate::drive_space;
 use crate::entry::{compare_entries, FileEntry, COL_MODIFIED, COL_NAME, COL_SIZE, COL_TYPE, FILE_ATTRIBUTE_REPARSE_POINT};
-use crate::format::{format_column_size, format_size, with_commas};
+use crate::format::{format_size, with_commas, write_column_size};
 use crate::icon_cache;
 use crate::overlay_service::{self, OverlayRequest};
 use crate::settings::Settings;
@@ -29,8 +29,8 @@ use crate::ui_helpers::{
     set_font, set_window_text, unscale_dpi, window_dpi,
 };
 use crate::winutil::{
-    expand_env_vars, filetime_to_local_str, from_wide_slice, parent_dir, starts_with_ignore_ascii_case,
-    tick_ms, to_wide, to_wide_into, trim_end_sep, user_profile_dir,
+    expand_env_vars, from_wide_slice, parent_dir, tick_ms, to_wide, to_wide_into,
+    trim_end_sep, user_profile_dir, write_filetime_local,
 };
 use crate::zip_support;
 use crate::search::SearchInfo;
@@ -40,7 +40,7 @@ use crate::winutil::path_equals as path_eq;
 fn relative_location(root: &str, parent: &str) -> String {
     let r = trim_end_sep(root);
     let p = trim_end_sep(parent);
-    if starts_with_ignore_ascii_case(p, r) {
+    if p.len() >= r.len() && p.is_char_boundary(r.len()) && p[..r.len()].eq_ignore_ascii_case(r) {
         let rest = p[r.len()..].trim_start_matches('\\');
         if p.len() == r.len() {
             return ".".to_string();
@@ -194,7 +194,10 @@ pub struct FilePane {
     pub search: Option<SearchInfo>,
     /// 中身の検索がオンのときは、入力中に名前で絞り込まない
     pub grep_mode: bool,
-    // LVN_GETDISPINFOW 用の文字列バッファ（描画呼び出し中の寿命を保つ）
+    /// all_entries が現在どの (sort_col, sort_asc) で整列済みか
+    pub sorted_state: Option<(usize, bool)>,
+    // LVN_GETDISPINFOW 用の再利用バッファ（描画時のヒープ確保をゼロにする）
+    disp_text: String,
     disp_buf: Vec<u16>,
 }
 
@@ -309,7 +312,9 @@ impl FilePane {
             fs_dirty_since: None,
             search: None,
             grep_mode: false,
-            disp_buf: Vec::new(),
+            sorted_state: None,
+            disp_text: String::with_capacity(128),
+            disp_buf: Vec::with_capacity(128),
         };
         pane.init_columns(dpi);
         pane.update_buttons();
@@ -399,25 +404,42 @@ impl FilePane {
         let mut y = rc.top;
 
         unsafe {
-            let _ = MoveWindow(self.active_bar, rc.left, y, w, bar_h, true);
+            let mut hdwp = BeginDeferWindowPos(11).unwrap_or_default();
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            let mut place = |hwnd: HWND, px: i32, py: i32, pw: i32, ph: i32| {
+                if !hdwp.is_invalid() {
+                    if let Ok(next) = DeferWindowPos(hdwp, hwnd, None, px, py, pw, ph, flags) {
+                        hdwp = next;
+                        return;
+                    }
+                    hdwp = HDWP::default();
+                }
+                let _ = MoveWindow(hwnd, px, py, pw, ph, true);
+            };
+
+            place(self.active_bar, rc.left, y, w, bar_h);
             y += bar_h + gap;
 
             let mut x = rc.left;
             for btn in [self.btn_back, self.btn_fwd, self.btn_up, self.btn_refresh] {
-                let _ = MoveWindow(btn, x, y, btn_w, nav_h, true);
+                place(btn, x, y, btn_w, nav_h);
                 x += btn_w + gap;
             }
             let opt_w = (fh + scale_dpi(6, dpi)).max(scale_dpi(20, dpi));
             let addr_w = (rc.right - x - filter_w - opt_w - gap).max(40);
-            let _ = MoveWindow(self.txt_address, x, y, addr_w, nav_h, true);
-            let _ = MoveWindow(self.crumb, x, y, addr_w, nav_h, true);
-            let _ = MoveWindow(self.txt_filter, x + addr_w + gap, y, filter_w, nav_h, true);
-            let _ = MoveWindow(self.btn_search_opts, x + addr_w + gap + filter_w, y, opt_w, nav_h, true);
+            place(self.txt_address, x, y, addr_w, nav_h);
+            place(self.crumb, x, y, addr_w, nav_h);
+            place(self.txt_filter, x + addr_w + gap, y, filter_w, nav_h);
+            place(self.btn_search_opts, x + addr_w + gap + filter_w, y, opt_w, nav_h);
             y += nav_h + gap;
 
             let list_h = (rc.bottom - y - status_h).max(10);
-            let _ = MoveWindow(self.list, rc.left, y, w, list_h, true);
-            let _ = MoveWindow(self.lbl_status, rc.left + scale_dpi(4, dpi), y + list_h, (w - scale_dpi(8, dpi)).max(1), status_h, true);
+            place(self.list, rc.left, y, w, list_h);
+            place(self.lbl_status, rc.left + scale_dpi(4, dpi), y + list_h, (w - scale_dpi(8, dpi)).max(1), status_h);
+
+            if !hdwp.is_invalid() {
+                let _ = EndDeferWindowPos(hdwp);
+            }
         }
     }
 
@@ -650,6 +672,7 @@ impl FilePane {
         self.current_path = info.root.clone();
         self.zip_file = None;
         self.all_entries.clear();
+        self.sorted_state = None;
         self.search = Some(info);
         self.set_location_column(true);
         self.suppress_filter = true;
@@ -672,13 +695,14 @@ impl FilePane {
         }
         let start = self.all_entries.len();
         self.all_entries.append(&mut found);
-        let filter = get_window_text(self.txt_filter);
-        let filter = if self.grep_mode && self.search.is_none() { String::new() } else { filter };
-        if filter.trim().is_empty() {
+        self.sorted_state = None;
+        let filter_raw = if self.grep_mode && self.search.is_none() { String::new() } else { get_window_text(self.txt_filter) };
+        let compiled = dir_reader::CompiledFilter::new(&filter_raw);
+        if compiled.is_empty() {
             self.view.extend(start..self.all_entries.len());
         } else {
             for i in start..self.all_entries.len() {
-                if dir_reader::matches_filter(&self.all_entries[i].name, &filter) {
+                if compiled.matches(&self.all_entries[i].name) {
                     self.view.push(i);
                 }
             }
@@ -743,6 +767,7 @@ impl FilePane {
         self.current_path = s.path.clone();
         self.zip_file = s.zip_file.clone();
         self.all_entries = s.entries.clone().unwrap_or_default();
+        self.sorted_state = None;
         self.rebuild_view(Some(&s.selected), s.top_index, false);
         self.update_sort_header();
         self.update_buttons();
@@ -750,29 +775,49 @@ impl FilePane {
 
     /// 並べ替えと絞り込みを適用して仮想リストを更新する。
     pub fn rebuild_view(&mut self, select_keys: Option<&[String]>, top_index: i32, scroll_to_top: bool) {
-        let filter = get_window_text(self.txt_filter);
         let col = self.sort_col;
         let asc = self.sort_asc;
-        if col == COL_LOCATION {
-            self.all_entries.sort_by(|a, b| {
-                let o = crate::winutil::cmp_logical(&a.parent_path, &b.parent_path)
-                    .then_with(|| compare_entries(a, b, COL_NAME, true, None));
-                if asc { o } else { o.reverse() }
-            });
-        } else if col == COL_TYPE {
-            self.all_entries.sort_by(|a, b| compare_entries(a, b, col, asc, Some(&icon_cache::type_name)));
-        } else {
-            self.all_entries.sort_by(|a, b| compare_entries(a, b, col, asc, None));
+        if self.sorted_state != Some((col, asc)) {
+            if col == COL_LOCATION {
+                self.all_entries.sort_by(|a, b| {
+                    let o = crate::winutil::cmp_logical(&a.parent_path, &b.parent_path)
+                        .then_with(|| compare_entries(a, b, COL_NAME, true));
+                    if asc { o } else { o.reverse() }
+                });
+            } else if col == COL_TYPE {
+                // Schwartzian Transform: type_name のロック＋文字列生成を O(N log N) → O(N) に削減
+                let mut keyed: Vec<(String, FileEntry)> = self
+                    .all_entries
+                    .drain(..)
+                    .map(|e| {
+                        let t = icon_cache::type_name(&e);
+                        (t, e)
+                    })
+                    .collect();
+                keyed.sort_by(|(ta, a), (tb, b)| {
+                    if a.can_navigate() != b.can_navigate() {
+                        return if a.can_navigate() { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
+                    }
+                    let o = crate::winutil::cmp_logical(ta, tb)
+                        .then_with(|| crate::winutil::cmp_logical(&a.name, &b.name));
+                    if asc { o } else { o.reverse() }
+                });
+                self.all_entries = keyed.into_iter().map(|(_, e)| e).collect();
+            } else {
+                self.all_entries.sort_by(|a, b| compare_entries(a, b, col, asc));
+            }
+            self.sorted_state = Some((col, asc));
         }
 
         self.view.clear();
         // 中身の検索モードでは、普通のフォルダーを入力中の文字で絞り込まない
-        let filter = if self.grep_mode && self.search.is_none() { String::new() } else { filter };
-        if filter.trim().is_empty() {
+        let filter_raw = if self.grep_mode && self.search.is_none() { String::new() } else { get_window_text(self.txt_filter) };
+        let compiled = dir_reader::CompiledFilter::new(&filter_raw);
+        if compiled.is_empty() {
             self.view.extend(0..self.all_entries.len());
         } else {
             for (i, e) in self.all_entries.iter().enumerate() {
-                if dir_reader::matches_filter(&e.name, &filter) {
+                if compiled.matches(&e.name) {
                     self.view.push(i);
                 }
             }
@@ -848,26 +893,32 @@ impl FilePane {
         let Some(entry) = self.all_entries.get(ei) else { return };
 
         if (disp.item.mask.0 & LVIF_TEXT.0) != 0 {
-            let text = match disp.item.iSubItem as usize {
-                COL_NAME => entry.name.clone(),
-                COL_MODIFIED => filetime_to_local_str(entry.modified_ft),
-                COL_TYPE => icon_cache::type_name(entry),
-                COL_SIZE => {
-                    if entry.is_dir {
-                        entry.computed_folder_size.map(format_column_size).unwrap_or_default()
-                    } else if entry.is_computer() {
-                        String::new()
-                    } else {
-                        format_column_size(entry.size)
+            let sub = disp.item.iSubItem as usize;
+            if sub == COL_NAME {
+                to_wide_into(&entry.name, &mut self.disp_buf);
+            } else {
+                self.disp_text.clear();
+                match sub {
+                    COL_MODIFIED => write_filetime_local(&mut self.disp_text, entry.modified_ft),
+                    COL_TYPE => icon_cache::write_type_name(entry, &mut self.disp_text),
+                    COL_SIZE => {
+                        if entry.is_dir {
+                            if let Some(sz) = entry.computed_folder_size() {
+                                write_column_size(&mut self.disp_text, sz);
+                            }
+                        } else if !entry.is_computer() {
+                            write_column_size(&mut self.disp_text, entry.size);
+                        }
                     }
+                    COL_LOCATION => {
+                        if let Some(s) = &self.search {
+                            self.disp_text.push_str(&relative_location(&s.root, &entry.parent_path));
+                        }
+                    }
+                    _ => {}
                 }
-                COL_LOCATION => match &self.search {
-                    Some(s) => relative_location(&s.root, &entry.parent_path),
-                    None => String::new(),
-                },
-                _ => String::new(),
-            };
-            to_wide_into(&text, &mut self.disp_buf);
+                to_wide_into(&self.disp_text, &mut self.disp_buf);
+            }
             let max = (disp.item.cchTextMax as usize).saturating_sub(1);
             let copy_len = (self.disp_buf.len().saturating_sub(1)).min(max);
             if !disp.item.pszText.0.is_null() && max > 0 {
@@ -879,15 +930,18 @@ impl FilePane {
         }
         if (disp.item.mask.0 & LVIF_IMAGE.0) != 0 && disp.item.iSubItem == 0 {
             let mut img = icon_cache::for_entry(entry);
-            if let Some(&ov) = self.overlays.get(&entry.name.to_lowercase()) {
-                if ov > 0 && img >= 0 {
-                    img = icon_cache::with_overlay(img, ov);
+            if !self.overlays.is_empty() && img >= 0 {
+                if let Some(&ov) = self.overlays.get(&entry.name.to_lowercase()) {
+                    if ov > 0 {
+                        img = icon_cache::with_overlay(img, ov);
+                    }
                 }
             }
             disp.item.iImage = img;
         }
         if (disp.item.mask.0 & LVIF_STATE.0) != 0 && disp.item.iSubItem == 0 {
-            let is_cut = !self.in_zip()
+            let is_cut = !self.cut_paths.is_empty()
+                && !self.in_zip()
                 && entry.location_path.is_none()
                 && self.cut_paths.contains(&trim_end_sep(&entry.full_path()).to_lowercase());
             disp.item.state = if is_cut { LVIS_CUT } else { LIST_VIEW_ITEM_STATE_FLAGS(0) };
@@ -910,9 +964,18 @@ impl FilePane {
         }
         let n = self.view.len();
         let start = (find.iStart.max(0) as usize) % n;
+        let ascii_prefix = prefix.is_ascii();
+        let pb = prefix.as_bytes();
         for step in 0..n {
             let idx = (start + step) % n;
-            if self.all_entries[self.view[idx]].name.to_lowercase().starts_with(&prefix) {
+            let name = &self.all_entries[self.view[idx]].name;
+            let matched = if ascii_prefix {
+                name.len() >= pb.len()
+                    && name.as_bytes()[..pb.len()].eq_ignore_ascii_case(pb)
+            } else {
+                name.to_lowercase().starts_with(&prefix)
+            };
+            if matched {
                 return idx as isize;
             }
         }
@@ -1201,13 +1264,14 @@ impl FilePane {
 }
 
 fn folder_size_recursive(root: &str, cancel: &AtomicBool) -> u64 {
+    use std::sync::atomic::AtomicUsize;
     use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows::Win32::Storage::FileSystem::{
         FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
         FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
     };
     use crate::entry::FILE_ATTRIBUTE_DIRECTORY;
-    use crate::winutil::combine_path;
+    use crate::winutil::{combine_path, combine_path_into};
 
     struct Guard(HANDLE);
     impl Drop for Guard {
@@ -1216,55 +1280,128 @@ fn folder_size_recursive(root: &str, cancel: &AtomicBool) -> u64 {
         }
     }
 
-    let mut total = 0u64;
-    let mut stack = vec![trim_end_sep(root).to_string()];
-    let mut wpat = Vec::with_capacity(260);
-    let mut data = WIN32_FIND_DATAW::default();
-
-    while let Some(dir) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
-            return total;
-        }
-        let pat = combine_path(&dir, "*");
-        to_wide_into(&pat, &mut wpat);
-        let Ok(handle) = (unsafe {
-            FindFirstFileExW(
-                PCWSTR(wpat.as_ptr()),
-                FindExInfoBasic,
-                &mut data as *mut _ as *mut _,
-                FindExSearchNameMatch,
-                None,
-                FIND_FIRST_EX_LARGE_FETCH,
-            )
-        }) else {
-            continue;
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            continue;
-        }
-        let _guard = Guard(handle);
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return total;
-            }
-            let name = from_wide_slice(&data.cFileName);
-            if name != "." && name != ".." {
-                let attr = data.dwFileAttributes;
-                if (attr & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                    if (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-                        stack.push(combine_path(&dir, &name));
-                    }
-                } else {
-                    let sz = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
-                    total = total.saturating_add(sz);
-                }
-            }
-            if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
-                break;
-            }
-        }
+    struct SizeQueue {
+        dirs: VecDeque<String>,
+        active: usize,
     }
-    total
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 12);
+    let queue = Mutex::new(SizeQueue {
+        dirs: VecDeque::from([trim_end_sep(root).to_string()]),
+        active: 0,
+    });
+    let cv = Condvar::new();
+    let global_waiting = AtomicUsize::new(0);
+    let total = AtomicU64::new(0);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let q = &queue;
+            let cv = &cv;
+            let global_waiting = &global_waiting;
+            let total = &total;
+            s.spawn(move || {
+                let mut local_dirs: Vec<String> = Vec::with_capacity(64);
+                let mut path_buf = String::with_capacity(320);
+                let mut wpat = Vec::with_capacity(320);
+                let mut data = WIN32_FIND_DATAW::default();
+                let mut local_sum = 0u64;
+
+                loop {
+                    let mut cur_dir = {
+                        let mut g = q.lock().unwrap();
+                        loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                cv.notify_all();
+                                total.fetch_add(local_sum, Ordering::Relaxed);
+                                return;
+                            }
+                            if let Some(d) = g.dirs.pop_front() {
+                                g.active += 1;
+                                break d;
+                            }
+                            if g.active == 0 {
+                                cv.notify_all();
+                                total.fetch_add(local_sum, Ordering::Relaxed);
+                                return;
+                            }
+                            global_waiting.fetch_add(1, Ordering::Relaxed);
+                            g = cv.wait(g).unwrap();
+                            global_waiting.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    };
+
+                    loop {
+                        combine_path_into(&mut path_buf, &cur_dir, "*");
+                        to_wide_into(&path_buf, &mut wpat);
+                        if let Ok(handle) = unsafe {
+                            FindFirstFileExW(
+                                PCWSTR(wpat.as_ptr()),
+                                FindExInfoBasic,
+                                &mut data as *mut _ as *mut _,
+                                FindExSearchNameMatch,
+                                None,
+                                FIND_FIRST_EX_LARGE_FETCH,
+                            )
+                        } {
+                            if handle != INVALID_HANDLE_VALUE {
+                                let _guard = Guard(handle);
+                                loop {
+                                    if cancel.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    let c = &data.cFileName;
+                                    let is_dot = c[0] == b'.' as u16 && (c[1] == 0 || (c[1] == b'.' as u16 && c[2] == 0));
+                                    if !is_dot {
+                                        let attr = data.dwFileAttributes;
+                                        if (attr & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                                            if (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+                                                let name = from_wide_slice(c);
+                                                local_dirs.push(combine_path(&cur_dir, &name));
+                                            }
+                                        } else {
+                                            let sz = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                                            local_sum = local_sum.saturating_add(sz);
+                                        }
+                                    }
+                                    if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if cancel.load(Ordering::Relaxed) {
+                            local_dirs.clear();
+                            break;
+                        }
+                        if local_dirs.len() >= 2 && global_waiting.load(Ordering::Relaxed) > 0 {
+                            let share_n = local_dirs.len() / 2;
+                            if let Ok(mut g) = q.try_lock() {
+                                g.dirs.extend(local_dirs.drain(..share_n));
+                                cv.notify_all();
+                            }
+                        }
+                        if let Some(next_dir) = local_dirs.pop() {
+                            cur_dir = next_dir;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    let mut g = q.lock().unwrap();
+                    g.active -= 1;
+                    if g.dirs.is_empty() && g.active == 0 {
+                        cv.notify_all();
+                    }
+                }
+            });
+        }
+    });
+
+    total.load(Ordering::Relaxed)
 }
 
 pub fn load_entries_sync_or_zip(path: &str, show_hidden: bool, cancel: &AtomicBool) -> Result<(Vec<FileEntry>, Option<String>), String> {
