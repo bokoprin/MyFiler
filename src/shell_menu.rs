@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
 };
+use crate::computer::is_computer_path;
 use crate::winutil::{from_wide_slice, log_error, to_wide};
 
 const EXTRA_BASE: u32 = 0x8000;
@@ -158,7 +159,22 @@ where
         }
     }
 
-    let wdir = to_wide(folder);
+    // 「PC」はシェル上の仮想フォルダーなので、作業ディレクトリはシェルに任せる。
+    let working_dir = (!folder.is_empty() && !is_computer_path(Some(folder))).then_some(folder);
+    if let Err(e) = invoke_command(&cm, owner, id, screen_pos, working_dir) {
+        log_error(&format!("ShellContextMenu.InvokeCommand: {}", e));
+    }
+    true
+}
+
+fn invoke_command(
+    cm: &IContextMenu,
+    owner: HWND,
+    id: u32,
+    screen_pos: POINT,
+    working_dir: Option<&str>,
+) -> windows::core::Result<()> {
+    let wdir = working_dir.map(to_wide);
     let mut fmask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
     unsafe {
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
@@ -175,15 +191,12 @@ where
         hwnd: owner,
         lpVerb: PCSTR(id as usize as *const u8),
         lpVerbW: PCWSTR(id as usize as *const u16),
-        lpDirectoryW: PCWSTR(wdir.as_ptr()),
+        lpDirectoryW: wdir.as_ref().map_or(PCWSTR::null(), |dir| PCWSTR(dir.as_ptr())),
         nShow: SW_SHOWNORMAL.0,
         ptInvoke: screen_pos,
         ..Default::default()
     };
-    if let Err(e) = unsafe { cm.InvokeCommand(&info as *const _ as *const _) } {
-        log_error(&format!("ShellContextMenu.InvokeCommand: {}", e));
-    }
-    true
+    unsafe { cm.InvokeCommand(&info as *const _ as *const _) }
 }
 
 /// 右クリックメニューの準備を別スレッドで先に済ませる。
