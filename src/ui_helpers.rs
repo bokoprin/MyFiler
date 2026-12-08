@@ -1,31 +1,29 @@
 use std::sync::mpsc;
-use windows::core::{implement, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, POINTL, RECT, WPARAM};
+use windows::core::{implement, HRESULT, PCWSTR};
+use windows::Win32::Foundation::{BOOL, DV_E_FORMATETC, E_NOTIMPL, GlobalFree, HGLOBAL, HWND, LPARAM, POINT, POINTL, RECT, S_FALSE, S_OK, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateFontIndirectW, DeleteObject, HFONT, LOGFONTW,
 };
 use windows::Win32::System::Com::{
-    IDataObject, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL,
+    IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA,
+    DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
 use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl, RegisterDragDrop,
     RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
-use windows::Win32::UI::Shell::{DragQueryFileW, SHCreateDataObject, SHParseDisplayName, ILFindLastID};
+use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, ILFindLastID, SHCreateDataObject, SHParseDisplayName};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetWindowTextLengthW, GetWindowTextW, PostMessageW, SendMessageW,
     SetWindowTextW, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, WM_APP, WM_SETFONT,
 };
-use crate::winutil::{from_wide_slice, to_wide};
+use crate::winutil::{from_wide_slice, parent_dir, path_equals, to_wide};
 
 // ---------- アプリ内カスタムメッセージ ----------
 pub const WM_APP_WORK_DONE: u32 = WM_APP + 1;
-pub const WM_APP_TREE_DRIVES: u32 = WM_APP + 2;
-pub const WM_APP_TREE_CHILDREN: u32 = WM_APP + 3;
-pub const WM_APP_FS_CHANGED: u32 = WM_APP + 4;
-pub const WM_APP_DROP_EXECUTE: u32 = WM_APP + 5;
 pub const WM_APP_DEFERRED_INIT: u32 = WM_APP + 6;
 
 #[link(name = "uxtheme")]
@@ -279,21 +277,110 @@ pub fn revoke_drop_target(hwnd: HWND) {
 struct SimpleDropSource;
 
 impl IDropSource_Impl for SimpleDropSource_Impl {
-    fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> windows::core::HRESULT {
-        // DRAGDROP_S_CANCEL = 0x00040101, DRAGDROP_S_DROP = 0x00040100, S_OK = 0
+    fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> HRESULT {
         if fescapepressed.as_bool() {
-            return windows::core::HRESULT(0x0004_0101);
+            return HRESULT(0x0004_0101); // DRAGDROP_S_CANCEL
         }
-        // MK_LBUTTON = 1, MK_RBUTTON = 2
         if (grfkeystate.0 & 3) == 0 {
-            return windows::core::HRESULT(0x0004_0100);
+            return HRESULT(0x0004_0100); // DRAGDROP_S_DROP
         }
-        windows::core::HRESULT(0)
+        S_OK
     }
 
-    fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> windows::core::HRESULT {
-        // DRAGDROP_S_USEDEFAULTCURSORS = 0x00040102
-        windows::core::HRESULT(0x0004_0102)
+    fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
+        HRESULT(0x0004_0102) // DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+/// 親フォルダーが異なる複数ファイル（検索結果など）用の CF_HDROP IDataObject。
+#[implement(IDataObject)]
+struct HdropDataObject {
+    paths: Vec<String>,
+}
+
+impl HdropDataObject {
+    fn is_hdrop(fmt: *const FORMATETC) -> bool {
+        if fmt.is_null() {
+            return false;
+        }
+        let f = unsafe { &*fmt };
+        f.cfFormat == CF_HDROP.0
+            && (f.tymed & (TYMED_HGLOBAL.0 as u32)) != 0
+            && f.lindex == -1
+    }
+
+    fn build_hdrop(&self) -> windows::core::Result<HGLOBAL> {
+        let mut wide_list: Vec<u16> = Vec::new();
+        for p in &self.paths {
+            wide_list.extend(p.encode_utf16());
+            wide_list.push(0);
+        }
+        wide_list.push(0);
+        let header_size = std::mem::size_of::<DROPFILES>();
+        let total_bytes = header_size + wide_list.len() * 2;
+        unsafe {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes)?;
+            let ptr = GlobalLock(hmem) as *mut u8;
+            if ptr.is_null() {
+                let _ = GlobalFree(hmem);
+                return Err(windows::core::Error::from_win32());
+            }
+            let df = ptr as *mut DROPFILES;
+            (*df).pFiles = header_size as u32;
+            (*df).fWide = true.into();
+            std::ptr::copy_nonoverlapping(wide_list.as_ptr() as *const u8, ptr.add(header_size), wide_list.len() * 2);
+            let _ = GlobalUnlock(hmem);
+            Ok(hmem)
+        }
+    }
+}
+
+impl IDataObject_Impl for HdropDataObject_Impl {
+    fn GetData(&self, pformatetcin: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
+        if !HdropDataObject::is_hdrop(pformatetcin) {
+            return Err(windows::core::Error::from(DV_E_FORMATETC));
+        }
+        let hmem = self.build_hdrop()?;
+        Ok(STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: hmem },
+            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+        })
+    }
+
+    fn GetDataHere(&self, _pformatetc: *const FORMATETC, _pmedium: *mut STGMEDIUM) -> windows::core::Result<()> {
+        Err(windows::core::Error::from(E_NOTIMPL))
+    }
+
+    fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
+        if HdropDataObject::is_hdrop(pformatetc) { S_OK } else { DV_E_FORMATETC }
+    }
+
+    fn GetCanonicalFormatEtc(&self, _pformatectin: *const FORMATETC, pformatetcout: *mut FORMATETC) -> HRESULT {
+        if !pformatetcout.is_null() {
+            unsafe { (*pformatetcout).ptd = std::ptr::null_mut(); }
+        }
+        HRESULT(0x0004_0130) // DATA_S_SAMEFORMATETC
+    }
+
+    fn SetData(&self, _pformatetc: *const FORMATETC, _pmedium: *const STGMEDIUM, _frelease: BOOL) -> windows::core::Result<()> {
+        Err(windows::core::Error::from(E_NOTIMPL))
+    }
+
+    fn EnumFormatEtc(&self, _dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
+        Err(windows::core::Error::from(E_NOTIMPL))
+    }
+
+    fn DAdvise(&self, _pformatetc: *const FORMATETC, _advf: u32, _padvsink: Option<&IAdviseSink>) -> windows::core::Result<u32> {
+        Err(windows::core::Error::from(E_NOTIMPL))
+    }
+
+    fn DUnadvise(&self, _dwconnection: u32) -> windows::core::Result<()> {
+        Err(windows::core::Error::from(E_NOTIMPL))
+    }
+
+    fn EnumDAdvise(&self) -> windows::core::Result<IEnumSTATDATA> {
+        Err(windows::core::Error::from(S_FALSE))
     }
 }
 
@@ -302,6 +389,21 @@ pub fn start_file_drag(paths: &[String]) {
     if paths.is_empty() {
         return;
     }
+    let first_parent = parent_dir(&paths[0]).unwrap_or_default();
+    let same_parent = paths.iter().all(|p| {
+        parent_dir(p).map(|par| path_equals(&par, &first_parent)).unwrap_or(false)
+    });
+
+    if !same_parent {
+        let data_obj: IDataObject = HdropDataObject { paths: paths.to_vec() }.into();
+        let source: IDropSource = SimpleDropSource.into();
+        let mut effect = DROPEFFECT_NONE;
+        unsafe {
+            let _ = DoDragDrop(&data_obj, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &mut effect);
+        }
+        return;
+    }
+
     let mut pidls = Vec::with_capacity(paths.len());
     for p in paths {
         let w = to_wide(p);
@@ -322,7 +424,6 @@ pub fn start_file_drag(paths: &[String]) {
             if let Ok(data_obj) = SHCreateDataObject::<_, IDataObject>(Some(parent_pidl as *const _), Some(&children), None) {
                 let source: IDropSource = SimpleDropSource.into();
                 let mut effect = DROPEFFECT_NONE;
-                // ランチャー（CLaunch 等）はショートカット登録として LINK で受け取るため LINK も許可する
                 let _ = DoDragDrop(&data_obj, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &mut effect);
             }
             windows::Win32::System::Com::CoTaskMemFree(Some(parent_pidl as *const _));

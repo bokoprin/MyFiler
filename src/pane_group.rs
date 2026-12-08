@@ -26,7 +26,6 @@ pub enum TabMenuAction {
 
 /// 1 ペイン分のタブ見出し（SysTabControl32）＋タブ状態リスト＋共有 FilePane。
 pub struct PaneGroup {
-    pub index: usize,
     pub tabs_hwnd: HWND,
     pub tabs: Vec<TabSession>,
     pub selected: usize,
@@ -58,7 +57,6 @@ impl PaneGroup {
         set_font(tabs_hwnd, font, false);
         let pane = FilePane::create(parent, index, font, dpi, col_widths);
         Self {
-            index,
             tabs_hwnd,
             tabs: Vec::new(),
             selected: 0,
@@ -307,17 +305,21 @@ impl PaneGroup {
         }
     }
 
-    pub fn show_tab_context_menu(&self, owner: HWND, tab_idx: usize, screen_pt: POINT) -> Option<TabMenuAction> {
+    pub fn tab_menu_flags(&self) -> (bool, bool) {
+        (self.tabs.len() > 1, !self.closed_paths.is_empty())
+    }
+
+    pub fn show_tab_context_menu_flags(owner: HWND, tab_idx: usize, screen_pt: POINT, can_close: bool, can_reopen: bool) -> Option<TabMenuAction> {
         let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else { return None };
         let add = |id: usize, text: &str, enabled: bool| unsafe {
             let w = to_wide(text);
             let f = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
             let _ = AppendMenuW(hmenu, f, id, PCWSTR(w.as_ptr()));
         };
-        add(1, "タブを閉じる", self.tabs.len() > 1);
-        add(2, "他のタブを閉じる", self.tabs.len() > 1);
+        add(1, "タブを閉じる", can_close);
+        add(2, "他のタブを閉じる", can_close);
         add(3, "タブを複製", true);
-        add(4, "閉じたタブを開く", !self.closed_paths.is_empty());
+        add(4, "閉じたタブを開く", can_reopen);
 
         unsafe { let _ = SetForegroundWindow(owner); }
         let cmd = unsafe {

@@ -6,13 +6,26 @@ use std::sync::OnceLock;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Time::FileTimeToSystemTime;
-use windows::Win32::UI::Shell::{SHGetKnownFolderPath, StrCmpLogicalW, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Profile, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT};
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Profile, FOLDERID_RoamingAppData,
+    KF_FLAG_DEFAULT, SHGetKnownFolderPath, StrCmpLogicalW,
+};
 
 pub fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+    let mut buf = Vec::with_capacity(s.len() + 1);
+    buf.extend(s.encode_utf16());
+    buf.push(0);
+    buf
+}
+
+/// 既存バッファを再利用して NUL 終端 UTF-16 に変換する（ホットパスでのヒープ確保回避用）。
+pub fn to_wide_into(s: &str, buf: &mut Vec<u16>) {
+    buf.clear();
+    buf.extend(s.encode_utf16());
+    buf.push(0);
 }
 
 pub fn from_wide_slice(w: &[u16]) -> String {
@@ -33,11 +46,26 @@ pub unsafe fn from_pwstr(p: PWSTR) -> String {
     }
 }
 
+/// UTF-8 文字境界を保ったまま、末尾が ASCII 大文字小文字無視で suffix と一致するか判定する。
+#[inline]
+pub fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    let sl = s.len();
+    let xl = suffix.len();
+    sl >= xl && s.is_char_boundary(sl - xl) && s[sl - xl..].eq_ignore_ascii_case(suffix)
+}
+
+/// UTF-8 文字境界を保ったまま、先頭が ASCII 大文字小文字無視で prefix と一致するか判定する。
+#[inline]
+pub fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    let pl = prefix.len();
+    s.len() >= pl && s.is_char_boundary(pl) && s[..pl].eq_ignore_ascii_case(prefix)
+}
+
 pub fn trim_end_sep(s: &str) -> &str {
     let t = s.trim_end_matches(['\\', '/']);
     if t.len() == 2 && t.as_bytes()[1] == b':' {
         // ドライブルート "C:\" は残す
-        if s.len() >= 3 { &s[..3] } else { s }
+        if s.len() >= 3 && s.is_char_boundary(3) { &s[..3] } else { s }
     } else if t.is_empty() && !s.is_empty() {
         s
     } else {
@@ -48,7 +76,7 @@ pub fn trim_end_sep(s: &str) -> &str {
 pub fn path_equals(a: &str, b: &str) -> bool {
     let a = trim_end_sep(a);
     let b = trim_end_sep(b);
-    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+    a.eq_ignore_ascii_case(b) || (!(a.is_ascii() && b.is_ascii()) && a.to_lowercase() == b.to_lowercase())
 }
 
 pub fn path_root(path: &str) -> Option<String> {
@@ -120,11 +148,33 @@ pub fn combine_path(base: &str, name: &str) -> String {
 }
 
 /// Windows 自然順比較（エクスプローラーと同じ StrCmpLogicalW）。
+/// スタック固定長バッファを使い、通常のファイル名ではヒープ確保を行わない。
 pub fn cmp_logical(a: &str, b: &str) -> Ordering {
-    let wa = to_wide(a);
-    let wb = to_wide(b);
-    let r = unsafe { StrCmpLogicalW(PCWSTR(wa.as_ptr()), PCWSTR(wb.as_ptr())) };
+    let mut sa = [0u16; 260];
+    let mut sb = [0u16; 260];
+    let mut va = Vec::new();
+    let mut vb = Vec::new();
+    let pa = encode_stack_or_vec(a, &mut sa, &mut va);
+    let pb = encode_stack_or_vec(b, &mut sb, &mut vb);
+    let r = unsafe { StrCmpLogicalW(PCWSTR(pa), PCWSTR(pb)) };
     r.cmp(&0)
+}
+
+#[inline]
+fn encode_stack_or_vec(s: &str, stack: &mut [u16; 260], heap: &mut Vec<u16>) -> *const u16 {
+    let mut n = 0usize;
+    for u in s.encode_utf16() {
+        if n + 1 >= stack.len() {
+            heap.clear();
+            heap.extend(s.encode_utf16());
+            heap.push(0);
+            return heap.as_ptr();
+        }
+        stack[n] = u;
+        n += 1;
+    }
+    stack[n] = 0;
+    stack.as_ptr()
 }
 
 /// 比較用の 64bit FILETIME + 表示用 SYSTEMTIME の変換。
@@ -205,7 +255,7 @@ pub fn log_error(msg: &str) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(Path::new(&path)) {
         let _ = writeln!(
             f,
-            "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}] {}\r\n",
+            "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}] {}\r",
             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, msg
         );
     }
@@ -232,5 +282,32 @@ pub fn expand_env_vars(input: &str) -> String {
             return input.to_string();
         }
         from_wide_slice(&buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_safe_suffix_prefix() {
+        assert!(ends_with_ignore_ascii_case(r"C:\test.LNK", ".lnk"));
+        assert!(!ends_with_ignore_ascii_case(r"C:\ああ", ".lnk"));
+        assert!(!ends_with_ignore_ascii_case("あ", ".lnk"));
+        assert!(starts_with_ignore_ascii_case(r"C:\Windows", r"c:\win"));
+        assert!(!starts_with_ignore_ascii_case("あいう", "abcdef"));
+    }
+
+    #[test]
+    fn path_helpers() {
+        assert_eq!(trim_end_sep(r"C:\"), r"C:\");
+        assert_eq!(trim_end_sep(r"C:\foo\"), r"C:\foo");
+        assert!(path_equals(r"C:\Foo\", r"c:\foo"));
+        assert!(path_equals(r"C:\K", r"C:\K"));
+        assert_eq!(parent_dir(r"C:\foo\bar"), Some(r"C:\foo".to_string()));
+        assert_eq!(parent_dir(r"C:\foo"), Some(r"C:\".to_string()));
+        assert_eq!(parent_dir(r"C:\"), None);
+        assert_eq!(parent_dir(r"\\server\share"), None);
+        assert_eq!(parent_dir(r"\\server\share\dir"), Some(r"\\server\share".to_string()));
     }
 }

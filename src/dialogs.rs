@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use windows::core::PCWSTR;
@@ -7,7 +8,7 @@ const EM_SETSEL: u32 = 0x00B1;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::{
     ChooseColorW, GetOpenFileNameW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
-    OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -68,13 +69,13 @@ pub fn show_input_dialog(owner: HWND, title: &str, prompt: &str, initial: &str) 
     let x = orc.left + (orc.right - orc.left - w) / 2;
     let y = orc.top + (orc.bottom - orc.top - h) / 2;
 
-    let mut state = Box::new(InputState {
+    let state = Box::new(RefCell::new(InputState {
         edit: HWND::default(),
         font: create_ui_font(dpi, 100),
         result: None,
         done: false,
-    });
-    let state_ptr = &mut *state as *mut InputState;
+    }));
+    let state_ptr = &*state as *const RefCell<InputState>;
 
     let wtitle = to_wide(title);
     let hwnd = unsafe {
@@ -92,7 +93,7 @@ pub fn show_input_dialog(owner: HWND, title: &str, prompt: &str, initial: &str) 
         .unwrap_or_default()
     };
     if hwnd.is_invalid() {
-        delete_font(&mut state.font);
+        delete_font(&mut state.borrow_mut().font);
         return None;
     }
 
@@ -107,12 +108,13 @@ pub fn show_input_dialog(owner: HWND, title: &str, prompt: &str, initial: &str) 
     let wcancel = to_wide("キャンセル");
 
     unsafe {
+        let font = state.borrow().font;
         let lbl = CreateWindowExW(
             WINDOW_EX_STYLE(0), PCWSTR(wstatic.as_ptr()), PCWSTR(wprompt.as_ptr()),
             WS_CHILD | WS_VISIBLE,
             pad, pad, inner_w, scale_dpi(20, dpi), hwnd, None, hinst, None,
         ).unwrap_or_default();
-        set_font(lbl, state.font, false);
+        set_font(lbl, font, false);
 
         let edit = CreateWindowExW(
             WS_EX_CLIENTEDGE, PCWSTR(wedit.as_ptr()), PCWSTR(winit.as_ptr()),
@@ -120,8 +122,8 @@ pub fn show_input_dialog(owner: HWND, title: &str, prompt: &str, initial: &str) 
             pad, scale_dpi(36, dpi), inner_w, scale_dpi(26, dpi),
             hwnd, HMENU(ID_INPUT_EDIT as isize as *mut _), hinst, None,
         ).unwrap_or_default();
-        set_font(edit, state.font, false);
-        state.edit = edit;
+        set_font(edit, font, false);
+        state.borrow_mut().edit = edit;
 
         let bw = scale_dpi(84, dpi);
         let bh = scale_dpi(28, dpi);
@@ -132,7 +134,7 @@ pub fn show_input_dialog(owner: HWND, title: &str, prompt: &str, initial: &str) 
             pad + inner_w - bw * 2 - scale_dpi(8, dpi), by, bw, bh,
             hwnd, HMENU(ID_OK as isize as *mut _), hinst, None,
         ).unwrap_or_default();
-        set_font(btn_ok, state.font, false);
+        set_font(btn_ok, font, false);
 
         let btn_cancel = CreateWindowExW(
             WINDOW_EX_STYLE(0), PCWSTR(wbtn.as_ptr()), PCWSTR(wcancel.as_ptr()),
@@ -140,21 +142,25 @@ pub fn show_input_dialog(owner: HWND, title: &str, prompt: &str, initial: &str) 
             pad + inner_w - bw, by, bw, bh,
             hwnd, HMENU(ID_CANCEL as isize as *mut _), hinst, None,
         ).unwrap_or_default();
-        set_font(btn_cancel, state.font, false);
+        set_font(btn_cancel, font, false);
 
         let _ = EnableWindow(owner, false);
         let _ = SetFocus(edit);
-        // 拡張子手前まで選択
         let sel_end = initial.rfind('.').filter(|&i| i > 0).map(|i| initial[..i].encode_utf16().count()).unwrap_or(initial.encode_utf16().count());
         SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(sel_end as isize));
 
         let mut msg = MSG::default();
-        while !state.done && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while !state.borrow().done {
+            let has_msg = GetMessageW(&mut msg, None, 0, 0).as_bool();
+            if !has_msg {
+                PostQuitMessage(msg.wParam.0 as i32);
+                break;
+            }
             if msg.message == WM_KEYDOWN {
-                if msg.wParam.0 == 0x0D { // Enter
+                if msg.wParam.0 == 0x0D {
                     let _ = SendMessageW(hwnd, WM_COMMAND, WPARAM(ID_OK as usize), LPARAM(0));
                     continue;
-                } else if msg.wParam.0 == 0x1B { // Escape
+                } else if msg.wParam.0 == 0x1B {
                     let _ = SendMessageW(hwnd, WM_COMMAND, WPARAM(ID_CANCEL as usize), LPARAM(0));
                     continue;
                 }
@@ -170,8 +176,9 @@ pub fn show_input_dialog(owner: HWND, title: &str, prompt: &str, initial: &str) 
         let _ = SetForegroundWindow(owner);
     }
 
-    delete_font(&mut state.font);
-    state.result.take()
+    let mut st = state.borrow_mut();
+    delete_font(&mut st.font);
+    st.result.take()
 }
 
 unsafe extern "system" fn input_dlg_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -180,28 +187,30 @@ unsafe extern "system" fn input_dlg_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize); }
         return LRESULT(1);
     }
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut InputState };
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<InputState>;
     if !ptr.is_null() {
-        let st = unsafe { &mut *ptr };
-        match msg {
-            WM_COMMAND => {
-                let id = (wparam.0 & 0xFFFF) as i32;
-                if id == ID_OK {
-                    st.result = Some(get_window_text(st.edit));
-                    st.done = true;
-                    return LRESULT(0);
-                } else if id == ID_CANCEL {
+        let cell = unsafe { &*ptr };
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            match msg {
+                WM_COMMAND => {
+                    let id = (wparam.0 & 0xFFFF) as i32;
+                    if id == ID_OK {
+                        st.result = Some(get_window_text(st.edit));
+                        st.done = true;
+                        return LRESULT(0);
+                    } else if id == ID_CANCEL {
+                        st.result = None;
+                        st.done = true;
+                        return LRESULT(0);
+                    }
+                }
+                WM_CLOSE => {
                     st.result = None;
                     st.done = true;
                     return LRESULT(0);
                 }
+                _ => {}
             }
-            WM_CLOSE => {
-                st.result = None;
-                st.done = true;
-                return LRESULT(0);
-            }
-            _ => {}
         }
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -268,7 +277,7 @@ pub fn show_shortcut_dialog(owner: HWND, settings: &Settings) -> Option<Shortcut
     let x = orc.left + (orc.right - orc.left - w) / 2;
     let y = orc.top + (orc.bottom - orc.top - h) / 2;
 
-    let mut state = Box::new(ShortcutDlgState {
+    let state = Box::new(RefCell::new(ShortcutDlgState {
         font: create_ui_font(dpi, 100),
         lb_actions: HWND::default(),
         lb_keys: HWND::default(),
@@ -280,8 +289,8 @@ pub fn show_shortcut_dialog(owner: HWND, settings: &Settings) -> Option<Shortcut
         selected_idx: 0,
         ok: false,
         done: false,
-    });
-    let state_ptr = &mut *state as *mut ShortcutDlgState;
+    }));
+    let state_ptr = &*state as *const RefCell<ShortcutDlgState>;
     let wtitle = to_wide("ショートカットキーの設定");
 
     let hwnd = unsafe {
@@ -296,7 +305,7 @@ pub fn show_shortcut_dialog(owner: HWND, settings: &Settings) -> Option<Shortcut
         .unwrap_or_default()
     };
     if hwnd.is_invalid() {
-        delete_font(&mut state.font);
+        delete_font(&mut state.borrow_mut().font);
         return None;
     }
 
@@ -307,6 +316,7 @@ pub fn show_shortcut_dialog(owner: HWND, settings: &Settings) -> Option<Shortcut
     let wbtn = to_wide("BUTTON");
 
     unsafe {
+        let font = state.borrow().font;
         let mk = |cls_w: &[u16], text: &str, ex: WINDOW_EX_STYLE, style: WINDOW_STYLE, cx, cy, cw, ch, id: i32| -> HWND {
             let wt = to_wide(text);
             let h = CreateWindowExW(
@@ -316,7 +326,7 @@ pub fn show_shortcut_dialog(owner: HWND, settings: &Settings) -> Option<Shortcut
                 if id > 0 { HMENU(id as isize as *mut _) } else { HMENU::default() },
                 hinst, None,
             ).unwrap_or_default();
-            set_font(h, state.font, false);
+            set_font(h, font, false);
             h
         };
 
@@ -325,28 +335,28 @@ pub fn show_shortcut_dialog(owner: HWND, settings: &Settings) -> Option<Shortcut
         let right_w = scale_dpi(300, dpi);
 
         mk(&wstatic, "機能一覧:", WINDOW_EX_STYLE(0), WINDOW_STYLE(0), pad, pad, left_w, scale_dpi(20, dpi), 0);
-        state.lb_actions = mk(
+        let lb_actions = mk(
             &wlistbox, "", WS_EX_CLIENTEDGE,
             WS_VSCROLL | WS_TABSTOP | WINDOW_STYLE((LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32),
             pad, scale_dpi(34, dpi), left_w, scale_dpi(310, dpi), ID_SC_LIST,
         );
 
         mk(&wstatic, "割り当て済みのキー:", WINDOW_EX_STYLE(0), WINDOW_STYLE(0), right_x, pad, right_w, scale_dpi(20, dpi), 0);
-        state.lb_keys = mk(
+        let lb_keys = mk(
             &wlistbox, "", WS_EX_CLIENTEDGE,
             WS_VSCROLL | WS_TABSTOP | WINDOW_STYLE((LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32),
             right_x, scale_dpi(34, dpi), right_w, scale_dpi(120, dpi), ID_SC_KEYS,
         );
 
         mk(&wstatic, "新しいキー（押す／Ctrl+ホイール）:", WINDOW_EX_STYLE(0), WINDOW_STYLE(0), right_x, scale_dpi(164, dpi), right_w, scale_dpi(20, dpi), 0);
-        state.ed_capture = mk(
+        let ed_capture = mk(
             &wedit, "", WS_EX_CLIENTEDGE,
             WS_TABSTOP | WINDOW_STYLE((ES_READONLY | ES_AUTOHSCROLL) as u32),
             right_x, scale_dpi(186, dpi), right_w, scale_dpi(26, dpi), ID_SC_CAPTURE,
         );
         let cue = to_wide("ここをクリックしてキーを押す／Ctrl+ホイール");
         SendMessageW(
-            state.ed_capture,
+            ed_capture,
             windows::Win32::UI::Controls::EM_SETCUEBANNER,
             WPARAM(1),
             LPARAM(cue.as_ptr() as isize),
@@ -358,31 +368,42 @@ pub fn show_shortcut_dialog(owner: HWND, settings: &Settings) -> Option<Shortcut
         mk(&wbtn, "すべて解除", WINDOW_EX_STYLE(0), WS_TABSTOP, right_x, scale_dpi(256, dpi), scale_dpi(140, dpi), bh, ID_SC_CLEAR);
         mk(&wbtn, "すべて初期値に戻す", WINDOW_EX_STYLE(0), WS_TABSTOP, right_x, scale_dpi(292, dpi), scale_dpi(160, dpi), bh, ID_SC_RESET);
 
-        // Everything / Neovim パス設定
         let ey = scale_dpi(358, dpi);
         mk(&wstatic, "Everything.exe（空欄で自動検出）:", WINDOW_EX_STYLE(0), WINDOW_STYLE(0), pad, ey, scale_dpi(260, dpi), scale_dpi(20, dpi), 0);
-        state.ed_everything = mk(&wedit, &settings.everything_path, WS_EX_CLIENTEDGE, WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32), pad, ey + scale_dpi(22, dpi), scale_dpi(540, dpi), scale_dpi(24, dpi), ID_SC_EVERYTHING);
+        let ed_everything = mk(&wedit, &settings.everything_path, WS_EX_CLIENTEDGE, WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32), pad, ey + scale_dpi(22, dpi), scale_dpi(540, dpi), scale_dpi(24, dpi), ID_SC_EVERYTHING);
         mk(&wbtn, "参照...", WINDOW_EX_STYLE(0), WS_TABSTOP, pad + scale_dpi(548, dpi), ey + scale_dpi(21, dpi), scale_dpi(74, dpi), scale_dpi(26, dpi), ID_SC_BROWSE_EV);
 
         let ny = scale_dpi(412, dpi);
         mk(&wstatic, "nvim.exe（空欄で自動検出）:", WINDOW_EX_STYLE(0), WINDOW_STYLE(0), pad, ny, scale_dpi(260, dpi), scale_dpi(20, dpi), 0);
-        state.ed_neovim = mk(&wedit, &settings.neovim_path, WS_EX_CLIENTEDGE, WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32), pad, ny + scale_dpi(22, dpi), scale_dpi(540, dpi), scale_dpi(24, dpi), ID_SC_NEOVIM);
+        let ed_neovim = mk(&wedit, &settings.neovim_path, WS_EX_CLIENTEDGE, WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32), pad, ny + scale_dpi(22, dpi), scale_dpi(540, dpi), scale_dpi(24, dpi), ID_SC_NEOVIM);
         mk(&wbtn, "参照...", WINDOW_EX_STYLE(0), WS_TABSTOP, pad + scale_dpi(548, dpi), ny + scale_dpi(21, dpi), scale_dpi(74, dpi), scale_dpi(26, dpi), ID_SC_BROWSE_NV);
 
-        // OK / キャンセル
         let by = scale_dpi(466, dpi);
         mk(&wbtn, "OK", WINDOW_EX_STYLE(0), WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), pad + scale_dpi(446, dpi), by, scale_dpi(84, dpi), bh, ID_SC_OK);
         mk(&wbtn, "キャンセル", WINDOW_EX_STYLE(0), WS_TABSTOP, pad + scale_dpi(538, dpi), by, scale_dpi(84, dpi), bh, ID_SC_CANCEL);
 
-        refresh_action_list(&mut state);
-        SendMessageW(state.lb_actions, LB_SETCURSEL, WPARAM(0), LPARAM(0));
-        refresh_key_list(&mut state);
+        {
+            let mut st = state.borrow_mut();
+            st.lb_actions = lb_actions;
+            st.lb_keys = lb_keys;
+            st.ed_capture = ed_capture;
+            st.ed_everything = ed_everything;
+            st.ed_neovim = ed_neovim;
+            refresh_action_list(&st);
+            SendMessageW(lb_actions, LB_SETCURSEL, WPARAM(0), LPARAM(0));
+            refresh_key_list(&st);
+        }
 
         let _ = EnableWindow(owner, false);
         let mut msg = MSG::default();
-        while !state.done && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while !state.borrow().done {
+            let has_msg = GetMessageW(&mut msg, None, 0, 0).as_bool();
+            if !has_msg {
+                PostQuitMessage(msg.wParam.0 as i32);
+                break;
+            }
             let focused = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus();
-            let capture_focused = focused == state.ed_capture;
+            let capture_focused = focused == ed_capture;
             if capture_focused && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
                 let vk = msg.wParam.0 as i32;
                 let mut mods = 0i32;
@@ -393,34 +414,34 @@ pub fn show_shortcut_dialog(owner: HWND, settings: &Settings) -> Option<Shortcut
                 let is_mod_only = matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C);
                 if vk != 0x1B && !is_mod_only {
                     if shortcuts::is_allowed(key) {
-                        state.captured_key = key;
-                        set_window_text(state.ed_capture, &shortcuts::label_key(key));
+                        state.borrow_mut().captured_key = key;
+                        set_window_text(ed_capture, &shortcuts::label_key(key));
                     } else {
-                        state.captured_key = KEY_NONE;
+                        state.borrow_mut().captured_key = KEY_NONE;
                         let hint = if shortcuts::menu_zoom_direction(key) != 0 {
                             "Ctrl+＋/－ はメニュー拡大縮小専用です"
                         } else {
                             "Ctrl / Alt / F1〜F24 等を指定してください"
                         };
-                        set_window_text(state.ed_capture, hint);
+                        set_window_text(ed_capture, hint);
                     }
                     continue;
                 }
-            } else if (capture_focused || msg.hwnd == state.ed_capture) && msg.message == WM_MOUSEWHEEL {
+            } else if (capture_focused || msg.hwnd == ed_capture) && msg.message == WM_MOUSEWHEEL {
                 let delta = ((msg.wParam.0 >> 16) as u16) as i16;
-                let mk = (msg.wParam.0 & 0xFFFF) as u32;
+                let mk_bits = (msg.wParam.0 & 0xFFFF) as u32;
                 let mut mods = 0i32;
-                if (mk & 0x0008) != 0 || (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 { mods |= MOD_CONTROL; }
-                if (mk & 0x0004) != 0 || (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 { mods |= MOD_SHIFT; }
+                if (mk_bits & 0x0008) != 0 || (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 { mods |= MOD_CONTROL; }
+                if (mk_bits & 0x0004) != 0 || (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 { mods |= MOD_SHIFT; }
                 if (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 { mods |= MOD_ALT; }
                 let key = (if delta > 0 { WHEEL_UP } else { WHEEL_DOWN }) | mods;
                 if shortcuts::is_allowed(key) {
-                    state.captured_key = key;
-                    set_window_text(state.ed_capture, &shortcuts::label_key(key));
+                    state.borrow_mut().captured_key = key;
+                    set_window_text(ed_capture, &shortcuts::label_key(key));
                     continue;
                 } else {
-                    state.captured_key = KEY_NONE;
-                    set_window_text(state.ed_capture, "ホイールは Ctrl 等の修飾キーと一緒に回してください");
+                    state.borrow_mut().captured_key = KEY_NONE;
+                    set_window_text(ed_capture, "ホイールは Ctrl 等の修飾キーと一緒に回してください");
                     continue;
                 }
             }
@@ -431,18 +452,21 @@ pub fn show_shortcut_dialog(owner: HWND, settings: &Settings) -> Option<Shortcut
         }
 
         let _ = EnableWindow(owner, true);
-        let res = if state.ok {
-            Some(ShortcutDialogResult {
-                bindings: state.bindings.clone(),
-                everything_path: get_window_text(state.ed_everything).trim().to_string(),
-                neovim_path: get_window_text(state.ed_neovim).trim().to_string(),
-            })
-        } else {
-            None
+        let res = {
+            let st = state.borrow();
+            if st.ok {
+                Some(ShortcutDialogResult {
+                    bindings: st.bindings.clone(),
+                    everything_path: get_window_text(st.ed_everything).trim().to_string(),
+                    neovim_path: get_window_text(st.ed_neovim).trim().to_string(),
+                })
+            } else {
+                None
+            }
         };
         let _ = DestroyWindow(hwnd);
         let _ = SetForegroundWindow(owner);
-        delete_font(&mut state.font);
+        delete_font(&mut state.borrow_mut().font);
         res
     }
 }
@@ -470,7 +494,7 @@ fn current_keys(st: &ShortcutDlgState, idx: usize) -> Vec<i32> {
     shortcuts::keys_for(&tmp, def)
 }
 
-fn refresh_action_list(st: &mut ShortcutDlgState) {
+fn refresh_action_list(st: &ShortcutDlgState) {
     let tmp = Settings { shortcut_keys: st.bindings.clone(), ..Settings::default() };
     unsafe {
         SendMessageW(st.lb_actions, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
@@ -488,7 +512,7 @@ fn refresh_action_list(st: &mut ShortcutDlgState) {
     }
 }
 
-fn refresh_key_list(st: &mut ShortcutDlgState) {
+fn refresh_key_list(st: &ShortcutDlgState) {
     let keys = current_keys(st, st.selected_idx);
     unsafe {
         SendMessageW(st.lb_keys, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
@@ -518,7 +542,7 @@ fn browse_exe(owner: HWND, filter_label: &str) -> Option<String> {
         lpstrFilter: PCWSTR(filter.as_ptr()),
         lpstrFile: windows::core::PWSTR(file_buf.as_mut_ptr()),
         nMaxFile: file_buf.len() as u32,
-        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
         ..Default::default()
     };
     if unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
@@ -534,78 +558,105 @@ unsafe extern "system" fn sc_dlg_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize); }
         return LRESULT(1);
     }
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ShortcutDlgState };
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<ShortcutDlgState>;
     if !ptr.is_null() {
-        let st = unsafe { &mut *ptr };
+        let cell = unsafe { &*ptr };
         match msg {
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as i32;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-                match id {
-                    ID_SC_LIST if code == LBN_SELCHANGE => {
-                        let sel = unsafe { SendMessageW(st.lb_actions, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
-                        if sel >= 0 && (sel as usize) < ALL_SHORTCUTS.len() {
-                            st.selected_idx = sel as usize;
-                            refresh_key_list(st);
+                enum ModalAction {
+                    None,
+                    BrowseEverything(HWND),
+                    BrowseNeovim(HWND),
+                    ShowError(String),
+                }
+                let modal = {
+                    let Ok(mut st) = cell.try_borrow_mut() else { return LRESULT(0) };
+                    match id {
+                        ID_SC_LIST if code == LBN_SELCHANGE => {
+                            let sel = unsafe { SendMessageW(st.lb_actions, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
+                            if sel >= 0 && (sel as usize) < ALL_SHORTCUTS.len() {
+                                st.selected_idx = sel as usize;
+                                refresh_key_list(&st);
+                            }
+                            ModalAction::None
                         }
-                    }
-                    ID_SC_ADD => {
-                        if !try_add_captured(st) {
-                            unsafe { let _ = SetFocus(st.ed_capture); }
+                        ID_SC_ADD => {
+                            if !try_add_captured(&mut st) {
+                                unsafe { let _ = SetFocus(st.ed_capture); }
+                            }
+                            ModalAction::None
                         }
-                    }
-                    ID_SC_REMOVE => {
-                        let ksel = unsafe { SendMessageW(st.lb_keys, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
-                        let mut list = current_keys(st, st.selected_idx);
-                        if ksel >= 0 && (ksel as usize) < list.len() {
-                            list.remove(ksel as usize);
-                            st.bindings.insert(ALL_SHORTCUTS[st.selected_idx].id.to_string(), list);
-                            refresh_action_list(st);
-                            refresh_key_list(st);
+                        ID_SC_REMOVE => {
+                            let ksel = unsafe { SendMessageW(st.lb_keys, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
+                            let mut list = current_keys(&st, st.selected_idx);
+                            if ksel >= 0 && (ksel as usize) < list.len() {
+                                list.remove(ksel as usize);
+                                let key_id = ALL_SHORTCUTS[st.selected_idx].id.to_string();
+                                st.bindings.insert(key_id, list);
+                                refresh_action_list(&st);
+                                refresh_key_list(&st);
+                            }
+                            ModalAction::None
                         }
-                    }
-                    ID_SC_CLEAR => {
-                        st.bindings.insert(ALL_SHORTCUTS[st.selected_idx].id.to_string(), Vec::new());
-                        refresh_action_list(st);
-                        refresh_key_list(st);
-                    }
-                    ID_SC_RESET => {
-                        st.bindings.clear();
-                        refresh_action_list(st);
-                        refresh_key_list(st);
-                    }
-                    ID_SC_BROWSE_EV => {
-                        if let Some(p) = browse_exe(hwnd, "Everything (Everything.exe)") {
-                            set_window_text(st.ed_everything, &p);
+                        ID_SC_CLEAR => {
+                            let key_id = ALL_SHORTCUTS[st.selected_idx].id.to_string();
+                            st.bindings.insert(key_id, Vec::new());
+                            refresh_action_list(&st);
+                            refresh_key_list(&st);
+                            ModalAction::None
                         }
-                    }
-                    ID_SC_BROWSE_NV => {
-                        if let Some(p) = browse_exe(hwnd, "Neovim (nvim.exe)") {
-                            set_window_text(st.ed_neovim, &p);
+                        ID_SC_RESET => {
+                            st.bindings.clear();
+                            refresh_action_list(&st);
+                            refresh_key_list(&st);
+                            ModalAction::None
                         }
-                    }
-                    ID_SC_OK => {
-                        // 「追加」を押し忘れて直接 OK を押した場合も、入力欄のキーを取り込む
-                        let _ = try_add_captured(st);
-                        let tmp = Settings { shortcut_keys: st.bindings.clone(), ..Settings::default() };
-                        if let Some(err) = shortcuts::validate(&tmp) {
-                            msg_box(hwnd, &err, "ショートカットキーの設定", MB_OK | MB_ICONWARNING);
-                        } else {
-                            st.ok = true;
+                        ID_SC_BROWSE_EV => ModalAction::BrowseEverything(st.ed_everything),
+                        ID_SC_BROWSE_NV => ModalAction::BrowseNeovim(st.ed_neovim),
+                        ID_SC_OK => {
+                            let _ = try_add_captured(&mut st);
+                            let tmp = Settings { shortcut_keys: st.bindings.clone(), ..Settings::default() };
+                            if let Some(err) = shortcuts::validate(&tmp) {
+                                ModalAction::ShowError(err)
+                            } else {
+                                st.ok = true;
+                                st.done = true;
+                                ModalAction::None
+                            }
+                        }
+                        ID_SC_CANCEL => {
+                            st.ok = false;
                             st.done = true;
+                            ModalAction::None
+                        }
+                        _ => ModalAction::None,
+                    }
+                };
+                match modal {
+                    ModalAction::None => {}
+                    ModalAction::BrowseEverything(ed) => {
+                        if let Some(p) = browse_exe(hwnd, "Everything (Everything.exe)") {
+                            set_window_text(ed, &p);
                         }
                     }
-                    ID_SC_CANCEL => {
-                        st.ok = false;
-                        st.done = true;
+                    ModalAction::BrowseNeovim(ed) => {
+                        if let Some(p) = browse_exe(hwnd, "Neovim (nvim.exe)") {
+                            set_window_text(ed, &p);
+                        }
                     }
-                    _ => {}
+                    ModalAction::ShowError(err) => {
+                        msg_box(hwnd, &err, "ショートカットキーの設定", MB_OK | MB_ICONWARNING);
+                    }
                 }
                 return LRESULT(0);
             }
             WM_CLOSE => {
-                st.ok = false;
-                st.done = true;
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.ok = false;
+                    st.done = true;
+                }
                 return LRESULT(0);
             }
             _ => {}

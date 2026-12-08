@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HFONT, InvalidateRect, ScreenToClient};
@@ -30,8 +29,8 @@ use crate::ui_helpers::{
     set_font, set_window_text, unscale_dpi, window_dpi,
 };
 use crate::winutil::{
-    expand_env_vars, filetime_to_local_str, parent_dir,
-    tick_ms, to_wide, trim_end_sep, user_profile_dir,
+    expand_env_vars, filetime_to_local_str, from_wide_slice, parent_dir, starts_with_ignore_ascii_case,
+    tick_ms, to_wide, to_wide_into, trim_end_sep, user_profile_dir,
 };
 use crate::zip_support;
 use crate::search::SearchInfo;
@@ -41,7 +40,7 @@ use crate::winutil::path_equals as path_eq;
 fn relative_location(root: &str, parent: &str) -> String {
     let r = trim_end_sep(root);
     let p = trim_end_sep(parent);
-    if p.len() >= r.len() && p[..r.len()].eq_ignore_ascii_case(r) {
+    if starts_with_ignore_ascii_case(p, r) {
         let rest = p[r.len()..].trim_start_matches('\\');
         if p.len() == r.len() {
             return ".".to_string();
@@ -121,18 +120,18 @@ impl TabSession {
 }
 
 struct WatcherHandle {
-    // 監視スレッドがフォルダーを開いたら入る（0 = まだ開いていない）
-    dir_handle: Arc<AtomicIsize>,
+    dir_handle: Arc<Mutex<Option<isize>>>,
     stop: Arc<AtomicBool>,
 }
 
 impl WatcherHandle {
     fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        let h = self.dir_handle.load(Ordering::SeqCst);
-        if h != 0 {
-            unsafe {
-                let _ = CancelIoEx(HANDLE(h as *mut _), None);
+        if let Ok(g) = self.dir_handle.lock() {
+            if let Some(h) = *g {
+                unsafe {
+                    let _ = CancelIoEx(HANDLE(h as *mut _), None);
+                }
             }
         }
     }
@@ -145,7 +144,6 @@ impl Drop for WatcherHandle {
 }
 
 pub struct FilePane {
-    pub pane_index: usize, // 0 or 1
     pub base_id: isize,
     pub main_hwnd: HWND,
     pub active_bar: HWND,
@@ -175,9 +173,9 @@ pub struct FilePane {
     pub forward_stack: Vec<String>,
     pub cut_paths: HashSet<String>,
     pub overlays: HashMap<String, i32>,
-    pub overlay_pending: HashSet<String>,
     pub any_overlay: bool,
     pub overlay_token: u64,
+    pub overlay_gen: Arc<AtomicU64>,
     pub drive_space_text: String,
     pub drive_space_version: u64,
     pub nav_version: u64,
@@ -244,7 +242,7 @@ impl FilePane {
             &wlv,
             "",
             WINDOW_EX_STYLE(0),
-            WS_TABSTOP | WINDOW_STYLE(LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_EDITLABELS),
+            WS_TABSTOP | WINDOW_STYLE(LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_EDITLABELS | LVS_SHAREIMAGELISTS),
             OFF_LIST,
         );
         let lbl_status = mk(&wstatic, "", WINDOW_EX_STYLE(0), WINDOW_STYLE(SS_CENTERIMAGE | SS_ENDELLIPSIS), OFF_STATUS);
@@ -264,7 +262,6 @@ impl FilePane {
         }
 
         let mut pane = Self {
-            pane_index,
             base_id,
             main_hwnd: parent,
             active_bar,
@@ -294,9 +291,9 @@ impl FilePane {
             forward_stack: Vec::new(),
             cut_paths: HashSet::new(),
             overlays: HashMap::new(),
-            overlay_pending: HashSet::new(),
             any_overlay: false,
             overlay_token: 0,
+            overlay_gen: Arc::new(AtomicU64::new(0)),
             drive_space_text: String::new(),
             drive_space_version: 0,
             nav_version: 0,
@@ -646,6 +643,8 @@ impl FilePane {
             self.forward_stack.clear();
         }
         self.folder_size_status = None;
+        self.overlay_token = self.overlay_token.wrapping_add(1);
+        self.overlay_gen.store(self.overlay_token, Ordering::Relaxed);
         self.overlays.clear();
         self.any_overlay = false;
         self.current_path = info.root.clone();
@@ -662,7 +661,7 @@ impl FilePane {
         self.update_buttons();
     }
 
-    /// 見つかった分を足す（選択とスクロール位置はそのまま）。
+    /// 見つかった分を足す（選択とスクロール位置はそのまま、検索中は全件再ソートせず末尾に追記）。
     pub fn append_search_results(&mut self, mut found: Vec<FileEntry>, scanned: u64) {
         if let Some(s) = &mut self.search {
             s.scanned_dirs = scanned;
@@ -671,10 +670,28 @@ impl FilePane {
             self.update_status();
             return;
         }
-        let sel = self.selected_keys();
-        let top = self.top_index();
+        let start = self.all_entries.len();
         self.all_entries.append(&mut found);
-        self.rebuild_view(Some(&sel), top, false);
+        let filter = get_window_text(self.txt_filter);
+        let filter = if self.grep_mode && self.search.is_none() { String::new() } else { filter };
+        if filter.trim().is_empty() {
+            self.view.extend(start..self.all_entries.len());
+        } else {
+            for i in start..self.all_entries.len() {
+                if dir_reader::matches_filter(&self.all_entries[i].name, &filter) {
+                    self.view.push(i);
+                }
+            }
+        }
+        unsafe {
+            SendMessageW(
+                self.list,
+                LVM_SETITEMCOUNT,
+                WPARAM(self.view.len()),
+                LPARAM((LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize),
+            );
+        }
+        self.update_status();
     }
 
     /// 検索結果の表示をやめる（普通のフォルダー表示に戻るとき）。
@@ -708,6 +725,8 @@ impl FilePane {
         self.stop_watcher();
         // 前のタブの読み込み・検索結果が後から届いても捨てる
         self.nav_version = self.nav_version.wrapping_add(1);
+        self.overlay_token = self.overlay_token.wrapping_add(1);
+        self.overlay_gen.store(self.overlay_token, Ordering::Relaxed);
         self.search = s.search.clone();
         self.set_location_column(self.search.is_some());
         if let Some(c) = self.load_cancel.take() { c.store(true, Ordering::Relaxed); }
@@ -848,7 +867,7 @@ impl FilePane {
                 },
                 _ => String::new(),
             };
-            self.disp_buf = to_wide(&text);
+            to_wide_into(&text, &mut self.disp_buf);
             let max = (disp.item.cchTextMax as usize).saturating_sub(1);
             let copy_len = (self.disp_buf.len().saturating_sub(1)).min(max);
             if !disp.item.pszText.0.is_null() && max > 0 {
@@ -916,12 +935,10 @@ impl FilePane {
         let wpath = to_wide(path);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
-        let dir_handle = Arc::new(AtomicIsize::new(0));
+        let dir_handle = Arc::new(Mutex::new(None));
         let dir_handle_clone = Arc::clone(&dir_handle);
-        let main_hwnd = self.main_hwnd.0 as isize;
-        let tx2 = tx.clone();
+        let _ = tx;
 
-        // フォルダーを開く処理も監視スレッドで行う（WSL やネットワーク上では開くだけで時間がかかることがある）
         std::thread::spawn(move || {
             let handle = unsafe {
                 CreateFileW(
@@ -936,11 +953,12 @@ impl FilePane {
             };
             let Ok(handle) = handle else { return };
             let h_raw = handle.0 as isize;
-            dir_handle_clone.store(h_raw, Ordering::SeqCst);
-            if stop_clone.load(Ordering::SeqCst) {
-                dir_handle_clone.store(0, Ordering::SeqCst);
-                unsafe { let _ = windows::Win32::Foundation::CloseHandle(handle); }
-                return;
+            if let Ok(mut g) = dir_handle_clone.lock() {
+                if stop_clone.load(Ordering::SeqCst) {
+                    unsafe { let _ = windows::Win32::Foundation::CloseHandle(handle); }
+                    return;
+                }
+                *g = Some(h_raw);
             }
             let mut buf = vec![0u8; 32 * 1024];
             let mut returned = 0u32;
@@ -965,13 +983,13 @@ impl FilePane {
                 if stop_clone.load(Ordering::Relaxed) || ok.is_err() {
                     break;
                 }
-                let notify_fn = || {};
-                let _ = notify_fn;
-                post_ui_callback(main_hwnd, &tx2, || {});
                 on_change();
             }
-            dir_handle_clone.store(0, Ordering::SeqCst);
-            unsafe { let _ = windows::Win32::Foundation::CloseHandle(HANDLE(h_raw as *mut _)); }
+            if let Ok(mut g) = dir_handle_clone.lock() {
+                if let Some(h) = g.take() {
+                    unsafe { let _ = windows::Win32::Foundation::CloseHandle(HANDLE(h as *mut _)); }
+                }
+            }
         });
 
         self.watcher = Some(WatcherHandle { dir_handle, stop });
@@ -1008,13 +1026,15 @@ impl FilePane {
         }
         self.overlay_token = self.overlay_token.wrapping_add(1);
         let token = self.overlay_token;
+        self.overlay_gen.store(token, Ordering::Relaxed);
+        let gen_ref = Arc::clone(&self.overlay_gen);
         let folder = self.current_path.clone();
         let main_hwnd = self.main_hwnd.0 as isize;
         let tx2 = tx.clone();
         overlay_service::query(OverlayRequest {
             folder,
             names,
-            is_wanted: Box::new(|| true),
+            is_wanted: Box::new(move || gen_ref.load(Ordering::Relaxed) == token),
             done: Box::new(move |res| {
                 if let Some(list) = res {
                     post_ui_callback(main_hwnd, &tx2, move || on_done(token, list));
@@ -1180,27 +1200,68 @@ impl FilePane {
     }
 }
 
-fn folder_size_recursive(path: &str, cancel: &AtomicBool) -> u64 {
-    if cancel.load(Ordering::Relaxed) {
-        return 0;
-    }
-    let mut total = 0u64;
-    let Ok(entries) = dir_reader::read_directory(path, true, cancel) else {
-        return 0;
+fn folder_size_recursive(root: &str, cancel: &AtomicBool) -> u64 {
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
     };
-    for e in entries {
+    use crate::entry::FILE_ATTRIBUTE_DIRECTORY;
+    use crate::winutil::combine_path;
+
+    struct Guard(HANDLE);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe { let _ = FindClose(self.0); }
+        }
+    }
+
+    let mut total = 0u64;
+    let mut stack = vec![trim_end_sep(root).to_string()];
+    let mut wpat = Vec::with_capacity(260);
+    let mut data = WIN32_FIND_DATAW::default();
+
+    while let Some(dir) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             return total;
         }
-        if e.location_path.is_some() {
+        let pat = combine_path(&dir, "*");
+        to_wide_into(&pat, &mut wpat);
+        let Ok(handle) = (unsafe {
+            FindFirstFileExW(
+                PCWSTR(wpat.as_ptr()),
+                FindExInfoBasic,
+                &mut data as *mut _ as *mut _,
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        }) else {
+            continue;
+        };
+        if handle == INVALID_HANDLE_VALUE {
             continue;
         }
-        if e.is_dir {
-            if (e.attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-                total = total.saturating_add(folder_size_recursive(&e.full_path(), cancel));
+        let _guard = Guard(handle);
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return total;
             }
-        } else {
-            total = total.saturating_add(e.size);
+            let name = from_wide_slice(&data.cFileName);
+            if name != "." && name != ".." {
+                let attr = data.dwFileAttributes;
+                if (attr & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    if (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+                        stack.push(combine_path(&dir, &name));
+                    }
+                } else {
+                    let sz = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                    total = total.saturating_add(sz);
+                }
+            }
+            if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
+                break;
+            }
         }
     }
     total
@@ -1230,10 +1291,4 @@ pub fn parent_or_computer(path: &str) -> Option<String> {
         return Some(COMPUTER_PATH.to_string());
     }
     None
-}
-
-pub fn is_existing_target(path: &str) -> bool {
-    computer::is_computer_path(Some(path))
-        || Path::new(path).exists()
-        || zip_support::try_split(path).is_some()
 }

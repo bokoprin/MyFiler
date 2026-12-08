@@ -12,31 +12,28 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const COPYDATA_QUERY2W: usize = 18;
 const IPC_IS_DB_LOADED: usize = 401;
-const REPLY_ID: u32 = 0x4D46_5345; // 受け取りの目印（任意の値）
+const REPLY_ID: u32 = 0x4D46_5345;
 
 const REQ_NAME: u32 = 0x1;
 const REQ_PATH: u32 = 0x2;
 const REQ_SIZE: u32 = 0x10;
 const REQ_DATE_MODIFIED: u32 = 0x40;
 const REQ_ATTRIBUTES: u32 = 0x100;
-// 属性は Everything の既定では索引に無く、問い合わせると極端に遅くなるので頼まない（こちらで調べる）
 const REQUEST: u32 = REQ_NAME | REQ_PATH | REQ_SIZE | REQ_DATE_MODIFIED;
 const ITEM_FOLDER: u32 = 0x1;
 const SORT_NAME_ASCENDING: u32 = 1;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+const SEND_TIMEOUT_MS: u32 = 2000;
 
 pub struct Item {
     pub name: String,
-    /// 親フォルダーのフルパス
     pub path: String,
     pub is_dir: bool,
     pub size: u64,
     pub modified_ft: u64,
-    pub attributes: u32,
 }
 
 pub struct Page {
-    /// 条件に合う全件数
     pub total: u32,
     pub items: Vec<Item>,
 }
@@ -82,8 +79,19 @@ impl Client {
     /// Everything が起動していて索引の読み込みが済んでいれば接続する。
     pub fn connect() -> Option<Client> {
         let everything = find_everything()?;
-        let loaded = unsafe { SendMessageW(everything, WM_USER, WPARAM(IPC_IS_DB_LOADED), LPARAM(0)) };
-        if loaded.0 == 0 {
+        let mut loaded: usize = 0;
+        let ok = unsafe {
+            SendMessageTimeoutW(
+                everything,
+                WM_USER,
+                WPARAM(IPC_IS_DB_LOADED),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                SEND_TIMEOUT_MS,
+                Some(&mut loaded),
+            )
+        };
+        if ok.0 == 0 || loaded == 0 {
             return None;
         }
         unsafe {
@@ -110,10 +118,19 @@ impl Client {
         }
         let cds = COPYDATASTRUCT { dwData: COPYDATA_QUERY2W, cbData: buf.len() as u32, lpData: buf.as_ptr() as *mut _ };
         REPLY.with(|r| *r.borrow_mut() = None);
-        let ok = unsafe {
-            SendMessageW(self.everything, WM_COPYDATA, WPARAM(self.reply.0 as usize), LPARAM(&cds as *const _ as isize))
+        let mut res: usize = 0;
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                self.everything,
+                WM_COPYDATA,
+                WPARAM(self.reply.0 as usize),
+                LPARAM(&cds as *const _ as isize),
+                SMTO_ABORTIFHUNG,
+                SEND_TIMEOUT_MS,
+                Some(&mut res),
+            )
         };
-        if ok.0 == 0 {
+        if sent.0 == 0 || res == 0 {
             return None;
         }
         let start = Instant::now();
@@ -143,20 +160,25 @@ impl Drop for Client {
 }
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    b.get(at..at + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    let end = at.checked_add(4)?;
+    b.get(at..end).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 fn u64_at(b: &[u8], at: usize) -> Option<u64> {
-    b.get(at..at + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+    let end = at.checked_add(8)?;
+    b.get(at..end).map(|s| u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
 }
 
 /// 文字列（文字数 DWORD + UTF-16 + 終端 NUL）を読み、次の位置を返す。
 fn str_at(b: &[u8], at: usize) -> Option<(String, usize)> {
     let len = u32_at(b, at)? as usize;
-    let s = at + 4;
-    let bytes = b.get(s..s + len * 2)?;
+    let s = at.checked_add(4)?;
+    let byte_len = len.checked_mul(2)?;
+    let end = s.checked_add(byte_len)?;
+    let next = end.checked_add(2)?;
+    let bytes = b.get(s..end)?;
     let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    Some((String::from_utf16_lossy(&units), s + (len + 1) * 2))
+    Some((String::from_utf16_lossy(&units), next))
 }
 
 /// EVERYTHING_IPC_LIST2 を読む。
@@ -167,38 +189,35 @@ fn parse(b: &[u8]) -> Option<Page> {
     if request & (REQ_NAME | REQ_PATH) != (REQ_NAME | REQ_PATH) {
         return None;
     }
-    let mut items = Vec::with_capacity(num);
+    let mut items = Vec::with_capacity(num.min(100_000));
     for i in 0..num {
-        let flags = u32_at(b, 20 + i * 8)?;
-        let mut p = u32_at(b, 24 + i * 8)? as usize;
-        // データは要求フラグの小さいビット順に並ぶ
+        let entry_off = 20usize.checked_add(i.checked_mul(8)?)?;
+        let flags = u32_at(b, entry_off)?;
+        let mut p = u32_at(b, entry_off.checked_add(4)?)? as usize;
         let (name, n) = str_at(b, p)?;
         p = n;
         let (path, n) = str_at(b, p)?;
         p = n;
         let mut size = 0u64;
         let mut modified_ft = 0u64;
-        let mut attributes = 0u32;
         if request & REQ_SIZE != 0 {
             size = u64_at(b, p)?;
-            p += 8;
+            p = p.checked_add(8)?;
         }
         if request & REQ_DATE_MODIFIED != 0 {
             modified_ft = u64_at(b, p)?;
-            p += 8;
+            p = p.checked_add(8)?;
         }
         if request & REQ_ATTRIBUTES != 0 {
-            attributes = u32_at(b, p)?;
+            let _ = u32_at(b, p)?;
         }
         let is_dir = flags & ITEM_FOLDER != 0;
         items.push(Item {
             name,
             path,
             is_dir,
-            // 不明なときは -1 が入る
             size: if is_dir || size == u64::MAX { 0 } else { size },
             modified_ft: if modified_ft == u64::MAX { 0 } else { modified_ft },
-            attributes: if attributes == u32::MAX { 0 } else { attributes },
         });
     }
     Some(Page { total, items })

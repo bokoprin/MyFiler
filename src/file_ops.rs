@@ -148,18 +148,6 @@ pub fn plan_delete(paths: &[String], permanent: bool) -> Option<PlannedOp> {
     Some(PlannedOp { func: FO_DELETE, sources: paths.to_vec(), dest: None, flags })
 }
 
-pub fn copy(owner: HWND, sources: &[String], dest_dir: &str) -> bool {
-    plan_copy(sources, dest_dir).map(|op| run_sync(owner, &op)).unwrap_or(false)
-}
-
-pub fn move_items(owner: HWND, sources: &[String], dest_dir: &str) -> bool {
-    plan_move(sources, dest_dir).map(|op| run_sync(owner, &op)).unwrap_or(false)
-}
-
-pub fn delete_items(owner: HWND, paths: &[String], permanent: bool) -> bool {
-    plan_delete(paths, permanent).map(|op| run_sync(owner, &op)).unwrap_or(false)
-}
-
 pub fn rename_item(owner: HWND, path: &str, new_name: &str) -> bool {
     let dir = parent_dir(path).unwrap_or_default();
     let dest = combine_path(&dir, new_name);

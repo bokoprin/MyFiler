@@ -1,4 +1,4 @@
-﻿# MyFiler (Rust / Win32 ネイティブ) を publish フォルダーにビルドする。
+﻿# MyFiler (Rust / Pure Win32) を publish フォルダーにビルドする。
 # 使い方:  powershell -ExecutionPolicy Bypass -File publish.ps1
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
@@ -14,8 +14,6 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $pubDir = Join-Path $PSScriptRoot 'publish'
 if (-not (Test-Path $pubDir)) { New-Item -ItemType Directory $pubDir | Out-Null }
-# 旧 .NET 版の残骸があれば掃除して単一 exe にする
-Get-ChildItem $pubDir -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 Copy-Item (Join-Path $PSScriptRoot 'target\release\MyFiler.exe') (Join-Path $pubDir 'MyFiler.exe') -Force
 
 Write-Host ""

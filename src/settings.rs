@@ -4,8 +4,12 @@ use std::path::Path;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde::de::{self, MapAccess, Visitor};
 use serde::ser::SerializeMap;
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::{
+    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+};
 use crate::shortcuts::{self, MOD_ALT, MOD_CONTROL, VK_F4};
-use crate::winutil::{combine_path, log_error, settings_dir};
+use crate::winutil::{combine_path, log_error, settings_dir, to_wide};
 
 pub const ZOOM_STEPS: &[i32] = &[10, 20, 25, 50];
 
@@ -33,7 +37,7 @@ fn default_zoom_percent() -> i32 { 100 }
 fn default_zoom_step() -> i32 { 10 }
 fn default_active_tab_color() -> u32 { 0x00D6F9FF } // COLORREF for #FFF9D6
 
-/// C# 版 %APPDATA%\MyFiler\settings.json と 100% 互換の設定構造体。
+/// `%APPDATA%\MyFiler\settings.json` の設定構造体。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Settings {
@@ -201,17 +205,22 @@ impl Settings {
     }
 
     pub fn load() -> Self {
+        Self::try_load().unwrap_or_default()
+    }
+
+    fn try_load() -> Option<Self> {
         let path = Self::file_path();
-        if let Ok(bytes) = fs::read(&path) {
-            match serde_json::from_slice::<Settings>(&bytes) {
-                Ok(mut s) => {
-                    s.normalize();
-                    return s;
-                }
-                Err(e) => log_error(&format!("Settings.load: {}", e)),
+        let bytes = fs::read(&path).ok()?;
+        match serde_json::from_slice::<Settings>(&bytes) {
+            Ok(mut s) => {
+                s.normalize();
+                Some(s)
+            }
+            Err(e) => {
+                log_error(&format!("Settings.load: {}", e));
+                None
             }
         }
-        Settings::default()
     }
 
     pub fn normalize(&mut self) {
@@ -292,22 +301,26 @@ impl Settings {
         let path = Self::file_path();
         let mut to_save = self.clone();
         if Path::new(&path).exists() {
-            let latest = Self::load();
-            if !save_shortcuts {
-                to_save.shortcut_keys = latest.shortcut_keys;
-                to_save.shortcut_version = 2;
-                to_save.everything_path = latest.everything_path;
-                to_save.neovim_path = latest.neovim_path;
-            }
-            if !save_zoom {
-                to_save.content_zoom_percent = latest.content_zoom_percent;
-                to_save.menu_zoom_percent = latest.menu_zoom_percent;
-            }
-            if !save_column_widths {
-                to_save.list_column_widths = latest.list_column_widths;
-            }
-            if !save_tab_color {
-                to_save.active_tab_color = latest.active_tab_color;
+            if let Some(latest) = Self::try_load() {
+                if !save_shortcuts {
+                    to_save.shortcut_keys = latest.shortcut_keys;
+                    to_save.shortcut_version = 2;
+                    to_save.everything_path = latest.everything_path;
+                    to_save.neovim_path = latest.neovim_path;
+                }
+                if !save_zoom {
+                    to_save.content_zoom_percent = latest.content_zoom_percent;
+                    to_save.menu_zoom_percent = latest.menu_zoom_percent;
+                }
+                if !save_column_widths {
+                    to_save.list_column_widths = latest.list_column_widths;
+                }
+                if !save_tab_color {
+                    to_save.active_tab_color = latest.active_tab_color;
+                }
+            } else {
+                // 既存ファイルが壊れている／読めない場合は自前のメモリ値で無条件上書きしない
+                return;
             }
         }
         let dir = settings_dir();
@@ -315,7 +328,7 @@ impl Settings {
             log_error(&format!("Settings.save mkdir: {}", e));
             return;
         }
-        let tmp = combine_path(&dir, &format!("settings-{}.tmp", crate::winutil::tick_ms()));
+        let tmp = combine_path(&dir, &format!("settings-{}-{}.tmp", std::process::id(), crate::winutil::tick_ms()));
         match serde_json::to_string_pretty(&to_save) {
             Ok(json) => {
                 if let Err(e) = fs::write(&tmp, json.as_bytes()) {
@@ -323,13 +336,18 @@ impl Settings {
                     let _ = fs::remove_file(&tmp);
                     return;
                 }
-                if let Err(e) = fs::rename(&tmp, &path) {
-                    // Windows 上で既存ファイルがある場合のフォールバック
-                    let _ = fs::copy(&tmp, &path);
+                let wtmp = to_wide(&tmp);
+                let wpath = to_wide(&path);
+                let ok = unsafe {
+                    MoveFileExW(
+                        PCWSTR(wtmp.as_ptr()),
+                        PCWSTR(wpath.as_ptr()),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                    )
+                };
+                if let Err(e) = ok {
                     let _ = fs::remove_file(&tmp);
-                    if !Path::new(&path).exists() {
-                        log_error(&format!("Settings.save rename: {}", e));
-                    }
+                    log_error(&format!("Settings.save MoveFileExW: {}", e));
                 }
             }
             Err(e) => log_error(&format!("Settings.save serialize: {}", e)),

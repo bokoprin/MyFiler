@@ -221,6 +221,7 @@ pub fn warm_up(file: String, folder: String) {
                 }
             }
         }
+        unsafe { windows::Win32::System::Ole::OleUninitialize(); }
     });
 }
 

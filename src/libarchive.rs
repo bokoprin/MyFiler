@@ -21,7 +21,6 @@ struct Api {
     entry_size: unsafe extern "C" fn(Ent) -> i64,
     entry_mtime: unsafe extern "C" fn(Ent) -> i64,
     entry_filetype: unsafe extern "C" fn(Ent) -> u32,
-    entry_is_encrypted: unsafe extern "C" fn(Ent) -> i32,
     read_data: unsafe extern "C" fn(Arch, *mut c_void, usize) -> isize,
     read_free: unsafe extern "C" fn(Arch) -> i32,
     error_string: unsafe extern "C" fn(Arch) -> *const u8,
@@ -56,7 +55,6 @@ fn api() -> Option<&'static Api> {
             entry_size: f!(s!("archive_entry_size")),
             entry_mtime: f!(s!("archive_entry_mtime")),
             entry_filetype: f!(s!("archive_entry_filetype")),
-            entry_is_encrypted: f!(s!("archive_entry_is_encrypted")),
             read_data: f!(s!("archive_read_data")),
             read_free: f!(s!("archive_read_free")),
             error_string: f!(s!("archive_error_string")),
@@ -73,7 +71,6 @@ pub struct Entry {
     pub size: u64,
     /// FILETIME（UTC, 100ns 単位）
     pub modified_ft: u64,
-    pub encrypted: bool,
 }
 
 pub struct Reader {
@@ -167,7 +164,6 @@ impl Reader {
                 is_dir,
                 size: (self.api.entry_size)(e).max(0) as u64,
                 modified_ft,
-                encrypted: (self.api.entry_is_encrypted)(e) > 0,
             }))
         }
     }

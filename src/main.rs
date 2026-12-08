@@ -1,5 +1,4 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
-#![allow(dead_code)]
 
 mod breadcrumb;
 mod computer;

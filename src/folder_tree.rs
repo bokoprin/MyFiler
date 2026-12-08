@@ -44,8 +44,6 @@ pub struct FolderTree {
     nodes: HashMap<isize, NodeData>,
     tooltips: HashMap<isize, String>,
     loading: HashMap<isize, bool>,
-    pending_sync: Option<String>,
-    sync_version: u64,
     pub hover_item: isize,
     pub hover_since: u64,
 }
@@ -83,8 +81,6 @@ impl FolderTree {
             nodes: HashMap::new(),
             tooltips: HashMap::new(),
             loading: HashMap::new(),
-            pending_sync: None,
-            sync_version: 0,
             hover_item: 0,
             hover_since: 0,
         }
@@ -187,7 +183,13 @@ impl FolderTree {
         self.loading.remove(&item);
     }
 
-    pub fn build(&mut self, favorites: &[String], tx: &mpsc::Sender<Box<dyn FnOnce() + Send>>, on_drives_ready: impl FnOnce(Vec<DriveSnapshot>) + Send + 'static) {
+    pub fn build(
+        &mut self,
+        favorites: &[String],
+        tx: &mpsc::Sender<Box<dyn FnOnce() + Send>>,
+        on_drives_ready: impl FnOnce(Vec<DriveSnapshot>) + Send + 'static,
+        on_drive_space: impl Fn(isize, String) + Send + Sync + 'static,
+    ) {
         self.built = true;
         unsafe {
             SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(0), LPARAM(0));
@@ -235,7 +237,7 @@ impl FolderTree {
         );
 
         if let Some(drives) = computer::take_prefetched_drives_if_ready() {
-            self.populate_drives(&drives, tx);
+            self.populate_drives(&drives, tx, on_drive_space);
             self.expand(self.pc_root);
         } else {
             let main_hwnd = self.main_hwnd.0 as isize;
@@ -253,12 +255,18 @@ impl FolderTree {
         }
     }
 
-    pub fn populate_drives(&mut self, drives: &[DriveSnapshot], tx: &mpsc::Sender<Box<dyn FnOnce() + Send>>) {
+    pub fn populate_drives(
+        &mut self,
+        drives: &[DriveSnapshot],
+        tx: &mpsc::Sender<Box<dyn FnOnce() + Send>>,
+        on_drive_space: impl Fn(isize, String) + Send + Sync + 'static,
+    ) {
         if self.pc_root == 0 {
             return;
         }
         self.clear_children(self.pc_root);
         let folder_img = icon_cache::folder_index();
+        let on_drive_space = std::sync::Arc::new(on_drive_space);
         for d in drives {
             let img = if d.drive_type == DRIVE_FIXED { icon_cache::for_path(&d.root) } else { folder_img };
             let h = self.insert_node(
@@ -280,13 +288,11 @@ impl FolderTree {
                 let root = d.root.clone();
                 let main_hwnd = self.main_hwnd.0 as isize;
                 let tx2 = tx.clone();
+                let cb = std::sync::Arc::clone(&on_drive_space);
                 std::thread::spawn(move || {
                     if let Some((free, total)) = drive_space::get_cached_or_read(&root) {
                         let desc = drive_space::describe(free, total);
-                        post_ui_callback(main_hwnd, &tx2, move || {
-                            // ツールチップ更新は main_window 側で tree.set_tooltip を呼ぶか、直接マップ更新
-                            let _ = (h, desc);
-                        });
+                        post_ui_callback(main_hwnd, &tx2, move || cb(h, desc));
                     }
                 });
             }
@@ -443,10 +449,6 @@ impl FolderTree {
 
     pub fn node_path(&self, hitem: isize) -> Option<String> {
         self.nodes.get(&hitem).and_then(|d| d.path.clone())
-    }
-
-    pub fn node_data(&self, hitem: isize) -> Option<&NodeData> {
-        self.nodes.get(&hitem)
     }
 
     pub fn hit_test_screen(&self, screen_pt: POINT) -> isize {

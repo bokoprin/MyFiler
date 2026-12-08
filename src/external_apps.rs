@@ -133,10 +133,6 @@ fn wsl_exe_path() -> String {
 /// AutoHotkey はこのタイトルのときだけ Esc で IME をオフにするため、タイトルを固定する。
 pub const NEOVIM_TITLE: &str = "Neovim";
 
-/// WSL 側の nvim を起動するコマンド（実行ファイルと引数）。
-/// Windows Terminal があれば、Neovim の Space n と同じく「Neovim」プロファイルの新しいウィンドウで、
-/// タイトルを「Neovim」に固定して開く。wt は引数中の「;」をコマンド区切りとして扱うため「\;」にする。
-/// Windows Terminal が無ければ wsl.exe を直接起動する（Windows が新しいコンソールを割り当てる）。
 pub fn wsl_neovim_command(wsl: &str, folder: &str, windows_terminal: Option<&str>) -> (String, Vec<String>) {
     let mut args: Vec<String> = Vec::new();
     let folder = match try_parse_wsl_path(folder) {
@@ -173,6 +169,17 @@ pub fn find_windows_terminal() -> Option<String> {
 }
 
 pub fn open_neovim(configured: &str, folder: &str) -> Result<(), String> {
+    // ユーザーが nvim.exe のパスを明示設定している場合は（WSL UNC パスでない限り）それを優先
+    if !configured.trim().is_empty() && try_parse_wsl_path(folder).is_none() {
+        let exe = find_neovim(configured)
+            .ok_or_else(|| "指定された nvim.exe が見つかりません。オプション → ショートカットキーの設定 を確認してください。".to_string())?;
+        Command::new(&exe)
+            .arg(".")
+            .current_dir(folder)
+            .spawn()
+            .map_err(|e| format!("Neovimを起動できませんでした。\n{}", e))?;
+        return Ok(());
+    }
     let wsl = wsl_exe_path();
     if can_open_in_wsl(folder) {
         if Path::new(&wsl).is_file() {
@@ -256,7 +263,6 @@ mod tests {
         let (exe, args) = wsl_neovim_command("wsl.exe", r"\\wsl.localhost\Ubuntu\home\me\src", None);
         assert_eq!(exe, "wsl.exe");
         assert_eq!(args, ["-d", "Ubuntu", "--cd", "/home/me/src", "--exec", "bash", "-lic", NEOVIM_IN_TMUX]);
-        // Windows Terminal があれば、タイトル固定の「Neovim」ウィンドウで開く（AutoHotkey が Esc で IME をオフにする）。
         let (exe, args) = wsl_neovim_command(r"C:\Windows\System32\wsl.exe", r"C:\work\a;b", Some("wt.exe"));
         assert_eq!(exe, "wt.exe");
         assert_eq!(

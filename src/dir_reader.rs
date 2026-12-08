@@ -33,28 +33,14 @@ pub fn read_directory(path: &str, show_hidden: bool, cancel: &AtomicBool) -> Res
                 size: 0,
                 computed_folder_size: None,
                 modified_ft: 0,
-                attributes: FILE_ATTRIBUTE_DIRECTORY,
                 zip_inner: None,
             });
         }
         return Ok(out);
     }
 
-    let full = std::fs::canonicalize(path)
-        .ok()
-        .and_then(|p| {
-            let s = p.to_string_lossy().into_owned();
-            // \\?\C:\... のプレフィックスを通常のパスに戻す（\\?\UNC\server\share -> \\server\share）
-            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-                Some(format!(r"\\{}", rest))
-            } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-                Some(rest.to_string())
-            } else {
-                Some(s)
-            }
-        })
-        .unwrap_or_else(|| path.to_string());
-
+    // ジャンクションやシンボリックリンク経由で開いた場合も元のパスを維持する
+    let full = trim_end_sep(path).to_string();
     let pattern = combine_path(&full, "*");
     let wpat = to_wide(&pattern);
     let mut data = WIN32_FIND_DATAW::default();
@@ -106,7 +92,6 @@ pub fn read_directory(path: &str, show_hidden: bool, cancel: &AtomicBool) -> Res
                     size,
                     computed_folder_size: None,
                     modified_ft: filetime_to_u64(data.ftLastWriteTime),
-                    attributes: attr,
                     zip_inner: None,
                 });
             }
@@ -130,7 +115,6 @@ pub fn read_directory(path: &str, show_hidden: bool, cancel: &AtomicBool) -> Res
             size: 0,
             computed_folder_size: None,
             modified_ft: 0,
-            attributes: 0,
             zip_inner: None,
         });
     }
@@ -143,9 +127,17 @@ pub fn matches_filter(name: &str, filter: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    let name_lower = name.to_lowercase();
+    let name_lower = if name.is_ascii() {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_lowercase()
+    };
     for term in trimmed.split_whitespace() {
-        let t = term.to_lowercase();
+        let t = if term.is_ascii() {
+            term.to_ascii_lowercase()
+        } else {
+            term.to_lowercase()
+        };
         if t.contains('*') || t.contains('?') {
             if !wildcard_match(&t, &name_lower) {
                 return false;
@@ -207,7 +199,6 @@ pub fn prefetch(path: &str, show_hidden: bool) {
     }
     let key = key_of(path);
     let p_owned = path.to_string();
-    // 存在確認もこのスレッドで行う（起動処理はこの関数の戻りを待つため、WSL やネットワーク上のパスで待たせない）
     let handle = std::thread::spawn(move || {
         if !is_computer_path(Some(&p_owned)) && !Path::new(&p_owned).exists() {
             return Err("not found".to_string());

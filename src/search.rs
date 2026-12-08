@@ -248,10 +248,23 @@ fn long_path(path: &str) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
-/// ハンドルを開かない GetFileAttributesW で属性を軽く調べる。無ければ None。
+/// ハンドルを開かない GetFileAttributesW で属性を軽く調べる（スタックバッファ優先でヒープ確保を回避）。無ければ None。
 fn file_attributes(path: &str) -> Option<u32> {
-    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-    let a = unsafe { windows::Win32::Storage::FileSystem::GetFileAttributesW(windows::core::PCWSTR(wide.as_ptr())) };
+    let mut stack = [0u16; 320];
+    let mut heap = Vec::new();
+    let mut n = 0usize;
+    for u in path.encode_utf16() {
+        if n + 1 >= stack.len() {
+            heap.extend(path.encode_utf16());
+            heap.push(0);
+            let a = unsafe { windows::Win32::Storage::FileSystem::GetFileAttributesW(windows::core::PCWSTR(heap.as_ptr())) };
+            return if a == u32::MAX { None } else { Some(a) };
+        }
+        stack[n] = u;
+        n += 1;
+    }
+    stack[n] = 0;
+    let a = unsafe { windows::Win32::Storage::FileSystem::GetFileAttributesW(windows::core::PCWSTR(stack.as_ptr())) };
     if a == u32::MAX { None } else { Some(a) }
 }
 
@@ -349,7 +362,6 @@ fn run_everything(
                 size: it.size,
                 computed_folder_size: None,
                 modified_ft: it.modified_ft,
-                attributes,
                 zip_inner: None,
             });
             total += 1;
@@ -426,7 +438,6 @@ pub fn run(
                     size: if is_dir { 0 } else { md.file_size() },
                     computed_folder_size: None,
                     modified_ft: md.last_write_time(),
-                    attributes: attrs,
                     zip_inner: None,
                 });
                 total += 1;

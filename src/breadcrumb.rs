@@ -1,7 +1,7 @@
 //! アドレスバーのパンくず表示（例: PC › C: › Windows › System32）。
 //! アドレス欄（EDIT）と同じ位置に重ねて表示し、区切りごとにクリックでそのフォルダーへ移動できる。
 //! 「›」をクリックするとその中のフォルダー一覧のメニュー、空いている所をクリックすると文字入力に切り替わる。
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
@@ -97,9 +97,9 @@ struct State {
     tracking: bool,
 }
 
-fn state(hwnd: HWND) -> Option<&'static mut State> {
-    let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut State;
-    if p.is_null() { None } else { Some(unsafe { &mut *p }) }
+fn state_cell(hwnd: HWND) -> Option<&'static RefCell<State>> {
+    let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<State>;
+    if p.is_null() { None } else { Some(unsafe { &*p }) }
 }
 
 /// パンくずのウィンドウを作る（parent の子、id はコマンド ID）。
@@ -127,7 +127,7 @@ pub fn create(parent: HWND, id: isize) -> HWND {
             None,
         )
         .unwrap_or_default();
-        let st = Box::new(State {
+        let st = Box::new(RefCell::new(State {
             font: HFONT::default(),
             segs: Vec::new(),
             items: Vec::new(),
@@ -135,19 +135,27 @@ pub fn create(parent: HWND, id: isize) -> HWND {
             hover: Part::None,
             pressed: Part::None,
             tracking: false,
-        });
+        }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
         hwnd
     }
 }
 
 pub fn set_path(hwnd: HWND, path: &str) {
-    let Some(st) = state(hwnd) else { return };
+    let Some(cell) = state_cell(hwnd) else { return };
     let segs = segments(path);
-    if segs != st.segs {
-        st.segs = segs;
-        st.hover = Part::None;
-        relayout(hwnd);
+    let changed = {
+        let Ok(mut st) = cell.try_borrow_mut() else { return };
+        if segs != st.segs {
+            st.segs = segs;
+            st.hover = Part::None;
+            relayout_state(hwnd, &mut st);
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
         unsafe { let _ = InvalidateRect(hwnd, None, true); }
     }
 }
@@ -162,9 +170,7 @@ fn text_width(hdc: HDC, s: &str) -> i32 {
 const CHEVRON: &str = "›";
 const OVERFLOW: &str = "«";
 
-/// 区切りの位置を計算する。幅が足りないときは左側の区切りを「«」にまとめる。
-fn relayout(hwnd: HWND) {
-    let Some(st) = state(hwnd) else { return };
+fn relayout_state(hwnd: HWND, st: &mut State) {
     let mut rc = RECT::default();
     unsafe { let _ = GetClientRect(hwnd, &mut rc); }
     let h = rc.bottom - rc.top;
@@ -199,6 +205,13 @@ fn relayout(hwnd: HWND) {
     }
 }
 
+fn relayout(hwnd: HWND) {
+    let Some(cell) = state_cell(hwnd) else { return };
+    if let Ok(mut st) = cell.try_borrow_mut() {
+        relayout_state(hwnd, &mut st);
+    }
+}
+
 fn hit(st: &State, x: i32, y: i32) -> Part {
     for it in &st.items {
         if x >= it.rc.left && x < it.rc.right && y >= it.rc.top && y < it.rc.bottom {
@@ -221,13 +234,13 @@ fn below_point(hwnd: HWND, rc: RECT) -> POINT {
 }
 
 fn paint(hwnd: HWND) {
-    let Some(st) = state(hwnd) else { return };
+    let Some(cell) = state_cell(hwnd) else { return };
+    let Ok(st) = cell.try_borrow() else { return };
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
-        // ちらつかないように裏で描いてから転送する
         let mem = CreateCompatibleDC(hdc);
         let bmp = CreateCompatibleBitmap(hdc, rc.right.max(1), rc.bottom.max(1));
         let old_bmp = SelectObject(mem, bmp);
@@ -237,9 +250,9 @@ fn paint(hwnd: HWND) {
 
         let old_font = SelectObject(mem, st.font);
         SetBkMode(mem, TRANSPARENT);
-        let hot_fill = CreateSolidBrush(COLORREF(0x00FFF3E5)); // RGB(229,243,255)
-        let hot_edge = CreateSolidBrush(COLORREF(0x00FFE8CC)); // RGB(204,232,255)
-        let down_fill = CreateSolidBrush(COLORREF(0x00F7E4CC)); // RGB(204,228,247)
+        let hot_fill = CreateSolidBrush(COLORREF(0x00FFF3E5));
+        let hot_edge = CreateSolidBrush(COLORREF(0x00FFE8CC));
+        let down_fill = CreateSolidBrush(COLORREF(0x00F7E4CC));
         for it in &st.items {
             let active = it.part == st.hover || (it.part == st.pressed && st.pressed != Part::None);
             if active {
@@ -248,13 +261,13 @@ fn paint(hwnd: HWND) {
                 FrameRect(mem, &it.rc, hot_edge);
             }
             let (text, color) = match it.part {
-                Part::Overflow => (OVERFLOW.to_string(), COLOR_GRAYTEXT),
-                Part::Label(i) => (st.segs[i].0.clone(), COLOR_WINDOWTEXT),
-                Part::Chevron(_) => (CHEVRON.to_string(), COLOR_GRAYTEXT),
+                Part::Overflow => (OVERFLOW, COLOR_GRAYTEXT),
+                Part::Label(i) => (st.segs[i].0.as_str(), COLOR_WINDOWTEXT),
+                Part::Chevron(_) => (CHEVRON, COLOR_GRAYTEXT),
                 Part::None => continue,
             };
             SetTextColor(mem, COLORREF(GetSysColor(color)));
-            let mut w = to_wide(&text);
+            let mut w = to_wide(text);
             w.pop();
             let mut r = it.rc;
             DrawTextW(mem, &mut w, &mut r, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -287,104 +300,160 @@ unsafe extern "system" fn crumb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             return LRESULT(0);
         }
         WM_SETFONT => {
-            if let Some(st) = state(hwnd) {
-                st.font = HFONT(wp.0 as *mut _);
+            if let Some(cell) = state_cell(hwnd) {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.font = HFONT(wp.0 as *mut _);
+                    relayout_state(hwnd, &mut st);
+                }
             }
-            relayout(hwnd);
             if lp.0 != 0 {
                 unsafe { let _ = InvalidateRect(hwnd, None, false); }
             }
             return LRESULT(0);
         }
         WM_GETFONT => {
-            return LRESULT(state(hwnd).map(|s| s.font.0 as isize).unwrap_or(0));
+            return LRESULT(
+                state_cell(hwnd)
+                    .and_then(|c| c.try_borrow().ok().map(|s| s.font.0 as isize))
+                    .unwrap_or(0),
+            );
         }
         WM_MOUSEMOVE => {
-            if let Some(st) = state(hwnd) {
-                if !st.tracking {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    unsafe { let _ = TrackMouseEvent(&mut tme); }
-                    st.tracking = true;
-                }
-                let h = hit(st, x, y);
-                if h != st.hover {
-                    st.hover = h;
-                    unsafe { let _ = InvalidateRect(hwnd, None, false); }
+            if let Some(cell) = state_cell(hwnd) {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    if !st.tracking {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        unsafe { let _ = TrackMouseEvent(&mut tme); }
+                        st.tracking = true;
+                    }
+                    let h = hit(&st, x, y);
+                    if h != st.hover {
+                        st.hover = h;
+                        unsafe { let _ = InvalidateRect(hwnd, None, false); }
+                    }
                 }
             }
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
-            if let Some(st) = state(hwnd) {
-                st.tracking = false;
-                if st.hover != Part::None {
-                    st.hover = Part::None;
-                    unsafe { let _ = InvalidateRect(hwnd, None, false); }
+            if let Some(cell) = state_cell(hwnd) {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.tracking = false;
+                    if st.hover != Part::None {
+                        st.hover = Part::None;
+                        unsafe { let _ = InvalidateRect(hwnd, None, false); }
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            if let Some(cell) = state_cell(hwnd) {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    if st.pressed != Part::None {
+                        st.pressed = Part::None;
+                        unsafe { let _ = InvalidateRect(hwnd, None, false); }
+                    }
                 }
             }
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
-            let Some(st) = state(hwnd) else { return LRESULT(0) };
-            let h = hit(st, x, y);
-            let rc = st.items.iter().find(|it| it.part == h).map(|it| it.rc).unwrap_or_default();
-            match h {
-                Part::None => fire(hwnd, CrumbAction::Edit),
-                Part::Label(_) => {
-                    // 離したときに移動する（押したまま外へ出たら取り消し）
-                    st.pressed = h;
-                    unsafe {
-                        SetCapture(hwnd);
-                        let _ = InvalidateRect(hwnd, None, false);
+            let Some(cell) = state_cell(hwnd) else { return LRESULT(0) };
+            enum DownAct {
+                Edit,
+                Capture,
+                Chevron(String, RECT),
+                Overflow(Vec<(String, String)>, RECT),
+            }
+            let act = {
+                let Ok(mut st) = cell.try_borrow_mut() else { return LRESULT(0) };
+                let h = hit(&st, x, y);
+                let rc = st.items.iter().find(|it| it.part == h).map(|it| it.rc).unwrap_or_default();
+                match h {
+                    Part::None => DownAct::Edit,
+                    Part::Label(_) => {
+                        st.pressed = h;
+                        DownAct::Capture
+                    }
+                    Part::Chevron(i) => {
+                        st.pressed = h;
+                        DownAct::Chevron(st.segs[i].1.clone(), rc)
+                    }
+                    Part::Overflow => {
+                        DownAct::Overflow(st.segs[..st.first_shown].to_vec(), rc)
                     }
                 }
-                Part::Chevron(i) => {
-                    let path = st.segs[i].1.clone();
-                    st.pressed = h;
-                    unsafe { let _ = InvalidateRect(hwnd, None, false); let _ = UpdateWindow(hwnd); }
+            };
+            match act {
+                DownAct::Edit => fire(hwnd, CrumbAction::Edit),
+                DownAct::Capture => unsafe {
+                    SetCapture(hwnd);
+                    let _ = InvalidateRect(hwnd, None, false);
+                },
+                DownAct::Chevron(path, rc) => {
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                        let _ = UpdateWindow(hwnd);
+                    }
                     fire(hwnd, CrumbAction::Children(path, below_point(hwnd, rc)));
-                    if let Some(st) = state(hwnd) {
-                        st.pressed = Part::None;
-                        st.hover = Part::None;
+                    if let Some(cell) = state_cell(hwnd) {
+                        if let Ok(mut st) = cell.try_borrow_mut() {
+                            st.pressed = Part::None;
+                            st.hover = Part::None;
+                        }
                     }
                     unsafe { let _ = InvalidateRect(hwnd, None, false); }
                 }
-                Part::Overflow => {
-                    let hidden: Vec<(String, String)> = st.segs[..st.first_shown].to_vec();
+                DownAct::Overflow(hidden, rc) => {
                     fire(hwnd, CrumbAction::Hidden(hidden, below_point(hwnd, rc)));
                 }
             }
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            let Some(st) = state(hwnd) else { return LRESULT(0) };
-            let pressed = std::mem::replace(&mut st.pressed, Part::None);
-            if let Part::Label(i) = pressed {
-                unsafe { let _ = ReleaseCapture(); }
-                let path = st.segs[i].1.clone();
-                let inside = hit(st, x, y) == pressed;
-                unsafe { let _ = InvalidateRect(hwnd, None, false); }
-                if inside {
-                    fire(hwnd, CrumbAction::Navigate(path));
+            let Some(cell) = state_cell(hwnd) else { return LRESULT(0) };
+            let nav_path = {
+                let Ok(mut st) = cell.try_borrow_mut() else { return LRESULT(0) };
+                let pressed = std::mem::replace(&mut st.pressed, Part::None);
+                if let Part::Label(i) = pressed {
+                    let inside = hit(&st, x, y) == pressed;
+                    if inside { Some(st.segs[i].1.clone()) } else { None }
+                } else {
+                    None
                 }
+            };
+            unsafe {
+                let _ = ReleaseCapture();
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            if let Some(path) = nav_path {
+                fire(hwnd, CrumbAction::Navigate(path));
             }
             return LRESULT(0);
         }
         WM_MBUTTONUP => {
-            let Some(st) = state(hwnd) else { return LRESULT(0) };
-            if let Part::Label(i) = hit(st, x, y) {
-                let path = st.segs[i].1.clone();
+            let Some(cell) = state_cell(hwnd) else { return LRESULT(0) };
+            let new_tab = {
+                let Ok(st) = cell.try_borrow() else { return LRESULT(0) };
+                if let Part::Label(i) = hit(&st, x, y) {
+                    Some(st.segs[i].1.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(path) = new_tab {
                 fire(hwnd, CrumbAction::NewTab(path));
             }
             return LRESULT(0);
         }
         WM_NCDESTROY => {
-            let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut State;
+            let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut RefCell<State>;
             if !p.is_null() {
                 unsafe {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -406,7 +475,6 @@ pub fn popup_list(owner: HWND, items: &[String], pt: POINT) -> Option<usize> {
         let hmenu = CreatePopupMenu().ok()?;
         for (i, s) in items.iter().enumerate() {
             let w = to_wide(&s.replace('&', "&&"));
-            // 長い一覧は画面の高さで折り返す
             let flags = if i > 0 && i % 40 == 0 { MF_STRING | MF_MENUBARBREAK } else { MF_STRING };
             let _ = AppendMenuW(hmenu, flags, i + 1, PCWSTR(w.as_ptr()));
         }

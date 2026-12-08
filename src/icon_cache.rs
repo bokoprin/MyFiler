@@ -3,12 +3,13 @@ use std::sync::{Mutex, OnceLock};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, SelectObject,
+    CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Controls::{
-    IImageList, ImageList_Create, ImageList_Destroy,
-    ImageList_ReplaceIcon, HIMAGELIST, ILC_COLOR32, ILC_MASK, ILD_TRANSPARENT,
+    IImageList, ImageList_Create, ImageList_Destroy, ImageList_ReplaceIcon, HIMAGELIST,
+    ILC_COLOR32, ILC_MASK, ILD_TRANSPARENT,
 };
 use windows::Win32::UI::Shell::{
     SHGetFileInfoW, SHGetImageList, SHParseDisplayName, SHFILEINFOW, SHGFI_PIDL,
@@ -16,8 +17,8 @@ use windows::Win32::UI::Shell::{
     SHIL_SMALL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CopyImage, DestroyIcon, DrawIconEx, GetSystemMetrics, PostMessageW, DI_NORMAL, HICON,
-    IMAGE_ICON, LR_COPYRETURNORG, SM_CXICON, SM_CXSMICON, WM_APP,
+    CopyImage, CreateIconIndirect, DestroyIcon, DrawIconEx, GetSystemMetrics, PostMessageW,
+    DI_NORMAL, HICON, ICONINFO, IMAGE_ICON, LR_COPYRETURNORG, SM_CXICON, SM_CXSMICON, WM_APP,
 };
 use crate::computer::is_computer_path;
 use crate::entry::FileEntry;
@@ -78,9 +79,6 @@ fn ready_queue() -> &'static Mutex<Vec<PendingIconResult>> {
 }
 
 /// システムイメージリストを起動時に一度だけ準備する（shell32 の FileIconInit、序数 660）。
-/// 準備前に SHGetFileInfo を呼ぶと、起動直後に一時的に失敗することがあるため、アイコンや種類名を取りに行く
-/// 専用スレッド（shell_worker）の最初の仕事として済ませておく。ログオン直後などは時間がかかることがあるので、
-/// メインスレッドでは行わない。
 pub fn init_system_icons() {
     let _ = shell_worker::post(init_system_icons_sync);
 }
@@ -115,12 +113,13 @@ pub fn icon_size() -> i32 {
     state().lock().map(|s| s.size).unwrap_or(16)
 }
 
-/// アイコンサイズを変更する。サイズが変わったら HIMAGELIST を作り直して true を返す。
-pub fn set_icon_size(size: i32) -> bool {
+/// アイコンサイズを変更する。サイズが変わったら新しい HIMAGELIST を用意し、
+/// コントロールへ差し替えた後に破棄すべき旧 HIMAGELIST を Some(...) で返す。
+pub fn set_icon_size(size: i32) -> Option<HIMAGELIST> {
     let size = size.clamp(MIN_ICON_SIZE, MAX_ICON_SIZE);
-    let mut s = state().lock().unwrap();
+    let mut s = state().lock().ok()?;
     if s.size == size {
-        return false;
+        return None;
     }
     s.generation = s.generation.wrapping_add(1);
     s.size = size;
@@ -132,24 +131,29 @@ pub fn set_icon_size(size: i32) -> bool {
             unsafe { let _ = DestroyIcon(HICON(h as *mut _)); }
         }
     }
-    if s.himl != 0 {
-        unsafe { let _ = ImageList_Destroy(HIMAGELIST(s.himl)); }
-    }
+    let old_himl = s.himl;
     let new_himl = unsafe { ImageList_Create(size, size, ILC_COLOR32 | ILC_MASK, 32, 32) };
     s.himl = new_himl.0 as isize;
-    true
+    Some(HIMAGELIST(old_himl))
+}
+
+/// すべての ListView/TreeView から外した後の旧 HIMAGELIST を破棄する。
+pub fn destroy_himl(himl: HIMAGELIST) {
+    if !himl.is_invalid() {
+        unsafe { let _ = ImageList_Destroy(himl); }
+    }
 }
 
 /// バックグラウンドで取得完了したアイコンを UI スレッドの ImageList へ反映する。
 pub fn drain_ready_icons() -> bool {
     let items: Vec<PendingIconResult> = {
-        let mut q = ready_queue().lock().unwrap();
+        let Ok(mut q) = ready_queue().lock() else { return false };
         if q.is_empty() {
             return false;
         }
         std::mem::take(&mut *q)
     };
-    let mut s = state().lock().unwrap();
+    let Ok(mut s) = state().lock() else { return false };
     let mut changed = false;
     for item in items {
         s.pending_icons.remove(&item.key);
@@ -193,13 +197,18 @@ pub fn for_entry(e: &FileEntry) -> i32 {
     if e.is_dir {
         return folder_index();
     }
-    let ext = e.ext().to_lowercase();
+    let ext_raw = e.ext();
+    let ext = if ext_raw.is_ascii() {
+        ext_raw.to_ascii_lowercase()
+    } else {
+        ext_raw.to_lowercase()
+    };
     let query = format!("x{}", ext);
     get_icon(&ext, &query, 0x80, true)
 }
 
 fn get_icon(key: &str, query: &str, attr: u32, use_attr: bool) -> i32 {
-    let mut s = state().lock().unwrap();
+    let Ok(mut s) = state().lock() else { return -1 };
     if let Some(&idx) = s.icon_map.get(key) {
         return idx;
     }
@@ -217,8 +226,6 @@ fn get_icon(key: &str, query: &str, attr: u32, use_attr: bool) -> i32 {
     drop(s);
 
     let ok = shell_worker::post(move || {
-        // 起動直後などは SHGetFileInfo が一時的に失敗することがある。失敗はキャッシュされて
-        // その種類のアイコンがずっと出なくなるため、少し待って何度かやり直す。
         let mut hicon = load_hicon(&query_owned, attr, use_attr, size);
         for wait_ms in [50u64, 150, 300] {
             if !hicon.is_invalid() {
@@ -233,6 +240,8 @@ fn get_icon(key: &str, query: &str, attr: u32, use_attr: bool) -> i32 {
                 key: key_owned,
                 hicon: hicon.0 as isize,
             });
+        } else if !hicon.is_invalid() {
+            unsafe { let _ = DestroyIcon(hicon); }
         }
         if notify != 0 {
             unsafe {
@@ -258,18 +267,23 @@ pub fn type_name(e: &FileEntry) -> String {
     if e.is_dir {
         return "ファイル フォルダー".to_string();
     }
-    let ext = e.ext().to_lowercase();
+    let ext_raw = e.ext();
+    let ext = if ext_raw.is_ascii() {
+        ext_raw.to_ascii_lowercase()
+    } else {
+        ext_raw.to_lowercase()
+    };
     if let Ok(tm) = type_map().lock() {
         if let Some(cached) = tm.get(&ext) {
             return cached.clone();
         }
     }
-    let should_query = {
-        let mut s = state().lock().unwrap();
-        s.pending_types.len() < 512 && s.pending_types.insert(ext.clone())
+    let (should_query, notify) = if let Ok(mut s) = state().lock() {
+        (s.pending_types.len() < 512 && s.pending_types.insert(ext.clone()), s.notify_hwnd)
+    } else {
+        (false, 0)
     };
     if should_query {
-        let notify = state().lock().map(|s| s.notify_hwnd).unwrap_or(0);
         let ext_owned = ext.clone();
         let _ = shell_worker::post(move || {
             let name = read_type_sync(&ext_owned);
@@ -365,9 +379,6 @@ fn load_hicon(query: &str, attr: u32, use_attr: bool, size: i32) -> HICON {
         };
         r != 0
     };
-    // SHGFI_SYSICONINDEX の戻り値はシステムイメージリストのハンドル。WSL のフォルダー（\\wsl.localhost\...）を
-    // 開いた直後などは、アイコン番号（iIcon）は正しく返るのに戻り値だけ 0 になることがある。
-    // 戻り値だけで失敗とすると、その結果がキャッシュされてフォルダーのアイコンがずっと出ないため、番号が取れていれば使う。
     let ok = ok || info.iIcon >= 0;
     if !ok {
         return HICON::default();
@@ -383,7 +394,6 @@ pub fn from_system_list(index: i32, size: i32) -> HICON {
     if hicon.is_invalid() {
         return HICON::default();
     }
-    // 必要なサイズにリサイズ（CopyImage で高品質スケーリング）
     let resized = unsafe {
         CopyImage(
             windows::Win32::Foundation::HANDLE(hicon.0),
@@ -410,7 +420,7 @@ pub fn with_overlay(base_index: i32, overlay_icon: i32) -> i32 {
         return base_index;
     }
     let key = ((base_index as u64) << 32) | (overlay_icon as u32 as u64);
-    let mut s = state().lock().unwrap();
+    let Ok(mut s) = state().lock() else { return base_index };
     if let Some(&cached) = s.overlay_map.get(&key) {
         return cached;
     }
@@ -427,7 +437,6 @@ pub fn with_overlay(base_index: i32, overlay_icon: i32) -> i32 {
         s.overlay_map.insert(key, base_index);
         return base_index;
     }
-    // GDI でベースアイコン＋オーバーレイアイコンを合成して ImageList へ追加
     let composite = compose_icons(HICON(base_h as *mut _), overlay_h, size);
     unsafe { let _ = DestroyIcon(overlay_h); }
     let result = if !composite.is_invalid() {
@@ -442,11 +451,11 @@ pub fn with_overlay(base_index: i32, overlay_icon: i32) -> i32 {
 }
 
 fn compose_icons(base: HICON, overlay: HICON, size: i32) -> HICON {
-    use windows::Win32::Graphics::Gdi::{CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS};
-    use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
     unsafe {
         let hdc = CreateCompatibleDC(None);
-        if hdc.is_invalid() { return HICON::default(); }
+        if hdc.is_invalid() {
+            return HICON::default();
+        }
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -469,7 +478,11 @@ fn compose_icons(base: HICON, overlay: HICON, size: i32) -> HICON {
         let _ = DrawIconEx(hdc, 0, 0, base, size, size, 0, None, DI_NORMAL);
         let _ = DrawIconEx(hdc, 0, 0, overlay, size, size, 0, None, DI_NORMAL);
         SelectObject(hdc, old);
-        let hbm_mask = CreateCompatibleBitmap(hdc, size, size);
+
+        // 1bpp モノクロマスクを 0 クリア（32bpp カラービットマップのアルファチャンネルが有効になる）
+        let stride = (((size as usize + 15) / 16) * 2).max(2);
+        let zero_mask = vec![0u8; stride * size.max(1) as usize];
+        let hbm_mask = CreateBitmap(size, size, 1, 1, Some(zero_mask.as_ptr() as *const _));
         let info = ICONINFO {
             fIcon: true.into(),
             xHotspot: 0,
@@ -479,7 +492,9 @@ fn compose_icons(base: HICON, overlay: HICON, size: i32) -> HICON {
         };
         let icon = CreateIconIndirect(&info).unwrap_or_default();
         let _ = DeleteObject(hbm_color);
-        let _ = DeleteObject(hbm_mask);
+        if !hbm_mask.is_invalid() {
+            let _ = DeleteObject(hbm_mask);
+        }
         let _ = DeleteDC(hdc);
         icon
     }

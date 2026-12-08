@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use crate::settings::Settings;
 
-/// WinForms `Keys` ビットマスクと 100% 互換のキー表現（settings.json をそのまま共有できる）。
+/// 修飾キー＋仮想キーコードのビットマスク表現（settings.json 保存形式と同一）。
 pub const KEY_NONE: i32 = 0;
 pub const MOD_SHIFT: i32 = 0x10000;
 pub const MOD_CONTROL: i32 = 0x20000;
@@ -12,7 +12,7 @@ pub const MOD_MASK: i32 = !KEY_CODE_MASK;
 pub const WHEEL_UP: i32 = 0x1000;
 pub const WHEEL_DOWN: i32 = 0x1001;
 
-// Win32 VK コード（WinForms Keys 下位16ビットと同一）
+// Win32 VK コード（下位 16 ビット）
 pub const VK_BACK: i32 = 0x08;
 pub const VK_TAB: i32 = 0x09;
 pub const VK_RETURN: i32 = 0x0D;

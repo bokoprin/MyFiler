@@ -21,7 +21,6 @@ pub struct FileEntry {
     pub computed_folder_size: Option<u64>,
     /// UTC FILETIME (100ns 単位、0 = 日時なし)
     pub modified_ft: u64,
-    pub attributes: u32,
     /// ZIP 内の項目なら ZIP 内パス（"dir/file.txt"）。通常は None。
     pub zip_inner: Option<String>,
 }
@@ -55,9 +54,6 @@ impl FileEntry {
         }
     }
 
-    pub fn is_hidden(&self) -> bool {
-        (self.attributes & FILE_ATTRIBUTE_HIDDEN) != 0
-    }
 }
 
 pub const COL_NAME: usize = 0;

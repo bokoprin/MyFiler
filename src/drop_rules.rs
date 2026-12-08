@@ -49,3 +49,20 @@ pub fn decide(key_state: u32, allowed: u32, sources: &[String], target: &str) ->
     }
     effect
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_rule_decisions() {
+        let srcs = vec![r"C:\work\a.txt".to_string()];
+        assert_eq!(decide(0, DROPEFFECT_COPY | DROPEFFECT_MOVE, &srcs, r"C:\dest"), DROPEFFECT_MOVE);
+        assert_eq!(decide(MK_CONTROL_KEY, DROPEFFECT_COPY | DROPEFFECT_MOVE, &srcs, r"C:\dest"), DROPEFFECT_COPY);
+        assert_eq!(decide(0, DROPEFFECT_COPY | DROPEFFECT_MOVE, &srcs, r"D:\dest"), DROPEFFECT_COPY);
+        assert_eq!(decide(MK_SHIFT_KEY, DROPEFFECT_COPY | DROPEFFECT_MOVE, &srcs, r"D:\dest"), DROPEFFECT_MOVE);
+        assert_eq!(decide(0, DROPEFFECT_COPY | DROPEFFECT_MOVE, &srcs, r"C:\work"), DROPEFFECT_NONE);
+        let dir_srcs = vec![r"C:\work\sub".to_string()];
+        assert_eq!(decide(0, DROPEFFECT_COPY | DROPEFFECT_MOVE, &dir_srcs, r"C:\work\sub\inner"), DROPEFFECT_NONE);
+    }
+}
