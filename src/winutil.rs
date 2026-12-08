@@ -4,11 +4,10 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::OnceLock;
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Time::FileTimeToSystemTime;
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Profile, FOLDERID_RoamingAppData,
     KF_FLAG_DEFAULT, SHGetKnownFolderPath,
@@ -286,25 +285,56 @@ pub fn filetime_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }
 
-/// FILETIME をローカル日時文字列として既存バッファへ直接書き込む（core::fmt 不使用・ヒープ確保ゼロ）。
+/// ローカルタイムゾーンオフセット（100ns FILETIME 単位）を起動時に 1 回だけ取得してキャッシュする。
+fn local_tz_offset_100ns() -> i64 {
+    static OFFSET: OnceLock<i64> = OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        // 基準 UTC (2000-01-01 00:00:00 UTC) をローカルに変換して差分を得る
+        const REF_UTC: u64 = 125_911_584_000_000_000;
+        let utc = FILETIME {
+            dwLowDateTime: REF_UTC as u32,
+            dwHighDateTime: (REF_UTC >> 32) as u32,
+        };
+        let mut local = FILETIME::default();
+        if unsafe { FileTimeToLocalFileTime(&utc, &mut local) }.is_ok() {
+            filetime_to_u64(local) as i64 - REF_UTC as i64
+        } else {
+            0
+        }
+    })
+}
+
+/// FILETIME (UTC, 100ns) を FFI ゼロの純 Rust 整数演算（Howard Hinnant アルゴリズム）で
+/// ローカル日時文字列 "YYYY/MM/DD HH:MM" として既存バッファへ直接書き込む。
 #[inline]
 pub fn write_filetime_local(out: &mut String, ft_u64: u64) {
     if ft_u64 == 0 {
         return;
     }
-    let ft = FILETIME {
-        dwLowDateTime: ft_u64 as u32,
-        dwHighDateTime: (ft_u64 >> 32) as u32,
-    };
-    let mut local_ft = FILETIME::default();
-    let mut st = SYSTEMTIME::default();
-    unsafe {
-        if FileTimeToLocalFileTime(&ft, &mut local_ft).is_ok()
-            && FileTimeToSystemTime(&local_ft, &mut st).is_ok()
-        {
-            crate::format::write_datetime(out, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
-        }
+    let local_100ns = (ft_u64 as i64).saturating_add(local_tz_offset_100ns());
+    if local_100ns <= 0 {
+        return;
     }
+    let total_secs = (local_100ns as u64) / 10_000_000;
+    // 1601-01-01 から 1970-01-01 までの秒数 = 11_644_473_600
+    let days_since_1601 = (total_secs / 86_400) as i64;
+    let rem_secs = (total_secs % 86_400) as u32;
+    let hour = (rem_secs / 3600) as u16;
+    let minute = ((rem_secs % 3600) / 60) as u16;
+
+    // 1601-01-01 は 1970-01-01 の 134_774 日前。0000-03-01 起点へシフト (+719_468 - 134_774 = +584_694)
+    let z = days_since_1601 + 584_694;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u16;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u16;
+    let year = (if month <= 2 { y + 1 } else { y }) as u16;
+
+    crate::format::write_datetime(out, year, month, day, hour, minute);
 }
 
 fn known_folder(id: &windows::core::GUID) -> String {
@@ -409,6 +439,24 @@ mod tests {
         assert!(!contains_bytes(b"hello world", b"World"));
         assert!(contains_ascii_ci(b"Hello World", b"world"));
         assert!(!contains_ascii_ci(b"Hello", b"worlds"));
+    }
+
+    #[test]
+    fn filetime_hinnant_dates() {
+        // 1970-01-01 00:00 UTC = 11644473600 * 10_000_000
+        // 2000-02-29 12:34 UTC (閏年)
+        let days_1601_to_2000_02_29: i64 = 134_774 + 10_957 + 31 + 28;
+        let z = days_1601_to_2000_02_29 + 584_694;
+        let era = z / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = (doy - (153 * mp + 2) / 5 + 1) as u16;
+        let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u16;
+        let year = (if month <= 2 { y + 1 } else { y }) as u16;
+        assert_eq!((year, month, day), (2000, 2, 29));
     }
 
     #[test]

@@ -76,7 +76,10 @@ powershell -ExecutionPolicy Bypass -File uninstall-default.ps1
 | ファイル | 役割 |
 |---|---|
 | `src/main.rs` | エントリーポイント、引数解析、起動時プリフェッチ |
-| `src/main_window.rs` | メインウィンドウ、メニュー、タブ・ペイン制御、D&D 連携 |
+| `src/main_window.rs` | メインウィンドウ、タブ・ペイン制御、イベント調停、D&D 連携 |
+| `src/menu.rs` | メニューバー構築・コマンド ID・チェック状態同期 |
+| `src/io_pool.rs` | 短命非同期 I/O タスク用の常駐ワーカースレッドプール |
+| `src/parallel_walk.rs` | ワークシェアリング並列 `FindFirstFileExW` ディレクトリ走査エンジン |
 | `src/file_pane.rs` | 仮想 ListView ペイン、ソート・絞り込み、ディレクトリ監視、サイズ計算 |
 | `src/pane_group.rs` | タブ見出し（`SysTabControl32`）、タブセッション管理 |
 | `src/folder_tree.rs` | 左フォルダーツリー、非同期子ノード展開、お気に入り |

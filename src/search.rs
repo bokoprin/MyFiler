@@ -1,25 +1,16 @@
 //! 今のフォルダー以下をマルチスレッド並列走査（スレッドローカルスタック＋ワークシェアリング）で高速に探す。
 //! 非正規表現 grep は UTF-8 / Shift_JIS ともにデコード不要のゼロコピー生バイト検索を実行する。
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use regex::{Regex, RegexBuilder};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
-use windows::Win32::Storage::FileSystem::{
-    FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-    FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
-};
-use crate::entry::{
-    FileEntry, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
-    NO_FOLDER_SIZE,
-};
+use crate::entry::{FileEntry, FILE_ATTRIBUTE_HIDDEN, NO_FOLDER_SIZE};
 use crate::winutil::{
-    combine_path, combine_path_into, contains_ascii_ci, contains_bytes, filetime_to_u64,
-    from_wide_slice, to_wide_into,
+    combine_path_into, contains_ascii_ci, contains_bytes, filetime_to_u64, from_wide_slice,
 };
 
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
@@ -485,19 +476,8 @@ fn run_everything(
     }
 }
 
-#[inline]
-fn is_dot_or_dotdot_u16(c: &[u16]) -> bool {
-    c[0] == b'.' as u16 && (c[1] == 0 || (c[1] == b'.' as u16 && c[2] == 0))
-}
-
-struct WorkQueue {
-    dirs: VecDeque<String>,
-    active: usize,
-    waiters: usize,
-}
-
-/// root 以下をスレッドローカルスタック＋ワークシェアリングで並列探索する。
-/// グローバルロック競合を最小化し、メニーコア CPU + NVMe SSD でリニアにスケールする。
+/// root 以下を共通並列走査エンジン（parallel_walk::walk_dirs）で探索する。
+/// 戻り値は (打ち切ったか, 調べたフォルダー数)。
 pub fn run(
     root: &str,
     matcher: &Matcher,
@@ -506,225 +486,117 @@ pub fn run(
     cancel: &AtomicBool,
     mut on_batch: impl FnMut(Vec<FileEntry>, u64) + Send,
 ) -> (bool, u64) {
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(2, 16);
-
-    let queue = Mutex::new(WorkQueue {
-        dirs: VecDeque::from([root.to_string()]),
-        active: 0,
-        waiters: 0,
-    });
-    let cv = Condvar::new();
-    let global_waiting = AtomicUsize::new(0);
-    let scanned = AtomicU64::new(0);
+    let skip_mask = if show_hidden { 0 } else { FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM };
     let total_hits = AtomicUsize::new(0);
+    let scanned = AtomicU64::new(0);
     let truncated = AtomicBool::new(false);
     let (res_tx, res_rx) = std::sync::mpsc::channel::<Vec<FileEntry>>();
 
-    struct FindGuard(HANDLE);
-    impl Drop for FindGuard {
-        fn drop(&mut self) {
-            unsafe { let _ = FindClose(self.0); }
-        }
+    struct LocalState {
+        path_buf: String,
+        grep_buf: Vec<u8>,
+        hits: Vec<FileEntry>,
+        last_flush: Instant,
+        cached_dir: String,
+        cached_parent: Arc<str>,
     }
 
+    let scanned_ref = &scanned;
     std::thread::scope(|s| {
-        for _ in 0..workers {
-            let tx = res_tx.clone();
-            let q = &queue;
-            let cv = &cv;
-            let global_waiting = &global_waiting;
-            let scanned = &scanned;
-            let total_hits = &total_hits;
-            let truncated = &truncated;
-
-            s.spawn(move || {
-                let mut local_dirs: Vec<String> = Vec::with_capacity(64);
-                let mut wpat = Vec::with_capacity(320);
-                let mut path_buf = String::with_capacity(320);
-                let mut grep_buf = Vec::new();
-                let mut local_hits = Vec::with_capacity(64);
-                let mut last_flush = Instant::now();
-                let mut data = WIN32_FIND_DATAW::default();
-                let mut local_scanned = 0u64;
-
-                loop {
-                    // まずスレッドローカルスタックから取り出す（ロックゼロ）
-                    let dir = if let Some(d) = local_dirs.pop() {
-                        d
-                    } else {
-                        if local_scanned > 0 {
-                            scanned.fetch_add(local_scanned, Ordering::Relaxed);
-                            local_scanned = 0;
-                        }
-                        let mut g = q.lock().unwrap();
-                        loop {
-                            if cancel.load(Ordering::Relaxed) || truncated.load(Ordering::Relaxed) {
-                                cv.notify_all();
-                                if !local_hits.is_empty() {
-                                    let _ = tx.send(local_hits);
-                                }
-                                return;
-                            }
-                            if let Some(d) = g.dirs.pop_front() {
-                                g.active += 1;
-                                break d;
-                            }
-                            if g.active == 0 {
-                                cv.notify_all();
-                                if !local_hits.is_empty() {
-                                    let _ = tx.send(local_hits);
-                                }
-                                return;
-                            }
-                            g.waiters += 1;
-                            global_waiting.fetch_add(1, Ordering::Relaxed);
-                            g = cv.wait(g).unwrap();
-                            global_waiting.fetch_sub(1, Ordering::Relaxed);
-                            g.waiters -= 1;
-                        }
-                    };
-
-                    // このディレクトリの処理ループ（ローカルスタックに積まれたサブディレクトリはロックなしで継続）
-                    let mut cur_dir = dir;
-                    loop {
-                        local_scanned += 1;
-                        if local_scanned >= 32 {
-                            scanned.fetch_add(local_scanned, Ordering::Relaxed);
-                            local_scanned = 0;
-                        }
-                        combine_path_into(&mut path_buf, &cur_dir, "*");
-                        to_wide_into(&path_buf, &mut wpat);
-
-                        if let Ok(handle) = unsafe {
-                            FindFirstFileExW(
-                                PCWSTR(wpat.as_ptr()),
-                                FindExInfoBasic,
-                                &mut data as *mut _ as *mut _,
-                                FindExSearchNameMatch,
-                                None,
-                                FIND_FIRST_EX_LARGE_FETCH,
-                            )
-                        } {
-                            if handle != INVALID_HANDLE_VALUE {
-                                let _guard = FindGuard(handle);
-                                let mut parent: Option<Arc<str>> = None;
-                                loop {
-                                    if cancel.load(Ordering::Relaxed) || truncated.load(Ordering::Relaxed) {
-                                        break;
-                                    }
-                                    let attr = data.dwFileAttributes;
-                                    if (show_hidden || (attr & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) == 0)
-                                        && !is_dot_or_dotdot_u16(&data.cFileName)
-                                    {
-                                        let name = from_wide_slice(&data.cFileName);
-                                        let is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                                        if is_dir && (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-                                            local_dirs.push(combine_path(&cur_dir, &name));
-                                        }
-                                        let size = if is_dir {
-                                            NO_FOLDER_SIZE
-                                        } else {
-                                            ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
-                                        };
-                                        let hit = if opts.grep {
-                                            !is_dir && {
-                                                combine_path_into(&mut path_buf, &cur_dir, &name);
-                                                grep_file(&path_buf, size, matcher, &mut grep_buf)
-                                            }
-                                        } else {
-                                            matcher.is_match(&name)
-                                        };
-                                        if hit {
-                                            let prev = total_hits.fetch_add(1, Ordering::Relaxed);
-                                            if prev >= MAX_RESULTS {
-                                                truncated.store(true, Ordering::Relaxed);
-                                                break;
-                                            }
-                                            let p_arc = parent.get_or_insert_with(|| Arc::from(cur_dir.as_str()));
-                                            local_hits.push(FileEntry {
-                                                name,
-                                                parent_path: Arc::clone(p_arc),
-                                                location_path: None,
-                                                zip_inner: None,
-                                                is_dir,
-                                                size,
-                                                modified_ft: filetime_to_u64(data.ftLastWriteTime),
-                                            });
-                                            if local_hits.len() >= 128 || last_flush.elapsed() >= Duration::from_millis(200) {
-                                                let _ = tx.send(std::mem::take(&mut local_hits));
-                                                last_flush = Instant::now();
-                                            }
-                                        }
-                                    }
-                                    if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-
-                        if cancel.load(Ordering::Relaxed) || truncated.load(Ordering::Relaxed) {
-                            local_dirs.clear();
-                            break;
-                        }
-
-                        // 待機中ワーカーがいるときだけ、ローカルスタックの半分をグローバルキューへ逃がす
-                        if local_dirs.len() >= 2 && global_waiting.load(Ordering::Relaxed) > 0 {
-                            let share_n = local_dirs.len() / 2;
-                            if let Ok(mut g) = q.try_lock() {
-                                g.dirs.extend(local_dirs.drain(..share_n));
-                                cv.notify_all();
-                            }
-                        }
-
-                        if let Some(next_dir) = local_dirs.pop() {
-                            cur_dir = next_dir;
-                        } else {
-                            break;
+        // 受信側スレッドで 250ms ごとに UI へバッチ転送
+        let receiver = s.spawn(move || {
+            let mut pending = Vec::new();
+            let mut last_send = Instant::now();
+            loop {
+                match res_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(mut chunk) => {
+                        pending.append(&mut chunk);
+                        if last_send.elapsed() >= Duration::from_millis(250) {
+                            on_batch(std::mem::take(&mut pending), scanned_ref.load(Ordering::Relaxed));
+                            last_send = Instant::now();
                         }
                     }
-
-                    if !local_hits.is_empty() && last_flush.elapsed() >= Duration::from_millis(200) {
-                        let _ = tx.send(std::mem::take(&mut local_hits));
-                        last_flush = Instant::now();
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if !pending.is_empty() {
+                            on_batch(std::mem::take(&mut pending), scanned_ref.load(Ordering::Relaxed));
+                            last_send = Instant::now();
+                        }
                     }
-
-                    let mut g = q.lock().unwrap();
-                    g.active -= 1;
-                    if g.dirs.is_empty() && g.active == 0 {
-                        cv.notify_all();
-                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-            });
-        }
-        drop(res_tx);
-
-        let mut pending = Vec::new();
-        let mut last_send = Instant::now();
-        loop {
-            match res_rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(mut chunk) => {
-                    pending.append(&mut chunk);
-                    if last_send.elapsed() >= Duration::from_millis(250) {
-                        on_batch(std::mem::take(&mut pending), scanned.load(Ordering::Relaxed));
-                        last_send = Instant::now();
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if !pending.is_empty() || last_send.elapsed() >= Duration::from_millis(300) {
-                        on_batch(std::mem::take(&mut pending), scanned.load(Ordering::Relaxed));
-                        last_send = Instant::now();
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
-        }
-        if !pending.is_empty() || !cancel.load(Ordering::Relaxed) {
-            on_batch(pending, scanned.load(Ordering::Relaxed));
-        }
+            if !pending.is_empty() || !cancel.load(Ordering::Relaxed) {
+                on_batch(pending, scanned_ref.load(Ordering::Relaxed));
+            }
+        });
+
+        crate::parallel_walk::walk_dirs(
+            root,
+            16,
+            skip_mask,
+            cancel,
+            scanned_ref,
+            || LocalState {
+                path_buf: String::with_capacity(320),
+                grep_buf: Vec::new(),
+                hits: Vec::with_capacity(64),
+                last_flush: Instant::now(),
+                cached_dir: String::new(),
+                cached_parent: Arc::from(""),
+            },
+            |st, dir, data, is_dir| {
+                if truncated.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let name = from_wide_slice(&data.cFileName);
+                let size = if is_dir {
+                    NO_FOLDER_SIZE
+                } else {
+                    ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
+                };
+                let hit = if opts.grep {
+                    !is_dir && {
+                        combine_path_into(&mut st.path_buf, dir, &name);
+                        grep_file(&st.path_buf, size, matcher, &mut st.grep_buf)
+                    }
+                } else {
+                    matcher.is_match(&name)
+                };
+                if hit {
+                    let prev = total_hits.fetch_add(1, Ordering::Relaxed);
+                    if prev >= MAX_RESULTS {
+                        truncated.store(true, Ordering::Relaxed);
+                        return false;
+                    }
+                    if st.cached_dir != dir {
+                        st.cached_dir.clear();
+                        st.cached_dir.push_str(dir);
+                        st.cached_parent = Arc::from(dir);
+                    }
+                    st.hits.push(FileEntry {
+                        name,
+                        parent_path: Arc::clone(&st.cached_parent),
+                        location_path: None,
+                        zip_inner: None,
+                        is_dir,
+                        size,
+                        modified_ft: filetime_to_u64(data.ftLastWriteTime),
+                    });
+                    if st.hits.len() >= 128 || st.last_flush.elapsed() >= Duration::from_millis(200) {
+                        let _ = res_tx.send(std::mem::take(&mut st.hits));
+                        st.last_flush = Instant::now();
+                    }
+                }
+                true
+            },
+            |st| {
+                if !st.hits.is_empty() {
+                    let _ = res_tx.send(st.hits);
+                }
+            },
+        );
+        drop(res_tx);
+        let _ = receiver.join();
     });
 
     (truncated.load(Ordering::Relaxed), scanned.load(Ordering::Relaxed))

@@ -20,17 +20,18 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::computer::{self, COMPUTER_PATH};
 use crate::dialogs;
 use crate::drop_rules::{self, DROPEFFECT_MOVE};
-use crate::entry::FileEntry;
+use crate::entry::{compare_entries, FileEntry, COL_TYPE};
 use crate::external_apps;
 use crate::file_ops::{self, msg_box};
 use crate::file_pane::{
-    load_entries_sync_or_zip, parent_or_computer, FilePane, OFF_ADDRESS,
+    load_entries_sync_or_zip, parent_or_computer, FilePane, COL_LOCATION, OFF_ADDRESS,
     OFF_BACK, OFF_FILTER, OFF_FWD, OFF_REFRESH, OFF_SEARCH_OPTS, OFF_UP,
 };
 use crate::search::{self, Matcher, SearchInfo, SearchOptions};
 use crate::folder_tree::{FolderTree, TreeAction};
 use crate::format::format_size;
 use crate::icon_cache::{self, WM_APP_ICONS_UPDATED};
+use crate::menu::{self, MainMenu};
 use crate::pane_group::{PaneGroup, TabMenuAction};
 use crate::settings::{PaneState, Settings, ZOOM_STEPS};
 use crate::shell_menu::{self, MenuExtra};
@@ -52,39 +53,6 @@ use crate::zip_support;
 
 // メニューコマンド ID
 const EM_SETSEL: u32 = 0x00B1;
-const CMD_UNDO: u32 = 4001;
-const CMD_NEW_WINDOW: u32 = 4002;
-const CMD_NEW_TAB: u32 = 4003;
-const CMD_CLOSE_TAB: u32 = 4004;
-const CMD_REOPEN_TAB: u32 = 4005;
-const CMD_EVERYTHING: u32 = 4006;
-const CMD_NEOVIM: u32 = 4007;
-const CMD_TERMINAL: u32 = 4008;
-const CMD_WSL: u32 = 4009;
-const CMD_SETTINGS_DIR: u32 = 4010;
-const CMD_EXIT: u32 = 4011;
-
-const CMD_DUAL_PANE: u32 = 4101;
-const CMD_HORIZONTAL: u32 = 4102;
-const CMD_TREE: u32 = 4103;
-const CMD_HIDDEN: u32 = 4104;
-const CMD_OVERLAYS: u32 = 4105;
-const CMD_EXPLORER_MENU: u32 = 4106;
-
-const CMD_ZOOM_IN: u32 = 4201;
-const CMD_ZOOM_OUT: u32 = 4202;
-const CMD_ZOOM_RESET: u32 = 4203;
-const CMD_ZOOM_PRESET_BASE: u32 = 4210; // + index into [100,125,150,200,250,300]
-const CMD_ZOOM_STEP_BASE: u32 = 4220;   // + index into ZOOM_STEPS
-
-const CMD_ADD_FAVORITE: u32 = 4301;
-const CMD_FAV_BASE: u32 = 5000;
-
-const CMD_SHORTCUTS: u32 = 4501;
-const CMD_ACTIVE_TAB_COLOR: u32 = 4502;
-const CMD_HELP: u32 = 4601;
-
-const ZOOM_PRESETS: [i32; 6] = [100, 125, 150, 200, 250, 300];
 const TIMER_MAIN: usize = 1;
 const SPLITTER_PX: i32 = 5;
 
@@ -107,13 +75,7 @@ pub struct AppWindow {
     pub group2_restored: bool,
     pub tx: mpsc::Sender<Box<dyn FnOnce() + Send>>,
     pub rx: mpsc::Receiver<Box<dyn FnOnce() + Send>>,
-    // メニューハンドル
-    hmenu_bar: HMENU,
-    hmenu_file: HMENU,
-    hmenu_view: HMENU,
-    hmenu_font: HMENU,
-    hmenu_step: HMENU,
-    hmenu_fav: HMENU,
+    menu: MainMenu,
     // スプリッター
     drag_split: DragSplit,
     tree_split_rc: RECT,
@@ -188,7 +150,7 @@ pub fn run(startup_path: Option<String>, settings: Settings, startup_bounds: Opt
         }
     }
 
-    let (hmenu_bar, hmenu_file, hmenu_view, hmenu_font, hmenu_step, hmenu_fav) = build_menu_bar(&settings);
+    let menu = MainMenu::build(&settings);
     let wtitle = to_wide("MyFiler");
     let hwnd = unsafe {
         CreateWindowExW(
@@ -198,7 +160,7 @@ pub fn run(startup_path: Option<String>, settings: Settings, startup_bounds: Opt
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             x, y, w, h,
             None,
-            hmenu_bar,
+            menu.bar,
             hinst,
             None,
         )
@@ -258,12 +220,7 @@ pub fn run(startup_path: Option<String>, settings: Settings, startup_bounds: Opt
         group2_restored: false,
         tx,
         rx,
-        hmenu_bar,
-        hmenu_file,
-        hmenu_view,
-        hmenu_font,
-        hmenu_step,
-        hmenu_fav,
+        menu,
         drag_split: DragSplit::None,
         tree_split_rc: RECT::default(),
         pane_split_rc: RECT::default(),
@@ -376,97 +333,16 @@ fn calc_icon_size(dpi: u32, zoom: i32) -> i32 {
     raw.min(((fh as f64) * 1.2) as i32).clamp(icon_cache::MIN_ICON_SIZE, icon_cache::MAX_ICON_SIZE)
 }
 
-fn build_menu_bar(settings: &Settings) -> (HMENU, HMENU, HMENU, HMENU, HMENU, HMENU) {
-    unsafe {
-        let bar = CreateMenu().unwrap();
-        let file = CreatePopupMenu().unwrap();
-        let view = CreatePopupMenu().unwrap();
-        let font = CreatePopupMenu().unwrap();
-        let step = CreatePopupMenu().unwrap();
-        let fav = CreatePopupMenu().unwrap();
-        let opt = CreatePopupMenu().unwrap();
-        let help = CreatePopupMenu().unwrap();
-
-        let add = |m: HMENU, id: u32, text: &str| {
-            if text == "-" {
-                let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-            } else {
-                let w = to_wide(text);
-                let _ = AppendMenuW(m, MF_STRING, id as usize, PCWSTR(w.as_ptr()));
-            }
-        };
-        let add_sc = |m: HMENU, id: u32, text: &str, sc_id: &str| {
-            let lbl = shortcuts::label_id(settings, sc_id);
-            let full = if lbl.is_empty() { text.to_string() } else { format!("{}\t{}", text, lbl) };
-            add(m, id, &full);
-        };
-
-        // ファイル
-        add_sc(file, CMD_UNDO, "元に戻す(&U)", "Undo");
-        add(file, 0, "-");
-        add_sc(file, CMD_NEW_WINDOW, "新しいウィンドウで開く(&N)", "NewWindow");
-        add_sc(file, CMD_NEW_TAB, "新しいタブ(&T)", "NewTab");
-        add_sc(file, CMD_CLOSE_TAB, "タブを閉じる(&W)", "CloseTab");
-        add_sc(file, CMD_REOPEN_TAB, "閉じたタブを開く(&R)", "ReopenTab");
-        add_sc(file, CMD_EVERYTHING, "Everythingで現在のフォルダーを検索", "Everything");
-        add_sc(file, CMD_NEOVIM, "Neovimで現在のフォルダーを開く", "OpenNeovim");
-        add_sc(file, CMD_TERMINAL, "ターミナルで現在のフォルダーを開く", "OpenTerminal");
-        add_sc(file, CMD_WSL, "WSLで現在のフォルダーを開く", "OpenWsl");
-        add(file, 0, "-");
-        add(file, CMD_SETTINGS_DIR, "設定フォルダーを開く(&S)");
-        add(file, 0, "-");
-        add(file, CMD_EXIT, "終了(&X)");
-
-        // 表示
-        add_sc(view, CMD_DUAL_PANE, "2画面表示(&D)", "DualPane");
-        add_sc(view, CMD_HORIZONTAL, "上下に並べる(&O)", "Horizontal");
-        add_sc(view, CMD_TREE, "フォルダーツリー(&T)", "Tree");
-        add(view, 0, "-");
-        add_sc(view, CMD_HIDDEN, "隠しファイルを表示(&H)", "Hidden");
-        add(view, CMD_OVERLAYS, "Git・SVN の状態マーク(&G)");
-        add(view, 0, "-");
-        add(view, CMD_EXPLORER_MENU, "エクスプローラーと同じ右クリックメニュー(&M)");
-
-        // 文字サイズサブメニュー
-        add_sc(font, CMD_ZOOM_IN, "文字を拡大", "ZoomIn");
-        add_sc(font, CMD_ZOOM_OUT, "文字を縮小", "ZoomOut");
-        add_sc(font, CMD_ZOOM_RESET, "文字サイズを標準に戻す", "ZoomReset");
-        add(font, 0, "-");
-        for (i, &p) in ZOOM_PRESETS.iter().enumerate() {
-            add(font, CMD_ZOOM_PRESET_BASE + i as u32, &format!("{}%", p));
-        }
-        add(font, 0, "-");
-        for (i, &st) in ZOOM_STEPS.iter().enumerate() {
-            add(step, CMD_ZOOM_STEP_BASE + i as u32, &format!("{}%", st));
-        }
-        let wstep = to_wide("拡大・縮小の幅");
-        let _ = AppendMenuW(font, MF_POPUP, step.0 as usize, PCWSTR(wstep.as_ptr()));
-        let wfont = to_wide("文字サイズ");
-        let _ = AppendMenuW(view, MF_POPUP, font.0 as usize, PCWSTR(wfont.as_ptr()));
-
-        // お気に入り（開くたびに動的構築）
-        add_sc(fav, CMD_ADD_FAVORITE, "現在のフォルダーを追加(&A)", "Favorite");
-
-        // オプション / ヘルプ
-        add(opt, CMD_SHORTCUTS, "ショートカットキーの設定(&K)");
-        add(opt, CMD_ACTIVE_TAB_COLOR, "アクティブなタブの色(&C)…");
-        add_sc(help, CMD_HELP, "キー操作一覧(&K)", "Help");
-
-        let append_top = |sub: HMENU, label: &str| {
-            let w = to_wide(label);
-            let _ = AppendMenuW(bar, MF_POPUP, sub.0 as usize, PCWSTR(w.as_ptr()));
-        };
-        append_top(file, "ファイル(&F)");
-        append_top(view, "表示(&V)");
-        append_top(fav, "お気に入り(&A)");
-        append_top(opt, "オプション(&O)");
-        append_top(help, "ヘルプ(&H)");
-
-        (bar, file, view, font, step, fav)
-    }
-}
-
 impl AppWindow {
+    /// APP 借用を外してから MessageBoxW を表示する（モーダル表示中の ListView 再描画を止めないため）。
+    fn post_msg_box(&self, text: String, title: &'static str, flags: MESSAGEBOX_STYLE) {
+        let main_hwnd = self.hwnd.0 as isize;
+        let tx = self.tx.clone();
+        post_ui_callback(main_hwnd, &tx, move || {
+            msg_box(HWND(main_hwnd as *mut _), &text, title, flags);
+        });
+    }
+
     fn active_pane(&self) -> &FilePane {
         &self.groups[self.active_group].pane
     }
@@ -535,76 +411,11 @@ impl AppWindow {
     }
 
     fn rebuild_menu_bar(&mut self) {
-        let old_bar = self.hmenu_bar;
-        let (bar, file, view, font, step, fav) = build_menu_bar(&self.settings);
-        self.hmenu_bar = bar;
-        self.hmenu_file = file;
-        self.hmenu_view = view;
-        self.hmenu_font = font;
-        self.hmenu_step = step;
-        self.hmenu_fav = fav;
-        self.sync_menu_checks();
-        unsafe {
-            let _ = SetMenu(self.hwnd, bar);
-            let _ = DrawMenuBar(self.hwnd);
-            if !old_bar.is_invalid() {
-                let _ = DestroyMenu(old_bar);
-            }
-        }
+        self.menu.replace_on(self.hwnd, &self.settings);
     }
 
     fn sync_menu_checks(&self) {
-        unsafe {
-            let chk = |m: HMENU, id: u32, on: bool| {
-                CheckMenuItem(m, id, (MF_BYCOMMAND | if on { MF_CHECKED } else { MF_UNCHECKED }).0);
-            };
-            chk(self.hmenu_view, CMD_DUAL_PANE, self.settings.dual_pane);
-            chk(self.hmenu_view, CMD_HORIZONTAL, self.settings.horizontal);
-            chk(self.hmenu_view, CMD_TREE, self.settings.show_tree);
-            chk(self.hmenu_view, CMD_HIDDEN, self.settings.show_hidden);
-            chk(self.hmenu_view, CMD_OVERLAYS, self.settings.show_overlays);
-            chk(self.hmenu_view, CMD_EXPLORER_MENU, self.settings.explorer_context_menu);
-            for (i, &p) in ZOOM_PRESETS.iter().enumerate() {
-                chk(self.hmenu_font, CMD_ZOOM_PRESET_BASE + i as u32, self.settings.content_zoom_percent == p);
-            }
-            for (i, &st) in ZOOM_STEPS.iter().enumerate() {
-                chk(self.hmenu_step, CMD_ZOOM_STEP_BASE + i as u32, self.settings.zoom_step == st);
-            }
-        }
-    }
-
-    fn rebuild_favorites_menu(&self) {
-        unsafe {
-            while GetMenuItemCount(self.hmenu_fav) > 0 {
-                let _ = DeleteMenu(self.hmenu_fav, 0, MF_BYPOSITION);
-            }
-            let lbl = shortcuts::label_id(&self.settings, "Favorite");
-            let add_txt = if lbl.is_empty() {
-                "現在のフォルダーを追加(&A)".to_string()
-            } else {
-                format!("現在のフォルダーを追加(&A)\t{}", lbl)
-            };
-            let wadd = to_wide(&add_txt);
-            let _ = AppendMenuW(self.hmenu_fav, MF_STRING, CMD_ADD_FAVORITE as usize, PCWSTR(wadd.as_ptr()));
-            if !self.settings.favorites.is_empty() {
-                let _ = AppendMenuW(self.hmenu_fav, MF_SEPARATOR, 0, PCWSTR::null());
-                for (i, fav) in self.settings.favorites.iter().enumerate() {
-                    let wf = to_wide(fav);
-                    let _ = AppendMenuW(self.hmenu_fav, MF_STRING, (CMD_FAV_BASE + i as u32) as usize, PCWSTR(wf.as_ptr()));
-                }
-            }
-        }
-    }
-
-    fn update_undo_menu_item(&self) {
-        let desc = undo_history::description();
-        let lbl = shortcuts::label_id(&self.settings, "Undo");
-        let text = if lbl.is_empty() { desc } else { format!("{}\t{}", desc, lbl) };
-        let w = to_wide(&text);
-        let flags = MF_BYCOMMAND | MF_STRING | if undo_history::can_undo() { MF_ENABLED } else { MF_GRAYED };
-        unsafe {
-            let _ = ModifyMenuW(self.hmenu_file, CMD_UNDO, flags, CMD_UNDO as usize, PCWSTR(w.as_ptr()));
-        }
+        self.menu.sync_checks(&self.settings);
     }
 
     fn update_title(&self) {
@@ -642,6 +453,8 @@ impl AppWindow {
         let ver = pane.nav_version;
         let prev = pane.current_path.clone();
         let show_hidden = pane.show_hidden;
+        let sort_col = pane.sort_col;
+        let sort_asc = pane.sort_asc;
         let cancel = Arc::new(AtomicBool::new(false));
         pane.load_cancel = Some(Arc::clone(&cancel));
         set_window_text(pane.lbl_status, "読み込み中...");
@@ -649,8 +462,7 @@ impl AppWindow {
         let target = normalized.clone();
         let main_hwnd = self.hwnd.0 as isize;
         let tx = self.tx.clone();
-        // 存在確認も読み込みスレッドで行う。WSL やネットワーク上のパスは、確認だけで数秒かかることがある。
-        std::thread::spawn(move || {
+        crate::io_pool::spawn(move || {
             let is_computer = computer::is_computer_path(Some(&target));
             let exists = !is_computer && Path::new(&target).exists();
             if !is_computer && !exists && zip_support::try_split(&target).is_none() {
@@ -679,13 +491,27 @@ impl AppWindow {
                     return;
                 }
             }
-            let res = load_entries_sync_or_zip(&target, show_hidden, &cancel);
+            let mut res = load_entries_sync_or_zip(&target, show_hidden, &cancel);
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            // COL_TYPE / COL_LOCATION 以外はバックグラウンドで事前ソートして UI スレッドのソート時間を 0ms にする
+            let pre_sorted = if sort_col != COL_TYPE && sort_col != COL_LOCATION {
+                if let Ok((ref mut entries, _)) = res {
+                    entries.sort_by(|a, b| compare_entries(a, b, sort_col, sort_asc));
+                    Some((sort_col, sort_asc))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
             post_ui_callback(main_hwnd, &tx, move || {
                 with_app(|app| {
-                    app.finish_load(pane_idx, ver, target, prev, push_history, select_name, quiet, res);
+                    app.finish_load(pane_idx, ver, target, prev, push_history, select_name, quiet, res, pre_sorted);
                 });
             });
         });
@@ -700,8 +526,7 @@ impl AppWindow {
         pane.load_cancel = None;
         pane.update_status();
         if !quiet {
-            msg_box(self.hwnd, &format!("開けません:
-{}", target), "MyFiler", MB_OK | MB_ICONWARNING);
+            self.post_msg_box(format!("開けません:\n{}", target), "MyFiler", MB_OK | MB_ICONWARNING);
         } else if self.startup_path.is_some() && !exists {
             // コントロールパネル等の特殊フォルダーは標準エクスプローラーへ
             let _ = Command::new("explorer.exe").arg(target).spawn();
@@ -719,6 +544,7 @@ impl AppWindow {
         select_name: Option<String>,
         quiet: bool,
         res: Result<(Vec<FileEntry>, Option<String>), String>,
+        pre_sorted: Option<(usize, bool)>,
     ) {
         let pane = &mut self.groups[pane_idx].pane;
         if pane.nav_version != ver {
@@ -739,7 +565,7 @@ impl AppWindow {
                 pane.current_path = target.clone();
                 pane.zip_file = zip_file;
                 pane.all_entries = entries;
-                pane.sorted_state = None;
+                pane.sorted_state = pre_sorted;
                 pane.folder_size_status = None;
                 pane.overlays.clear();
                 pane.any_overlay = false;
@@ -796,7 +622,7 @@ impl AppWindow {
             Err(err) => {
                 pane.update_status();
                 if !quiet {
-                    msg_box(self.hwnd, &format!("開けません:\n{}\n\n{}", target, err), "MyFiler", MB_OK | MB_ICONWARNING);
+                    self.post_msg_box(format!("開けません:\n{}\n\n{}", target, err), "MyFiler", MB_OK | MB_ICONWARNING);
                 }
             }
         }
@@ -855,7 +681,7 @@ impl AppWindow {
         }
         let opts = self.search_options();
         if let Err(e) = Matcher::new(&query, opts) {
-            msg_box(self.hwnd, &e, "検索", MB_OK | MB_ICONWARNING);
+            self.post_msg_box(e, "検索", MB_OK | MB_ICONWARNING);
             return;
         }
         let (root, dst) = if let Some(s) = &self.groups[src].pane.search {
@@ -863,7 +689,7 @@ impl AppWindow {
         } else {
             let p = &self.groups[src].pane;
             if p.current_path.is_empty() || p.in_zip() || computer::is_computer_path(Some(&p.current_path)) {
-                msg_box(self.hwnd, "この場所の中は検索できません。フォルダーを開いてから検索してください。", "検索", MB_OK | MB_ICONINFORMATION);
+                self.post_msg_box("この場所の中は検索できません。フォルダーを開いてから検索してください。".into(), "検索", MB_OK | MB_ICONINFORMATION);
                 return;
             }
             (p.current_path.clone(), 1 - src)
@@ -946,7 +772,7 @@ impl AppWindow {
         let matcher = match Matcher::new(&info.query, info.opts) {
             Ok(m) => m,
             Err(e) => {
-                msg_box(self.hwnd, &e, "検索", MB_OK | MB_ICONWARNING);
+                self.post_msg_box(e, "検索", MB_OK | MB_ICONWARNING);
                 return;
             }
         };
@@ -996,57 +822,6 @@ impl AppWindow {
                 });
             });
         });
-    }
-
-    /// 検索欄の右の ▾ ボタン：検索の設定メニュー。
-    fn show_search_options_menu(&mut self, idx: usize) {
-        let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else { return };
-        let add = |id: usize, text: &str, checked: bool| unsafe {
-            if text == "-" {
-                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            } else {
-                let w = to_wide(text);
-                let f = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
-                let _ = AppendMenuW(hmenu, f, id, PCWSTR(w.as_ptr()));
-            }
-        };
-        let has_text = !get_window_text(self.groups[idx].pane.txt_filter).trim().is_empty();
-        let label = if self.groups[idx].pane.search.is_some() { "この条件で探し直す\tEnter" } else { "このフォルダー以下を検索\tEnter" };
-        unsafe {
-            let w = to_wide(label);
-            let f = if has_text { MF_STRING } else { MF_STRING | MF_GRAYED };
-            let _ = AppendMenuW(hmenu, f, 1, PCWSTR(w.as_ptr()));
-        }
-        add(0, "-", false);
-        add(2, "大文字と小文字を区別する", self.settings.search_case_sensitive);
-        add(3, "正規表現を使う", self.settings.search_regex);
-        add(4, "ファイルの中身を検索する（grep）", self.settings.search_grep);
-        let mut rc = RECT::default();
-        unsafe { let _ = GetWindowRect(self.groups[idx].pane.btn_search_opts, &mut rc); }
-        unsafe { let _ = SetForegroundWindow(self.hwnd); }
-        let cmd = unsafe {
-            TrackPopupMenuEx(hmenu, (TPM_RETURNCMD | TPM_RIGHTALIGN).0, rc.right, rc.bottom, self.hwnd, None).0 as u32
-        };
-        unsafe { let _ = DestroyMenu(hmenu); }
-        match cmd {
-            1 => self.run_search(idx),
-            2 => self.settings.search_case_sensitive = !self.settings.search_case_sensitive,
-            3 => self.settings.search_regex = !self.settings.search_regex,
-            4 => {
-                self.settings.search_grep = !self.settings.search_grep;
-                for g in 0..2 {
-                    self.groups[g].pane.grep_mode = self.settings.search_grep;
-                    self.groups[g].pane.update_shortcut_hints(&self.settings);
-                    let keys = self.groups[g].pane.selected_keys();
-                    let top = self.groups[g].pane.top_index();
-                    self.groups[g].pane.rebuild_view(Some(&keys), top, false);
-                }
-            }
-            _ => {}
-        }
-        if cmd >= 2 {
-            unsafe { let _ = SetFocus(self.groups[idx].pane.txt_filter); }
-        }
     }
 
     /// 検索結果で選んだ項目の場所を、もう一方のペインで開く。
@@ -1119,7 +894,7 @@ impl AppWindow {
             let main_hwnd = self.hwnd.0 as isize;
             let tx = self.tx.clone();
             set_window_text(self.groups[pane_idx].pane.lbl_status, "アーカイブを展開中...");
-            std::thread::spawn(move || {
+            crate::io_pool::spawn(move || {
                 let res = zip_support::extract(&zip_file, &inners, &tmp);
                 post_ui_callback(main_hwnd, &tx, move || {
                     let hwnd = HWND(main_hwnd as *mut _);
@@ -1435,7 +1210,14 @@ impl AppWindow {
                 let p = self.active_pane().current_path.clone();
                 self.add_favorite(&p);
             }
-            "Help" => dialogs::show_help_dialog(self.hwnd, &self.settings),
+            "Help" => {
+                let main_hwnd = self.hwnd.0 as isize;
+                let tx = self.tx.clone();
+                let settings = self.settings.clone();
+                post_ui_callback(main_hwnd, &tx, move || {
+                    dialogs::show_help_dialog(HWND(main_hwnd as *mut _), &settings);
+                });
+            }
             "Everything" => self.open_external_app("Everything"),
             "OpenNeovim" => self.open_external_app("Neovim"),
             "OpenTerminal" => self.open_external_app("Terminal"),
@@ -1452,7 +1234,11 @@ impl AppWindow {
                     SendMessageW(ed, EM_SETSEL, WPARAM(0), LPARAM(-1));
                 }
             }
-            "Rename" => self.groups[idx].pane.begin_rename(),
+            "Rename" => {
+                let main_hwnd = self.hwnd.0 as isize;
+                let tx = self.tx.clone();
+                post_ui_callback(main_hwnd, &tx, move || begin_rename_detached(idx));
+            }
             "Delete" => self.delete_selected(idx, false),
             "DeletePermanently" => self.delete_selected(idx, true),
             "Copy" => self.copy_or_cut(idx, false),
@@ -1467,10 +1253,10 @@ impl AppWindow {
         true
     }
 
-    fn open_external_app(&self, kind: &str) {
+    fn open_external_app(&self, kind: &'static str) {
         let pane = self.active_pane();
         if pane.in_zip() {
-            msg_box(self.hwnd, "ZIP内のフォルダーは開けません。通常のフォルダーに移動してください。", kind, MB_OK | MB_ICONWARNING);
+            self.post_msg_box("ZIP内のフォルダーは開けません。通常のフォルダーに移動してください。".into(), kind, MB_OK | MB_ICONWARNING);
             return;
         }
         // フォルダーを1つだけ選んでいれば、そのフォルダーを開く。それ以外は表示中のフォルダーを開く。
@@ -1480,7 +1266,7 @@ impl AppWindow {
         };
         let folder = selected_dir.as_deref().unwrap_or(&pane.current_path);
         if !Path::new(folder).is_dir() {
-            msg_box(self.hwnd, "開くフォルダーが読み込まれていません。", kind, MB_OK | MB_ICONWARNING);
+            self.post_msg_box("開くフォルダーが読み込まれていません。".into(), kind, MB_OK | MB_ICONWARNING);
             return;
         }
         let res = match kind {
@@ -1491,7 +1277,7 @@ impl AppWindow {
             _ => Ok(()),
         };
         if let Err(e) = res {
-            msg_box(self.hwnd, &e, kind, MB_OK | MB_ICONWARNING);
+            self.post_msg_box(e, kind, MB_OK | MB_ICONWARNING);
         }
     }
 
@@ -1499,10 +1285,15 @@ impl AppWindow {
         if !undo_history::can_undo() {
             return;
         }
-        if let Err(err) = undo_history::try_undo(self.hwnd) {
-            msg_box(self.hwnd, &err, "元に戻す", MB_OK | MB_ICONWARNING);
-        }
-        self.reload_visible_panes();
+        let main_hwnd = self.hwnd.0 as isize;
+        let tx = self.tx.clone();
+        post_ui_callback(main_hwnd, &tx, move || {
+            let hwnd = HWND(main_hwnd as *mut _);
+            if let Err(err) = undo_history::try_undo(hwnd) {
+                msg_box(hwnd, &err, "元に戻す", MB_OK | MB_ICONWARNING);
+            }
+            with_app(|a| a.reload_visible_panes());
+        });
     }
 
     /// コピー・移動・削除を別スレッドで実行する（進捗ダイアログは出るが、その間もウィンドウを操作できる）。
@@ -1597,19 +1388,24 @@ impl AppWindow {
 
     fn create_new_folder(&mut self, idx: usize) {
         let Some(dir) = self.groups[idx].pane.writable_folder().map(|s| s.to_string()) else { return };
-        let Some(name) = dialogs::show_input_dialog(self.hwnd, "新しいフォルダー", "フォルダー名:", "新しいフォルダー") else { return };
-        let name = name.trim();
-        if name.is_empty() {
-            return;
-        }
-        let full = combine_path(&dir, name);
-        match std::fs::create_dir(&full) {
-            Ok(()) => {
-                undo_history::record_created_folder(&full);
-                self.navigate_pane(idx, &dir, false, Some(name.to_string()), true);
+        let main_hwnd = self.hwnd.0 as isize;
+        let tx = self.tx.clone();
+        post_ui_callback(main_hwnd, &tx, move || {
+            let hwnd = HWND(main_hwnd as *mut _);
+            let Some(name) = dialogs::show_input_dialog(hwnd, "新しいフォルダー", "フォルダー名:", "新しいフォルダー") else { return };
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return;
             }
-            Err(e) => msg_box(self.hwnd, &format!("作成できませんでした:\n{}", e), "MyFiler", MB_OK | MB_ICONWARNING),
-        }
+            let full = combine_path(&dir, &name);
+            match std::fs::create_dir(&full) {
+                Ok(()) => {
+                    undo_history::record_created_folder(&full);
+                    with_app(|a| a.navigate_pane(idx, &dir, false, Some(name), true));
+                }
+                Err(e) => msg_box(hwnd, &format!("作成できませんでした:\n{}", e), "MyFiler", MB_OK | MB_ICONWARNING),
+            }
+        });
     }
 
     fn copy_paths(&self, idx: usize) {
@@ -1659,85 +1455,6 @@ impl AppWindow {
         let writable = pane.writable_folder().is_some();
         Some((folder, sel, in_search, use_explorer, other_dir, writable))
     }
-    fn show_custom_pane_menu(&mut self, idx: usize, screen_pt: POINT) {
-        let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else { return };
-        let pane = &self.groups[idx].pane;
-        let sel = pane.selected_entries();
-        let has_sel = !sel.is_empty();
-        let in_zip = pane.in_zip();
-        let add = |id: usize, text: &str, enabled: bool| unsafe {
-            if text == "-" {
-                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            } else {
-                let w = to_wide(text);
-                let f = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
-                let _ = AppendMenuW(hmenu, f, id, PCWSTR(w.as_ptr()));
-            }
-        };
-        let in_search = pane.search.is_some();
-        if has_sel {
-            add(1, "開く", true);
-            if in_search {
-                add(14, "ファイルの場所を開く", sel.len() == 1);
-            }
-            if sel[0].can_navigate() {
-                add(2, "新しいタブで開く", true);
-                add(3, "新しいウィンドウで開く", true);
-            }
-            add(0, "-", true);
-            add(4, "コピー", true);
-            if !in_zip {
-                add(5, "切り取り", true);
-                add(6, "削除", true);
-                add(7, "名前の変更", sel.len() == 1);
-            }
-        }
-        if !in_zip && !in_search {
-            add(8, "貼り付け", pane.writable_folder().is_some());
-            add(9, "新しいフォルダー", pane.writable_folder().is_some());
-            add(0, "-", true);
-            add(10, "フォルダーのサイズを計算", true);
-        }
-        add(11, "パスをコピー", true);
-        add(12, "最新の情報に更新", true);
-        if !in_zip {
-            add(13, "プロパティ", true);
-        }
-
-        unsafe { let _ = SetForegroundWindow(self.hwnd); }
-        let cmd = unsafe { TrackPopupMenuEx(hmenu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, screen_pt.x, screen_pt.y, self.hwnd, None).0 as u32 };
-        unsafe { let _ = DestroyMenu(hmenu); }
-
-        match cmd {
-            1 => self.open_selected(idx),
-            2 => {
-                if let Some(e) = self.groups[idx].pane.selected_entries().first().filter(|e| e.can_navigate()) {
-                    let p = e.full_path();
-                    let (sc, sa) = (self.groups[idx].pane.sort_col, self.groups[idx].pane.sort_asc);
-                    self.groups[idx].add_tab(p, false, sc, sa);
-                }
-            }
-            3 => {
-                if let Some(e) = self.groups[idx].pane.selected_entries().first().filter(|e| e.can_navigate()) {
-                    let p = e.full_path();
-                    self.open_new_window(&p);
-                }
-            }
-            4 => self.copy_or_cut(idx, false),
-            5 => self.copy_or_cut(idx, true),
-            6 => self.delete_selected(idx, false),
-            7 => self.groups[idx].pane.begin_rename(),
-            8 => self.paste_into(idx),
-            9 => self.create_new_folder(idx),
-            10 => self.start_folder_size_calc(idx),
-            11 => self.copy_paths(idx),
-            12 => self.reload_pane(idx),
-            13 => self.show_selected_properties(idx),
-            14 => self.open_result_location(idx),
-            _ => {}
-        }
-    }
-
     fn start_folder_size_calc(&mut self, idx: usize) {
         let tx = self.tx.clone();
         self.groups[idx].pane.calculate_folder_sizes(&tx, move |results, grand| {
@@ -1791,7 +1508,7 @@ impl AppWindow {
         self.cut_read_again = false;
         let main_hwnd = self.hwnd.0 as isize;
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        crate::io_pool::spawn(move || {
             let paths = file_ops::read_cut_paths();
             post_ui_callback(main_hwnd, &tx, move || {
                 with_app(|a| {
@@ -1849,7 +1566,7 @@ impl AppWindow {
         });
 
         // 古い ZIP 一時フォルダーの掃除
-        std::thread::spawn(zip_support::cleanup_temp);
+        crate::io_pool::spawn(zip_support::cleanup_temp);
 
         // 最初の右クリックメニューを速く出すための準備（自分の exe とそのフォルダーで、ローカルのみ）。
         if let Ok(exe) = std::env::current_exe() {
@@ -1933,10 +1650,187 @@ impl AppWindow {
     }
 }
 
+/// APP 借用を外した状態で LVM_EDITLABELW を送信し、仮想リストの LVN_GETDISPINFOW / LVN_BEGINLABELEDITW 再入を安全に通す。
+/// 検索欄の右の ▾ ボタン：検索の設定メニュー（APP 借用外で TrackPopupMenuEx を実行）。
+fn show_search_options_menu_detached(idx: usize) {
+    let Some((owner, btn, has_text, in_search, cs, re, grep)) = with_app(|a| {
+        let p = &a.groups[idx].pane;
+        (
+            a.hwnd,
+            p.btn_search_opts,
+            !get_window_text(p.txt_filter).trim().is_empty(),
+            p.search.is_some(),
+            a.settings.search_case_sensitive,
+            a.settings.search_regex,
+            a.settings.search_grep,
+        )
+    }) else {
+        return;
+    };
+    let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else { return };
+    let add = |id: usize, text: &str, checked: bool| unsafe {
+        if text == "-" {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        } else {
+            let w = to_wide(text);
+            let f = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(hmenu, f, id, PCWSTR(w.as_ptr()));
+        }
+    };
+    let label = if in_search { "この条件で探し直す\tEnter" } else { "このフォルダー以下を検索\tEnter" };
+    unsafe {
+        let w = to_wide(label);
+        let f = if has_text { MF_STRING } else { MF_STRING | MF_GRAYED };
+        let _ = AppendMenuW(hmenu, f, 1, PCWSTR(w.as_ptr()));
+    }
+    add(0, "-", false);
+    add(2, "大文字と小文字を区別する", cs);
+    add(3, "正規表現を使う", re);
+    add(4, "ファイルの中身を検索する（grep）", grep);
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(btn, &mut rc);
+        let _ = SetForegroundWindow(owner);
+    }
+    let cmd = unsafe {
+        TrackPopupMenuEx(hmenu, (TPM_RETURNCMD | TPM_RIGHTALIGN).0, rc.right, rc.bottom, owner, None).0 as u32
+    };
+    unsafe { let _ = DestroyMenu(hmenu); }
+    with_app(|a| {
+        match cmd {
+            1 => a.run_search(idx),
+            2 => a.settings.search_case_sensitive = !a.settings.search_case_sensitive,
+            3 => a.settings.search_regex = !a.settings.search_regex,
+            4 => {
+                a.settings.search_grep = !a.settings.search_grep;
+                for g in 0..2 {
+                    a.groups[g].pane.grep_mode = a.settings.search_grep;
+                    a.groups[g].pane.update_shortcut_hints(&a.settings);
+                    let keys = a.groups[g].pane.selected_keys();
+                    let top = a.groups[g].pane.top_index();
+                    a.groups[g].pane.rebuild_view(Some(&keys), top, false);
+                }
+            }
+            _ => {}
+        }
+        if cmd >= 2 {
+            unsafe { let _ = SetFocus(a.groups[idx].pane.txt_filter); }
+        }
+    });
+}
+
+fn begin_rename_detached(pane_idx: usize) {
+    let Some((list, vi, sel_end)) = with_app(|a| a.groups[pane_idx].pane.prepare_rename()).flatten() else {
+        return;
+    };
+    unsafe {
+        let _ = SetFocus(list);
+        let edit = HWND(SendMessageW(list, LVM_EDITLABELW, WPARAM(vi), LPARAM(0)).0 as *mut _);
+        if edit.is_invalid() {
+            with_app(|a| a.groups[pane_idx].pane.renaming_index = None);
+            return;
+        }
+        if let Some(utf16_len) = sel_end {
+            SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(utf16_len as isize));
+        }
+    }
+}
+
+fn show_custom_pane_menu_detached(owner: HWND, idx: usize, screen_pt: POINT) {
+    let Some((has_sel, sel_len, first_can_nav, in_zip, in_search, writable)) = with_app(|a| {
+        let pane = &a.groups[idx].pane;
+        let sel = pane.selected_entries();
+        (
+            !sel.is_empty(),
+            sel.len(),
+            sel.first().map(|e| e.can_navigate()).unwrap_or(false),
+            pane.in_zip(),
+            pane.search.is_some(),
+            pane.writable_folder().is_some(),
+        )
+    }) else {
+        return;
+    };
+    let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else { return };
+    let add = |id: usize, text: &str, enabled: bool| unsafe {
+        if text == "-" {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        } else {
+            let w = to_wide(text);
+            let f = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
+            let _ = AppendMenuW(hmenu, f, id, PCWSTR(w.as_ptr()));
+        }
+    };
+    if has_sel {
+        add(1, "開く", true);
+        if in_search {
+            add(14, "ファイルの場所を開く", sel_len == 1);
+        }
+        if first_can_nav {
+            add(2, "新しいタブで開く", true);
+            add(3, "新しいウィンドウで開く", true);
+        }
+        add(0, "-", true);
+        add(4, "コピー", true);
+        if !in_zip {
+            add(5, "切り取り", true);
+            add(6, "削除", true);
+            add(7, "名前の変更", sel_len == 1);
+        }
+    }
+    if !in_zip && !in_search {
+        add(8, "貼り付け", writable);
+        add(9, "新しいフォルダー", writable);
+        add(0, "-", true);
+        add(10, "フォルダーのサイズを計算", true);
+    }
+    add(11, "パスをコピー", true);
+    add(12, "最新の情報に更新", true);
+    if !in_zip {
+        add(13, "プロパティ", true);
+    }
+
+    unsafe { let _ = SetForegroundWindow(owner); }
+    let cmd = unsafe { TrackPopupMenuEx(hmenu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, screen_pt.x, screen_pt.y, owner, None).0 as u32 };
+    unsafe { let _ = DestroyMenu(hmenu); }
+
+    if cmd == 7 {
+        begin_rename_detached(idx);
+        return;
+    }
+    with_app(|a| match cmd {
+        1 => a.open_selected(idx),
+        2 => {
+            if let Some(e) = a.groups[idx].pane.selected_entries().first().filter(|e| e.can_navigate()) {
+                let p = e.full_path();
+                let (sc, sa) = (a.groups[idx].pane.sort_col, a.groups[idx].pane.sort_asc);
+                a.groups[idx].add_tab(p, false, sc, sa);
+            }
+        }
+        3 => {
+            if let Some(e) = a.groups[idx].pane.selected_entries().first().filter(|e| e.can_navigate()) {
+                let p = e.full_path();
+                a.open_new_window(&p);
+            }
+        }
+        4 => a.copy_or_cut(idx, false),
+        5 => a.copy_or_cut(idx, true),
+        6 => a.delete_selected(idx, false),
+        8 => a.paste_into(idx),
+        9 => a.create_new_folder(idx),
+        10 => a.start_folder_size_calc(idx),
+        11 => a.copy_paths(idx),
+        12 => a.reload_pane(idx),
+        13 => a.show_selected_properties(idx),
+        14 => a.open_result_location(idx),
+        _ => {}
+    });
+}
+
 fn show_pane_context_menu_detached(owner: HWND, idx: usize, screen_pt: POINT, extended: bool) {
     let prep = with_app(|a| a.prepare_pane_context_menu(idx, extended)).flatten();
     let Some((folder, sel, in_search, use_explorer, other_dir, writable)) = prep else {
-        with_app(|a| a.show_custom_pane_menu(idx, screen_pt));
+        show_custom_pane_menu_detached(owner, idx, screen_pt);
         return;
     };
 
@@ -2049,7 +1943,11 @@ fn show_pane_context_menu_detached(owner: HWND, idx: usize, screen_pt: POINT, ex
                         a.open_new_window(&e.full_path());
                     }
                 }
-                "rename" => a.groups[idx].pane.begin_rename(),
+                "rename" => {
+                    let main_hwnd = a.hwnd.0 as isize;
+                    let tx = a.tx.clone();
+                    post_ui_callback(main_hwnd, &tx, move || begin_rename_detached(idx));
+                }
                 _ => {}
             });
         }
@@ -2058,7 +1956,7 @@ fn show_pane_context_menu_detached(owner: HWND, idx: usize, screen_pt: POINT, ex
         }
     }
 
-    with_app(|a| a.show_custom_pane_menu(idx, screen_pt));
+    show_custom_pane_menu_detached(owner, idx, screen_pt);
 }
 
 // ---------- DropHandler 実装 ----------
@@ -2660,11 +2558,11 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_INITMENUPOPUP => {
             let hmenu = HMENU(wparam.0 as *mut _);
             with_app(|a| {
-                if hmenu == a.hmenu_file {
-                    a.update_undo_menu_item();
-                } else if hmenu == a.hmenu_fav {
-                    a.rebuild_favorites_menu();
-                } else if hmenu == a.hmenu_view || hmenu == a.hmenu_font || hmenu == a.hmenu_step {
+                if hmenu == a.menu.file {
+                    a.menu.update_undo(&a.settings);
+                } else if hmenu == a.menu.fav {
+                    a.menu.rebuild_favorites(&a.settings);
+                } else if hmenu == a.menu.view || hmenu == a.menu.font || hmenu == a.menu.step {
                     a.sync_menu_checks();
                 }
             });
@@ -2673,7 +2571,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as u32;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            if id == CMD_ACTIVE_TAB_COLOR {
+            if id == menu::CMD_ACTIVE_TAB_COLOR {
                 if let Some(current) = with_app(|a| a.settings.active_tab_color)
                     && let Some(color) = dialogs::choose_tab_color(hwnd, current)
                 {
@@ -2685,7 +2583,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 }
                 return LRESULT(0);
             }
-            if id == CMD_SHORTCUTS {
+            if id == menu::CMD_SHORTCUTS {
                 if let Some(cur) = with_app(|a| a.settings.clone())
                     && let Some(res) = dialogs::show_shortcut_dialog(hwnd, &cur)
                 {
@@ -2702,7 +2600,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 }
                 return LRESULT(0);
             }
-            if id == CMD_HELP {
+            if id == menu::CMD_HELP {
                 if let Some(cur) = with_app(|a| a.settings.clone()) {
                     dialogs::show_help_dialog(hwnd, &cur);
                 }
@@ -2716,7 +2614,13 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     if id == base + OFF_FWD as u32 { a.set_active_group(g); a.go_forward(g); return; }
                     if id == base + OFF_UP as u32 { a.set_active_group(g); a.go_up(g); return; }
                     if id == base + OFF_REFRESH as u32 { a.set_active_group(g); a.reload_pane(g); return; }
-                    if id == base + OFF_SEARCH_OPTS as u32 { a.set_active_group(g); a.show_search_options_menu(g); return; }
+                    if id == base + OFF_SEARCH_OPTS as u32 {
+                        a.set_active_group(g);
+                        let main_hwnd = a.hwnd.0 as isize;
+                        let tx = a.tx.clone();
+                        post_ui_callback(main_hwnd, &tx, move || show_search_options_menu_detached(g));
+                        return;
+                    }
                     if id == base + OFF_FILTER as u32 && code == EN_CHANGE {
                         if !a.groups[g].pane.suppress_filter {
                             a.groups[g].pane.filter_dirty_since = Some(tick_ms());
@@ -2738,27 +2642,27 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 }
                 // メニューコマンド
                 match id {
-                    CMD_UNDO => { a.execute_shortcut_id("Undo"); }
-                    CMD_NEW_WINDOW => { a.execute_shortcut_id("NewWindow"); }
-                    CMD_NEW_TAB => { a.execute_shortcut_id("NewTab"); }
-                    CMD_CLOSE_TAB => { a.execute_shortcut_id("CloseTab"); }
-                    CMD_REOPEN_TAB => { a.execute_shortcut_id("ReopenTab"); }
-                    CMD_EVERYTHING => { a.execute_shortcut_id("Everything"); }
-                    CMD_NEOVIM => { a.execute_shortcut_id("OpenNeovim"); }
-                    CMD_TERMINAL => { a.execute_shortcut_id("OpenTerminal"); }
-                    CMD_WSL => { a.execute_shortcut_id("OpenWsl"); }
-                    CMD_SETTINGS_DIR => {
+                    menu::CMD_UNDO => { a.execute_shortcut_id("Undo"); }
+                    menu::CMD_NEW_WINDOW => { a.execute_shortcut_id("NewWindow"); }
+                    menu::CMD_NEW_TAB => { a.execute_shortcut_id("NewTab"); }
+                    menu::CMD_CLOSE_TAB => { a.execute_shortcut_id("CloseTab"); }
+                    menu::CMD_REOPEN_TAB => { a.execute_shortcut_id("ReopenTab"); }
+                    menu::CMD_EVERYTHING => { a.execute_shortcut_id("Everything"); }
+                    menu::CMD_NEOVIM => { a.execute_shortcut_id("OpenNeovim"); }
+                    menu::CMD_TERMINAL => { a.execute_shortcut_id("OpenTerminal"); }
+                    menu::CMD_WSL => { a.execute_shortcut_id("OpenWsl"); }
+                    menu::CMD_SETTINGS_DIR => {
                         let d = settings_dir();
                         let _ = std::fs::create_dir_all(&d);
                         let g = a.active_group;
                         a.navigate_pane(g, &d, true, None, false);
                     }
-                    CMD_EXIT => unsafe { let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)); },
-                    CMD_DUAL_PANE => a.toggle_dual_pane(),
-                    CMD_HORIZONTAL => a.toggle_horizontal(),
-                    CMD_TREE => a.toggle_tree(),
-                    CMD_HIDDEN => a.toggle_hidden(),
-                    CMD_OVERLAYS => {
+                    menu::CMD_EXIT => unsafe { let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)); },
+                    menu::CMD_DUAL_PANE => a.toggle_dual_pane(),
+                    menu::CMD_HORIZONTAL => a.toggle_horizontal(),
+                    menu::CMD_TREE => a.toggle_tree(),
+                    menu::CMD_HIDDEN => a.toggle_hidden(),
+                    menu::CMD_OVERLAYS => {
                         a.settings.show_overlays = !a.settings.show_overlays;
                         a.sync_menu_checks();
                         if a.settings.show_overlays {
@@ -2772,24 +2676,24 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                             }
                         }
                     }
-                    CMD_EXPLORER_MENU => {
+                    menu::CMD_EXPLORER_MENU => {
                         a.settings.explorer_context_menu = !a.settings.explorer_context_menu;
                         a.sync_menu_checks();
                     }
-                    CMD_ZOOM_IN => { a.execute_shortcut_id("ZoomIn"); }
-                    CMD_ZOOM_OUT => { a.execute_shortcut_id("ZoomOut"); }
-                    CMD_ZOOM_RESET => { a.execute_shortcut_id("ZoomReset"); }
-                    x if (CMD_ZOOM_PRESET_BASE..CMD_ZOOM_PRESET_BASE + 6).contains(&x) => {
-                        a.apply_zoom(ZOOM_PRESETS[(x - CMD_ZOOM_PRESET_BASE) as usize]);
+                    menu::CMD_ZOOM_IN => { a.execute_shortcut_id("ZoomIn"); }
+                    menu::CMD_ZOOM_OUT => { a.execute_shortcut_id("ZoomOut"); }
+                    menu::CMD_ZOOM_RESET => { a.execute_shortcut_id("ZoomReset"); }
+                    x if (menu::CMD_ZOOM_PRESET_BASE..menu::CMD_ZOOM_PRESET_BASE + 6).contains(&x) => {
+                        a.apply_zoom(menu::ZOOM_PRESETS[(x - menu::CMD_ZOOM_PRESET_BASE) as usize]);
                     }
-                    x if (CMD_ZOOM_STEP_BASE..CMD_ZOOM_STEP_BASE + 4).contains(&x) => {
-                        a.settings.zoom_step = ZOOM_STEPS[(x - CMD_ZOOM_STEP_BASE) as usize];
+                    x if (menu::CMD_ZOOM_STEP_BASE..menu::CMD_ZOOM_STEP_BASE + 4).contains(&x) => {
+                        a.settings.zoom_step = ZOOM_STEPS[(x - menu::CMD_ZOOM_STEP_BASE) as usize];
                         a.settings.save(false, false, false);
                         a.sync_menu_checks();
                     }
-                    CMD_ADD_FAVORITE => { a.execute_shortcut_id("Favorite"); }
-                    x if x >= CMD_FAV_BASE && (x - CMD_FAV_BASE) < 500 => {
-                        let i = (x - CMD_FAV_BASE) as usize;
+                    menu::CMD_ADD_FAVORITE => { a.execute_shortcut_id("Favorite"); }
+                    x if x >= menu::CMD_FAV_BASE && (x - menu::CMD_FAV_BASE) < 500 => {
+                        let i = (x - menu::CMD_FAV_BASE) as usize;
                         if let Some(p) = a.settings.favorites.get(i).cloned() {
                             let g = a.active_group;
                             a.navigate_pane(g, &p, true, None, false);
@@ -2861,7 +2765,8 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 CtxTarget::None => {}
                 CtxTarget::Pane(g, pt) => show_pane_context_menu_detached(hwnd, g, pt, shift && !keyboard),
                 CtxTarget::Tree(h) => {
-                    let act = with_app(|a| a.tree.show_context_menu(hwnd, h, pt, a.settings.dual_pane)).flatten();
+                    let tree_ctx = with_app(|a| a.tree.context_menu_node(h).map(|d| (d, a.settings.dual_pane))).flatten();
+                    let act = tree_ctx.and_then(|(data, dual)| FolderTree::show_context_menu_for(hwnd, &data, pt, dual));
                     if let Some(act) = act {
                         with_app(|a| {
                             let g = a.active_group;
@@ -2895,6 +2800,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
             let mut result_override: Option<LRESULT> = None;
             let mut pending_drag: Option<Vec<String>> = None;
+            let mut pending_rename: Option<(usize, usize, String, String, bool)> = None;
             with_app(|a| {
                 // タブ切り替え
                 for g in 0..2 {
@@ -2984,6 +2890,11 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                                 p.update_sort_header();
                                 p.rebuild_view(Some(&sel), 0, false);
                             }
+                            LVN_BEGINLABELEDITW => {
+                                // F2 / 右クリックからの開始のみ許可し、クリック誤爆による編集開始を防ぐ
+                                let allow = a.groups[g].pane.renaming_index.is_some();
+                                result_override = Some(LRESULT(if allow { 0 } else { 1 }));
+                            }
                             LVN_ENDLABELEDITW => {
                                 let disp = unsafe { &*(lparam.0 as *const NMLVDISPINFOW) };
                                 let renaming = a.groups[g].pane.renaming_index.take();
@@ -2991,27 +2902,12 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                                 if let Some(vi) = renaming {
                                     if !disp.item.pszText.0.is_null() {
                                         let new_name = unsafe { crate::winutil::from_pwstr(disp.item.pszText) };
-                                        let new_name = new_name.trim();
+                                        let new_name = new_name.trim().to_string();
                                         if let Some(&ei) = a.groups[g].pane.view.get(vi) {
-                                            let old_entry = a.groups[g].pane.all_entries[ei].clone();
+                                            let old_entry = &a.groups[g].pane.all_entries[ei];
                                             if !new_name.is_empty() && new_name != old_entry.name {
-                                                let invalid = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
-                                                if new_name.chars().any(|c| invalid.contains(&c)) {
-                                                    msg_box(hwnd, "ファイル名に使えない文字が含まれています。", "名前の変更", MB_OK | MB_ICONWARNING);
-                                                } else if file_ops::rename_item(hwnd, &old_entry.full_path(), new_name) {
-                                                    if a.groups[g].pane.search.is_some() {
-                                                        // 検索結果はその項目だけ名前を変える
-                                                        let p = &mut a.groups[g].pane;
-                                                        p.all_entries[ei].name = new_name.to_string();
-                                                        let key = vec![p.all_entries[ei].full_path()];
-                                                        let top = p.top_index();
-                                                        p.rebuild_view(Some(&key), top, false);
-                                                        return;
-                                                    }
-                                                    let dir = a.groups[g].pane.current_path.clone();
-                                                    a.navigate_pane(g, &dir, false, Some(new_name.to_string()), true);
-                                                    return;
-                                                }
+                                                pending_rename = Some((g, ei, old_entry.full_path(), new_name, reload_after));
+                                                return;
                                             }
                                         }
                                     }
@@ -3053,6 +2949,34 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     }
                 }
             });
+            if let Some((g, ei, old_path, new_name, reload_after)) = pending_rename {
+                let invalid = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+                if new_name.chars().any(|c| invalid.contains(&c)) {
+                    msg_box(hwnd, "ファイル名に使えない文字が含まれています。", "名前の変更", MB_OK | MB_ICONWARNING);
+                    if reload_after {
+                        with_app(|a| a.reload_pane(g));
+                    }
+                } else if file_ops::rename_item(hwnd, &old_path, &new_name) {
+                    with_app(|a| {
+                        if a.groups[g].pane.search.is_some() {
+                            let p = &mut a.groups[g].pane;
+                            let _ = ei;
+                            if let Some(e) = p.all_entries.iter_mut().find(|e| path_equals(&e.full_path(), &old_path)) {
+                                e.name = new_name.clone();
+                                p.sorted_state = None;
+                                let key = vec![e.full_path()];
+                                let top = p.top_index();
+                                p.rebuild_view(Some(&key), top, false);
+                            }
+                            return;
+                        }
+                        let dir = a.groups[g].pane.current_path.clone();
+                        a.navigate_pane(g, &dir, false, Some(new_name), true);
+                    });
+                } else if reload_after {
+                    with_app(|a| a.reload_pane(g));
+                }
+            }
             if let Some(paths) = pending_drag {
                 start_file_drag(&paths);
             }

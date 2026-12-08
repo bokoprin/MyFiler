@@ -242,7 +242,7 @@ impl FolderTree {
         } else {
             let main_hwnd = self.main_hwnd.0 as isize;
             let tx2 = tx.clone();
-            std::thread::spawn(move || {
+            crate::io_pool::spawn(move || {
                 // 先読みがまだ終わっていなければ、ここ（UI スレッドの外）で待って受け取る
                 let drives = computer::take_prefetched_drives().unwrap_or_else(computer::read_drives);
                 post_ui_callback(main_hwnd, &tx2, move || on_drives_ready(drives));
@@ -289,7 +289,7 @@ impl FolderTree {
                 let main_hwnd = self.main_hwnd.0 as isize;
                 let tx2 = tx.clone();
                 let cb = std::sync::Arc::clone(&on_drive_space);
-                std::thread::spawn(move || {
+                crate::io_pool::spawn(move || {
                     if let Some((free, total)) = drive_space::get_cached_or_read(&root) {
                         let desc = drive_space::describe(free, total);
                         post_ui_callback(main_hwnd, &tx2, move || cb(h, desc));
@@ -406,7 +406,7 @@ impl FolderTree {
         }
         let main_hwnd = self.main_hwnd.0 as isize;
         let tx2 = tx.clone();
-        std::thread::spawn(move || {
+        crate::io_pool::spawn(move || {
             let dirs = enumerate_subdirs(&path, show_hidden);
             post_ui_callback(main_hwnd, &tx2, move || on_done(hitem, dirs));
         });
@@ -525,9 +525,13 @@ impl FolderTree {
         0
     }
 
-    /// 右クリックメニューを表示して選ばれたアクションを返す。
-    pub fn show_context_menu(&self, owner: HWND, hitem: isize, screen_pt: POINT, has_other_pane: bool) -> Option<TreeAction> {
-        let data = self.nodes.get(&hitem)?;
+    /// 右クリックメニュー表示用のノード情報をコピーして返す（TrackPopupMenuEx を借用外で実行するため）。
+    pub fn context_menu_node(&self, hitem: isize) -> Option<NodeData> {
+        self.nodes.get(&hitem).cloned()
+    }
+
+    /// 右クリックメニューを表示して選ばれたアクションを返す（APP 借用外から呼ぶ）。
+    pub fn show_context_menu_for(owner: HWND, data: &NodeData, screen_pt: POINT, has_other_pane: bool) -> Option<TreeAction> {
         let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else { return None };
         let add = |id: usize, text: &str| unsafe {
             if text == "-" {

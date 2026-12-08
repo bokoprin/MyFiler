@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HFONT, InvalidateRect, ScreenToClient};
@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::computer::{self, COMPUTER_PATH};
 use crate::dir_reader;
 use crate::drive_space;
-use crate::entry::{compare_entries, FileEntry, COL_MODIFIED, COL_NAME, COL_SIZE, COL_TYPE, FILE_ATTRIBUTE_REPARSE_POINT};
+use crate::entry::{compare_entries, FileEntry, COL_MODIFIED, COL_NAME, COL_SIZE, COL_TYPE};
 use crate::format::{format_size, with_commas, write_column_size};
 use crate::icon_cache;
 use crate::overlay_service::{self, OverlayRequest};
@@ -29,7 +29,7 @@ use crate::ui_helpers::{
     set_font, set_window_text, unscale_dpi, window_dpi,
 };
 use crate::winutil::{
-    expand_env_vars, from_wide_slice, parent_dir, tick_ms, to_wide, to_wide_into,
+    expand_env_vars, parent_dir, tick_ms, to_wide, to_wide_into,
     trim_end_sep, user_profile_dir, write_filetime_local,
 };
 use crate::zip_support;
@@ -831,7 +831,24 @@ impl FilePane {
 
         let mut first_sel: Option<usize> = None;
         if let Some(keys) = select_keys {
-            if !keys.is_empty() {
+            if keys.len() == 1 {
+                let target = &keys[0];
+                let in_search = self.search.is_some();
+                for (vi, &ei) in self.view.iter().enumerate() {
+                    let e = &self.all_entries[ei];
+                    let matched = if in_search {
+                        path_eq(&e.full_path(), target)
+                    } else {
+                        let k = e.selection_key();
+                        k.eq_ignore_ascii_case(target) || (!(k.is_ascii() && target.is_ascii()) && k.to_lowercase() == target.to_lowercase())
+                    };
+                    if matched {
+                        self.set_item_state(vi as i32, LVIS_SELECTED.0 | LVIS_FOCUSED.0, LVIS_SELECTED.0 | LVIS_FOCUSED.0);
+                        first_sel = Some(vi);
+                        break;
+                    }
+                }
+            } else if keys.len() > 1 {
                 let key_set: HashSet<String> = keys.iter().map(|k| k.to_lowercase()).collect();
                 for (vi, &ei) in self.view.iter().enumerate() {
                     if key_set.contains(&self.key_of(&self.all_entries[ei]).to_lowercase()) {
@@ -1126,35 +1143,28 @@ impl FilePane {
         }
     }
 
-    /// インライン名前変更（F2）を開始する。
-    pub fn begin_rename(&mut self) {
+    /// インライン名前変更（F2）の準備を行い、(ListView HWND, 表示行番号, 拡張子手前のUTF-16文字数) を返す。
+    /// 実際の LVM_EDITLABELW 送信は呼び出し側で APP 借用を解放した後に行う（LVN_GETDISPINFOW の同期再入を通すため）。
+    pub fn prepare_rename(&mut self) -> Option<(HWND, usize, Option<usize>)> {
         if self.in_zip() || computer::is_computer_path(Some(&self.current_path)) {
-            return;
+            return None;
         }
         let sel = self.selected_indices();
         if sel.len() != 1 {
-            return;
+            return None;
         }
         let vi = sel[0];
         let entry = &self.all_entries[self.view[vi]];
         if entry.location_path.is_some() {
-            return;
+            return None;
         }
+        let sel_end = if !entry.is_dir {
+            entry.name.rfind('.').filter(|&dot| dot > 0).map(|dot| entry.name[..dot].encode_utf16().count())
+        } else {
+            None
+        };
         self.renaming_index = Some(vi);
-        unsafe {
-            let _ = SetFocus(self.list);
-            SendMessageW(self.list, LVM_EDITLABELW, WPARAM(vi), LPARAM(0));
-            // 拡張子の手前まで選択する
-            let edit = HWND(SendMessageW(self.list, LVM_GETEDITCONTROL, WPARAM(0), LPARAM(0)).0 as *mut _);
-            if !edit.is_invalid() && !entry.is_dir {
-                if let Some(dot) = entry.name.rfind('.') {
-                    if dot > 0 {
-                        let utf16_len = entry.name[..dot].encode_utf16().count();
-                        SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(utf16_len as isize));
-                    }
-                }
-            }
-        }
+        Some((self.list, vi, sel_end))
     }
 
     pub fn hit_test_screen(&self, screen_pt: POINT) -> Option<usize> {
@@ -1201,7 +1211,7 @@ impl FilePane {
         }
         let main_hwnd = self.main_hwnd.0 as isize;
         let tx2 = tx.clone();
-        std::thread::spawn(move || {
+        crate::io_pool::spawn(move || {
             let desc = drive_space::get_cached_or_read(&path)
                 .map(|(f, t)| drive_space::describe(f, t))
                 .unwrap_or_default();
@@ -1242,7 +1252,7 @@ impl FilePane {
 
         let main_hwnd = self.main_hwnd.0 as isize;
         let tx2 = tx.clone();
-        std::thread::spawn(move || {
+        crate::io_pool::spawn(move || {
             let mut results = Vec::new();
             let mut grand_total = 0u64;
             for (name, path) in targets {
@@ -1264,143 +1274,26 @@ impl FilePane {
 }
 
 fn folder_size_recursive(root: &str, cancel: &AtomicBool) -> u64 {
-    use std::sync::atomic::AtomicUsize;
-    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows::Win32::Storage::FileSystem::{
-        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-        FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
-    };
-    use crate::entry::FILE_ATTRIBUTE_DIRECTORY;
-    use crate::winutil::{combine_path, combine_path_into};
-
-    struct Guard(HANDLE);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            unsafe { let _ = FindClose(self.0); }
-        }
-    }
-
-    struct SizeQueue {
-        dirs: VecDeque<String>,
-        active: usize,
-    }
-
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(2, 12);
-    let queue = Mutex::new(SizeQueue {
-        dirs: VecDeque::from([trim_end_sep(root).to_string()]),
-        active: 0,
-    });
-    let cv = Condvar::new();
-    let global_waiting = AtomicUsize::new(0);
     let total = AtomicU64::new(0);
-
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            let q = &queue;
-            let cv = &cv;
-            let global_waiting = &global_waiting;
-            let total = &total;
-            s.spawn(move || {
-                let mut local_dirs: Vec<String> = Vec::with_capacity(64);
-                let mut path_buf = String::with_capacity(320);
-                let mut wpat = Vec::with_capacity(320);
-                let mut data = WIN32_FIND_DATAW::default();
-                let mut local_sum = 0u64;
-
-                loop {
-                    let mut cur_dir = {
-                        let mut g = q.lock().unwrap();
-                        loop {
-                            if cancel.load(Ordering::Relaxed) {
-                                cv.notify_all();
-                                total.fetch_add(local_sum, Ordering::Relaxed);
-                                return;
-                            }
-                            if let Some(d) = g.dirs.pop_front() {
-                                g.active += 1;
-                                break d;
-                            }
-                            if g.active == 0 {
-                                cv.notify_all();
-                                total.fetch_add(local_sum, Ordering::Relaxed);
-                                return;
-                            }
-                            global_waiting.fetch_add(1, Ordering::Relaxed);
-                            g = cv.wait(g).unwrap();
-                            global_waiting.fetch_sub(1, Ordering::Relaxed);
-                        }
-                    };
-
-                    loop {
-                        combine_path_into(&mut path_buf, &cur_dir, "*");
-                        to_wide_into(&path_buf, &mut wpat);
-                        if let Ok(handle) = unsafe {
-                            FindFirstFileExW(
-                                PCWSTR(wpat.as_ptr()),
-                                FindExInfoBasic,
-                                &mut data as *mut _ as *mut _,
-                                FindExSearchNameMatch,
-                                None,
-                                FIND_FIRST_EX_LARGE_FETCH,
-                            )
-                        } {
-                            if handle != INVALID_HANDLE_VALUE {
-                                let _guard = Guard(handle);
-                                loop {
-                                    if cancel.load(Ordering::Relaxed) {
-                                        break;
-                                    }
-                                    let c = &data.cFileName;
-                                    let is_dot = c[0] == b'.' as u16 && (c[1] == 0 || (c[1] == b'.' as u16 && c[2] == 0));
-                                    if !is_dot {
-                                        let attr = data.dwFileAttributes;
-                                        if (attr & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                                            if (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-                                                let name = from_wide_slice(c);
-                                                local_dirs.push(combine_path(&cur_dir, &name));
-                                            }
-                                        } else {
-                                            let sz = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
-                                            local_sum = local_sum.saturating_add(sz);
-                                        }
-                                    }
-                                    if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if cancel.load(Ordering::Relaxed) {
-                            local_dirs.clear();
-                            break;
-                        }
-                        if local_dirs.len() >= 2 && global_waiting.load(Ordering::Relaxed) > 0 {
-                            let share_n = local_dirs.len() / 2;
-                            if let Ok(mut g) = q.try_lock() {
-                                g.dirs.extend(local_dirs.drain(..share_n));
-                                cv.notify_all();
-                            }
-                        }
-                        if let Some(next_dir) = local_dirs.pop() {
-                            cur_dir = next_dir;
-                        } else {
-                            break;
-                        }
-                    }
-
-                    let mut g = q.lock().unwrap();
-                    g.active -= 1;
-                    if g.dirs.is_empty() && g.active == 0 {
-                        cv.notify_all();
-                    }
-                }
-            });
-        }
-    });
-
+    let scanned = AtomicU64::new(0);
+    crate::parallel_walk::walk_dirs(
+        root,
+        12,
+        0,
+        cancel,
+        &scanned,
+        || 0u64,
+        |local_sum, _dir, data, is_dir| {
+            if !is_dir {
+                let sz = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                *local_sum = local_sum.saturating_add(sz);
+            }
+            true
+        },
+        |local_sum| {
+            total.fetch_add(local_sum, Ordering::Relaxed);
+        },
+    );
     total.load(Ordering::Relaxed)
 }
 

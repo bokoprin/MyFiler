@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -49,7 +49,7 @@ struct IconState {
 }
 
 static STATE: OnceLock<Mutex<IconState>> = OnceLock::new();
-static TYPE_MAP: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static TYPE_MAP: OnceLock<RwLock<HashMap<String, Box<str>>>> = OnceLock::new();
 static READY_ICONS: OnceLock<Mutex<Vec<PendingIconResult>>> = OnceLock::new();
 
 fn state() -> &'static Mutex<IconState> {
@@ -70,8 +70,8 @@ fn state() -> &'static Mutex<IconState> {
     })
 }
 
-fn type_map() -> &'static Mutex<HashMap<String, String>> {
-    TYPE_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+fn type_map() -> &'static RwLock<HashMap<String, Box<str>>> {
+    TYPE_MAP.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 fn ready_queue() -> &'static Mutex<Vec<PendingIconResult>> {
@@ -299,7 +299,7 @@ pub fn write_type_name(e: &FileEntry, out: &mut String) {
         owned_ext = ext_raw.to_lowercase();
         &owned_ext
     };
-    if let Ok(tm) = type_map().lock() {
+    if let Ok(tm) = type_map().read() {
         if let Some(cached) = tm.get(ext) {
             out.push_str(cached);
             return;
@@ -314,9 +314,9 @@ pub fn write_type_name(e: &FileEntry, out: &mut String) {
     if should_query {
         let _ = shell_worker::post(move || {
             let name = read_type_sync(&ext_owned);
-            if let Ok(mut tm) = type_map().lock() {
+            if let Ok(mut tm) = type_map().write() {
                 if tm.len() < 1024 {
-                    tm.insert(ext_owned.clone(), name);
+                    tm.insert(ext_owned.clone(), name.into_boxed_str());
                 }
             }
             if let Ok(mut s) = state().lock() {
@@ -330,13 +330,14 @@ pub fn write_type_name(e: &FileEntry, out: &mut String) {
         });
     }
     if ext.len() > 1 {
-        let label = &ext[1..];
-        if label.is_ascii() {
-            for b in label.bytes() {
+        for b in ext[1..].bytes() {
+            if b.is_ascii() {
                 out.push(b.to_ascii_uppercase() as char);
+            } else {
+                out.push_str(&ext[1..].to_uppercase());
+                out.push_str(" ファイル");
+                return;
             }
-        } else {
-            out.push_str(&label.to_uppercase());
         }
         out.push_str(" ファイル");
     } else {
