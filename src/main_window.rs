@@ -24,7 +24,7 @@ use crate::entry::FileEntry;
 use crate::external_apps;
 use crate::file_ops::{self, msg_box};
 use crate::file_pane::{
-    is_existing_target, load_entries_sync_or_zip, parent_or_computer, FilePane, OFF_ADDRESS,
+    load_entries_sync_or_zip, parent_or_computer, FilePane, OFF_ADDRESS,
     OFF_BACK, OFF_FILTER, OFF_FWD, OFF_REFRESH, OFF_SEARCH_OPTS, OFF_UP,
 };
 use crate::search::{self, Matcher, SearchInfo, SearchOptions};
@@ -129,6 +129,9 @@ pub struct AppWindow {
     // 実行中のバックグラウンドファイル操作の数と、終わったら閉じる予約
     active_file_ops: usize,
     close_when_ops_done: bool,
+    // 切り取り表示用のクリップボード読み取り（別スレッド）。実行中に再要求が来たら終わってから読み直す。
+    cut_read_running: bool,
+    cut_read_again: bool,
 }
 
 thread_local! {
@@ -272,6 +275,8 @@ pub fn run(startup_path: Option<String>, settings: Settings, startup_bounds: Opt
         window_icon: HICON::default(),
         active_file_ops: 0,
         close_when_ops_done: false,
+        cut_read_running: false,
+        cut_read_again: false,
     });
 
     // 第1ペインのタブ復元＋先読み反映（最初の描画に間に合わせる）
@@ -612,24 +617,6 @@ impl AppWindow {
 
     fn navigate_pane(&mut self, pane_idx: usize, raw_path: &str, push_history: bool, select_name: Option<String>, quiet: bool) {
         let normalized = FilePane::normalize_input_path(raw_path);
-        if !is_existing_target(&normalized) {
-            if !quiet {
-                msg_box(self.hwnd, &format!("開けません:\n{}", normalized), "MyFiler", MB_OK | MB_ICONWARNING);
-            } else if self.startup_path.is_some() && !Path::new(&normalized).exists() {
-                // コントロールパネル等の特殊フォルダーは標準エクスプローラーへ
-                let _ = Command::new("explorer.exe").arg(&normalized).spawn();
-            }
-            return;
-        }
-        // ファイル指定なら親フォルダーを開いてそのファイルを選択
-        if !computer::is_computer_path(Some(&normalized)) && Path::new(&normalized).is_file() && !zip_support::is_archive(&normalized) {
-            if let Some(dir) = parent_dir(&normalized) {
-                let fname = file_name(&normalized).to_string();
-                self.navigate_pane(pane_idx, &dir, push_history, Some(fname), quiet);
-                return;
-            }
-        }
-
         let pane = &mut self.groups[pane_idx].pane;
         if let Some(c) = pane.load_cancel.take() {
             c.store(true, Ordering::Relaxed);
@@ -645,7 +632,36 @@ impl AppWindow {
         let target = normalized.clone();
         let main_hwnd = self.hwnd.0 as isize;
         let tx = self.tx.clone();
+        // 存在確認も読み込みスレッドで行う。WSL やネットワーク上のパスは、確認だけで数秒かかることがある。
         std::thread::spawn(move || {
+            let is_computer = computer::is_computer_path(Some(&target));
+            let exists = !is_computer && Path::new(&target).exists();
+            if !is_computer && !exists && zip_support::try_split(&target).is_none() {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                post_ui_callback(main_hwnd, &tx, move || {
+                    with_app(|app| app.navigate_failed(pane_idx, ver, &target, quiet, exists));
+                });
+                return;
+            }
+            // ファイル指定なら親フォルダーを開いてそのファイルを選択
+            if exists && Path::new(&target).is_file() && !zip_support::is_archive(&target) {
+                if let Some(dir) = parent_dir(&target) {
+                    let fname = file_name(&target).to_string();
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    post_ui_callback(main_hwnd, &tx, move || {
+                        with_app(|app| {
+                            if app.groups[pane_idx].pane.nav_version == ver {
+                                app.navigate_pane(pane_idx, &dir, push_history, Some(fname), quiet);
+                            }
+                        });
+                    });
+                    return;
+                }
+            }
             let res = load_entries_sync_or_zip(&target, show_hidden, &cancel);
             if cancel.load(Ordering::Relaxed) {
                 return;
@@ -656,6 +672,23 @@ impl AppWindow {
                 });
             });
         });
+    }
+
+    /// 開こうとした場所が見つからなかったとき（読み込みスレッドでの存在確認の結果）。
+    fn navigate_failed(&mut self, pane_idx: usize, ver: u64, target: &str, quiet: bool, exists: bool) {
+        let pane = &mut self.groups[pane_idx].pane;
+        if pane.nav_version != ver {
+            return;
+        }
+        pane.load_cancel = None;
+        pane.update_status();
+        if !quiet {
+            msg_box(self.hwnd, &format!("開けません:
+{}", target), "MyFiler", MB_OK | MB_ICONWARNING);
+        } else if self.startup_path.is_some() && !exists {
+            // コントロールパネル等の特殊フォルダーは標準エクスプローラーへ
+            let _ = Command::new("explorer.exe").arg(target).spawn();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1477,8 +1510,7 @@ impl AppWindow {
             let paths: Vec<String> = sel.into_iter().filter(|e| e.location_path.is_none()).map(|e| e.full_path()).collect();
             if !paths.is_empty() {
                 file_ops::set_clipboard_files(self.hwnd, &paths, cut);
-                self.groups[0].pane.update_cut_clipboard();
-                self.groups[1].pane.update_cut_clipboard();
+                self.refresh_cut_paths();
             }
         }
     }
@@ -1493,14 +1525,13 @@ impl AppWindow {
         self.start_file_op(op, move |a, ok| {
             if ok && cut {
                 unsafe {
-                    if windows::Win32::System::DataExchange::OpenClipboard(a.hwnd).is_ok() {
+                    if file_ops::open_clipboard_retry(a.hwnd) {
                         let _ = windows::Win32::System::DataExchange::EmptyClipboard();
                         let _ = windows::Win32::System::DataExchange::CloseClipboard();
                     }
                 }
             }
-            a.groups[0].pane.update_cut_clipboard();
-            a.groups[1].pane.update_cut_clipboard();
+            a.refresh_cut_paths();
             a.reload_visible_panes();
         });
     }
@@ -1821,6 +1852,32 @@ impl AppWindow {
         self.settings.save(false, false, false);
     }
 
+    /// 切り取り中のファイルを別スレッドで読み取り、両ペインの表示に反映する。
+    /// クリップボードの読み取りはコピー元の応答待ちで数秒止まることがあるため UI スレッドでは行わない。
+    fn refresh_cut_paths(&mut self) {
+        if self.cut_read_running {
+            self.cut_read_again = true;
+            return;
+        }
+        self.cut_read_running = true;
+        self.cut_read_again = false;
+        let main_hwnd = self.hwnd.0 as isize;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let paths = file_ops::read_cut_paths();
+            post_ui_callback(main_hwnd, &tx, move || {
+                with_app(|a| {
+                    a.cut_read_running = false;
+                    a.groups[0].pane.set_cut_paths(paths.clone());
+                    a.groups[1].pane.set_cut_paths(paths);
+                    if a.cut_read_again {
+                        a.refresh_cut_paths();
+                    }
+                });
+            });
+        });
+    }
+
     fn run_deferred_init(&mut self) {
         if self.deferred_done {
             return;
@@ -1873,8 +1930,7 @@ impl AppWindow {
         }
 
         // クリップボード切り取り状態の初回同期
-        self.groups[0].pane.update_cut_clipboard();
-        self.groups[1].pane.update_cut_clipboard();
+        self.refresh_cut_paths();
 
         // ドラッグ＆ドロップターゲット登録（一覧・ツリー・タブ）
         register_drop_target(self.groups[0].pane.list, Box::new(ListDropHandler { pane_idx: 0 }));
@@ -2340,10 +2396,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             return LRESULT(0);
         }
         WM_CLIPBOARDUPDATE => {
-            with_app(|a| {
-                a.groups[0].pane.update_cut_clipboard();
-                a.groups[1].pane.update_cut_clipboard();
-            });
+            with_app(|a| a.refresh_cut_paths());
             return LRESULT(0);
         }
         WM_ACTIVATE => {

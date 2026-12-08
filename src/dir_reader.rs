@@ -205,12 +205,13 @@ pub fn prefetch(path: &str, show_hidden: bool) {
     if path.is_empty() || { let l = path.to_lowercase(); l.contains(".zip") || l.contains(".7z") || l.contains(".rar") } {
         return;
     }
-    if !is_computer_path(Some(path)) && !Path::new(path).exists() {
-        return;
-    }
     let key = key_of(path);
     let p_owned = path.to_string();
+    // 存在確認もこのスレッドで行う（起動処理はこの関数の戻りを待つため、WSL やネットワーク上のパスで待たせない）
     let handle = std::thread::spawn(move || {
+        if !is_computer_path(Some(&p_owned)) && !Path::new(&p_owned).exists() {
+            return Err("not found".to_string());
+        }
         let cancel = AtomicBool::new(false);
         read_directory(&p_owned, show_hidden, &cancel)
     });

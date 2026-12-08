@@ -234,14 +234,15 @@ impl FolderTree {
             false,
         );
 
-        if let Some(drives) = computer::take_prefetched_drives() {
+        if let Some(drives) = computer::take_prefetched_drives_if_ready() {
             self.populate_drives(&drives, tx);
             self.expand(self.pc_root);
         } else {
             let main_hwnd = self.main_hwnd.0 as isize;
             let tx2 = tx.clone();
             std::thread::spawn(move || {
-                let drives = computer::read_drives();
+                // 先読みがまだ終わっていなければ、ここ（UI スレッドの外）で待って受け取る
+                let drives = computer::take_prefetched_drives().unwrap_or_else(computer::read_drives);
                 post_ui_callback(main_hwnd, &tx2, move || on_drives_ready(drives));
             });
         }

@@ -7,8 +7,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_ALL, CLSCTX_INPROC_SERVER, STGM_READ,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
 use windows::Win32::System::Ole::CF_HDROP;
@@ -357,7 +357,7 @@ pub fn set_clipboard_files(owner: HWND, paths: &[String], cut: bool) {
     let header_size = std::mem::size_of::<DROPFILES>();
     let total_bytes = header_size + wide_list.len() * 2;
     unsafe {
-        if OpenClipboard(owner).is_err() {
+        if !open_clipboard_retry(owner) {
             return;
         }
         let _ = EmptyClipboard();
@@ -397,9 +397,40 @@ pub fn set_clipboard_files(owner: HWND, paths: &[String], cut: bool) {
     }
 }
 
+/// クリップボードを開く。切り取り表示の更新スレッドなどがほんの少しのあいだ開いていることがあるので、
+/// 失敗したら短く待って何度かやり直す。
+pub fn open_clipboard_retry(owner: HWND) -> bool {
+    for i in 0..10 {
+        if unsafe { OpenClipboard(owner) }.is_ok() {
+            return true;
+        }
+        if i < 9 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    false
+}
+
+/// クリップボード上のファイルが「切り取り」なら、そのパス（末尾の区切りを除き小文字化）を返す。
+/// コピー元がデータを後から作る（遅延レンダリング）場合、コピー元の応答を待って止まることがあるため、
+/// UI スレッドからは呼ばず、別スレッドで呼ぶこと。
+pub fn read_cut_paths() -> HashSet<String> {
+    let mut out = HashSet::new();
+    // ファイルが無ければクリップボードを開かずに済ませる
+    if unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_err() {
+        return out;
+    }
+    if let Some((files, true)) = get_clipboard_files(HWND::default()) {
+        for f in files {
+            out.insert(crate::winutil::trim_end_sep(&f).to_lowercase());
+        }
+    }
+    out
+}
+
 pub fn get_clipboard_files(owner: HWND) -> Option<(Vec<String>, bool)> {
     unsafe {
-        if OpenClipboard(owner).is_err() {
+        if !open_clipboard_retry(owner) {
             return None;
         }
         let mut files = Vec::new();
@@ -435,7 +466,7 @@ pub fn set_clipboard_text(owner: HWND, text: &str) {
     let w = to_wide(text);
     let bytes = w.len() * 2;
     unsafe {
-        if OpenClipboard(owner).is_err() {
+        if !open_clipboard_retry(owner) {
             return;
         }
         let _ = EmptyClipboard();

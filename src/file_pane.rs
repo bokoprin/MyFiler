@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
@@ -20,7 +20,6 @@ use crate::computer::{self, COMPUTER_PATH};
 use crate::dir_reader;
 use crate::drive_space;
 use crate::entry::{compare_entries, FileEntry, COL_MODIFIED, COL_NAME, COL_SIZE, COL_TYPE, FILE_ATTRIBUTE_REPARSE_POINT};
-use crate::file_ops;
 use crate::format::{format_column_size, format_size, with_commas};
 use crate::icon_cache;
 use crate::overlay_service::{self, OverlayRequest};
@@ -122,16 +121,18 @@ impl TabSession {
 }
 
 struct WatcherHandle {
-    dir_handle: isize,
+    // 監視スレッドがフォルダーを開いたら入る（0 = まだ開いていない）
+    dir_handle: Arc<AtomicIsize>,
     stop: Arc<AtomicBool>,
 }
 
 impl WatcherHandle {
     fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        if self.dir_handle != 0 {
+        let h = self.dir_handle.load(Ordering::SeqCst);
+        if h != 0 {
             unsafe {
-                let _ = CancelIoEx(HANDLE(self.dir_handle as *mut _), None);
+                let _ = CancelIoEx(HANDLE(h as *mut _), None);
             }
         }
     }
@@ -899,15 +900,8 @@ impl FilePane {
         -1
     }
 
-    pub fn update_cut_clipboard(&mut self) {
-        let mut next = HashSet::new();
-        if let Some((files, cut)) = file_ops::get_clipboard_files(self.main_hwnd) {
-            if cut {
-                for f in files {
-                    next.insert(trim_end_sep(&f).to_lowercase());
-                }
-            }
-        }
+    /// 切り取り中のパスを反映する（読み取りは `file_ops::read_cut_paths` で別スレッドから）。
+    pub fn set_cut_paths(&mut self, next: HashSet<String>) {
         if next != self.cut_paths {
             self.cut_paths = next;
             unsafe { let _ = InvalidateRect(self.list, None, false); }
@@ -920,25 +914,34 @@ impl FilePane {
             return;
         }
         let wpath = to_wide(path);
-        let handle = unsafe {
-            CreateFileW(
-                PCWSTR(wpath.as_ptr()),
-                FILE_LIST_DIRECTORY.0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
-                None,
-            )
-        };
-        let Ok(handle) = handle else { return };
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
-        let h_raw = handle.0 as isize;
+        let dir_handle = Arc::new(AtomicIsize::new(0));
+        let dir_handle_clone = Arc::clone(&dir_handle);
         let main_hwnd = self.main_hwnd.0 as isize;
         let tx2 = tx.clone();
 
+        // フォルダーを開く処理も監視スレッドで行う（WSL やネットワーク上では開くだけで時間がかかることがある）
         std::thread::spawn(move || {
+            let handle = unsafe {
+                CreateFileW(
+                    PCWSTR(wpath.as_ptr()),
+                    FILE_LIST_DIRECTORY.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                    None,
+                )
+            };
+            let Ok(handle) = handle else { return };
+            let h_raw = handle.0 as isize;
+            dir_handle_clone.store(h_raw, Ordering::SeqCst);
+            if stop_clone.load(Ordering::SeqCst) {
+                dir_handle_clone.store(0, Ordering::SeqCst);
+                unsafe { let _ = windows::Win32::Foundation::CloseHandle(handle); }
+                return;
+            }
             let mut buf = vec![0u8; 32 * 1024];
             let mut returned = 0u32;
             let filter = FILE_NOTIFY_CHANGE_FILE_NAME
@@ -967,10 +970,11 @@ impl FilePane {
                 post_ui_callback(main_hwnd, &tx2, || {});
                 on_change();
             }
+            dir_handle_clone.store(0, Ordering::SeqCst);
             unsafe { let _ = windows::Win32::Foundation::CloseHandle(HANDLE(h_raw as *mut _)); }
         });
 
-        self.watcher = Some(WatcherHandle { dir_handle: h_raw, stop });
+        self.watcher = Some(WatcherHandle { dir_handle, stop });
     }
 
     pub fn stop_watcher(&mut self) {

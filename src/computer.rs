@@ -111,6 +111,29 @@ pub fn prefetch_drives() {
     }
 }
 
+/// 先読みが終わっていれば結果を取り出す。まだ読み込み中なら待たずに None を返し、先読みは残す
+/// （スリープ中のディスクなどでボリューム情報の取得に数秒かかることがあるため、UI スレッドでは待たない）。
+pub fn take_prefetched_drives_if_ready() -> Option<Vec<DriveSnapshot>> {
+    let m = PREFETCHED_DRIVES.get_or_init(|| Mutex::new(None));
+    let mut guard = m.lock().ok()?;
+    let finished = match guard.as_ref() {
+        Some(item) => item.ready.is_some() || item.handle.as_ref().map(|h| h.is_finished()).unwrap_or(false),
+        None => false,
+    };
+    if !finished {
+        return None;
+    }
+    let item = guard.take()?;
+    drop(guard);
+    if tick_ms().saturating_sub(item.stamp) > 5000 {
+        return None;
+    }
+    if let Some(v) = item.ready {
+        return Some(v);
+    }
+    item.handle.and_then(|h| h.join().ok())
+}
+
 pub fn take_prefetched_drives() -> Option<Vec<DriveSnapshot>> {
     let m = PREFETCHED_DRIVES.get_or_init(|| Mutex::new(None));
     let item = m.lock().ok()?.take()?;

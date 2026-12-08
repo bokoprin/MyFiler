@@ -78,9 +78,14 @@ fn ready_queue() -> &'static Mutex<Vec<PendingIconResult>> {
 }
 
 /// システムイメージリストを起動時に一度だけ準備する（shell32 の FileIconInit、序数 660）。
-/// 準備前に複数スレッドから SHGetFileInfo を呼ぶと、起動直後に一時的に失敗することがあるため、
-/// ほかのスレッドがアイコンを取りに行く前にメインスレッドで済ませておく。
+/// 準備前に SHGetFileInfo を呼ぶと、起動直後に一時的に失敗することがあるため、アイコンや種類名を取りに行く
+/// 専用スレッド（shell_worker）の最初の仕事として済ませておく。ログオン直後などは時間がかかることがあるので、
+/// メインスレッドでは行わない。
 pub fn init_system_icons() {
+    let _ = shell_worker::post(init_system_icons_sync);
+}
+
+fn init_system_icons_sync() {
     use windows::core::PCSTR;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
     unsafe {
