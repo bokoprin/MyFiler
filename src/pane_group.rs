@@ -212,7 +212,6 @@ impl PaneGroup {
                 .tabs
                 .iter()
                 .enumerate()
-                .filter(|&(i, _)| i != self.selected)
                 .map(|(i, t)| (i, t.last_use))
                 .collect();
             order.sort_by(|a, b| b.1.cmp(&a.1));
@@ -241,7 +240,7 @@ impl PaneGroup {
     }
 
     pub fn add_tab(&mut self, path: String, select: bool, sort_col: usize, sort_asc: bool) -> usize {
-        if !self.tabs.is_empty() {
+        if select && !self.tabs.is_empty() {
             self.save_current_tab();
         }
         let insert_at = if self.tabs.is_empty() { 0 } else { (self.selected + 1).min(self.tabs.len()) };
@@ -257,7 +256,7 @@ impl PaneGroup {
         if self.tabs.len() <= 1 || index >= self.tabs.len() {
             return false;
         }
-        self.save_current_tab();
+        let was_current = index == self.selected;
         let removed = self.tabs.remove(index);
         if !removed.path.is_empty() {
             self.closed_paths.push(removed.path);
@@ -271,14 +270,13 @@ impl PaneGroup {
             self.selected -= 1;
         }
         self.sync_tab_headers();
-        true
+        was_current
     }
 
     pub fn move_tab(&mut self, from: usize, to: usize) {
         if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
             return;
         }
-        self.save_current_tab();
         let item = self.tabs.remove(from);
         self.tabs.insert(to, item);
         if self.selected == from {
@@ -337,7 +335,11 @@ impl PaneGroup {
     }
 
     pub fn get_pane_states(&mut self) -> Vec<PaneState> {
-        self.save_current_tab();
+        if self.visible && let Some(tab) = self.tabs.get_mut(self.selected) {
+            tab.path.clone_from(&self.pane.current_path);
+            tab.sort_col = self.pane.sort_col;
+            tab.sort_asc = self.pane.sort_asc;
+        }
         self.tabs
             .iter()
             .map(|t| PaneState {

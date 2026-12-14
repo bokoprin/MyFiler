@@ -70,7 +70,6 @@ pub const OFF_SEARCH_OPTS: isize = 11;
 pub const COL_LOCATION: usize = 4;
 const LOCATION_COL_WIDTH: i32 = 260;
 
-#[derive(Clone)]
 pub struct TabSession {
     pub path: String,
     pub filter: String,
@@ -79,9 +78,11 @@ pub struct TabSession {
     pub sort_asc: bool,
     pub top_index: i32,
     pub selected: Vec<String>,
+    pub focus: Option<String>,
     pub back: Vec<String>,
     pub forward: Vec<String>,
     pub entries: Option<Vec<FileEntry>>,
+    pub sorted: Option<(usize, bool)>,
     pub estimated_bytes: usize,
     pub last_use: u64,
     /// 検索結果タブなら検索の情報（path は検索したフォルダー）
@@ -98,9 +99,11 @@ impl TabSession {
             sort_asc,
             top_index: 0,
             selected: Vec::new(),
+            focus: None,
             back: Vec::new(),
             forward: Vec::new(),
             entries: None,
+            sorted: None,
             estimated_bytes: 0,
             last_use: tick_ms(),
             search: None,
@@ -147,6 +150,7 @@ pub struct FilePane {
     pub overlay_gen: Arc<AtomicU64>,
     pub drive_space_text: String,
     pub drive_space_version: u64,
+    last_space_query: Option<(String, u64)>,
     pub nav_version: u64,
     pub load_cancel: Option<Arc<AtomicBool>>,
     pub folder_size_cancel: Option<Arc<AtomicBool>>,
@@ -154,6 +158,7 @@ pub struct FilePane {
     pub suppress_filter: bool,
     pub renaming_index: Option<usize>,
     pub reload_pending: bool,
+    pub deferred_selection: Option<(Vec<String>, Option<String>)>,
     pub watcher: Option<dir_reader::DirectoryWatch>,
     pub filter_dirty_since: Option<u64>,
     /// 入力が止まったら今のフォルダー以下を検索する（インクリメンタル検索）
@@ -267,6 +272,7 @@ impl FilePane {
             overlay_gen: Arc::new(AtomicU64::new(0)),
             drive_space_text: String::new(),
             drive_space_version: 0,
+            last_space_query: None,
             nav_version: 0,
             load_cancel: None,
             folder_size_cancel: None,
@@ -274,6 +280,7 @@ impl FilePane {
             suppress_filter: false,
             renaming_index: None,
             reload_pending: false,
+            deferred_selection: None,
             watcher: None,
             filter_dirty_since: None,
             incr_search_since: None,
@@ -351,6 +358,9 @@ impl FilePane {
             let _ = ShowWindow(self.crumb, if show_crumb { SW_SHOW } else { SW_HIDE });
         }
         if !visible {
+            self.nav_version = self.nav_version.wrapping_add(1);
+            if let Some(c) = self.load_cancel.take() { c.store(true, Ordering::Relaxed); }
+            if let Some(c) = self.folder_size_cancel.take() { c.store(true, Ordering::Relaxed); }
             self.stop_watcher();
         }
     }
@@ -583,6 +593,11 @@ impl FilePane {
         if self.search.is_some() { e.full_path() } else { e.selection_key().to_string() }
     }
 
+    pub fn focus_key(&self) -> Option<String> {
+        let i = *self.view.get(self.focused_index()?)?;
+        Some(self.key_of(self.all_entries.get(i)?))
+    }
+
     pub fn selected_keys(&self) -> Vec<String> {
         self.selected_entries().into_iter().map(|e| self.key_of(e)).collect()
     }
@@ -623,7 +638,10 @@ impl FilePane {
 
     /// 検索結果の表示を始める（中身は空にして、見つかった分を append_search_results で足す）。
     pub fn begin_search(&mut self, info: SearchInfo, push_history: bool) {
+        self.deferred_selection = None;
         self.stop_watcher();
+        self.drive_space_version = self.drive_space_version.wrapping_add(1);
+        self.drive_space_text.clear();
         if let Some(c) = self.load_cancel.take() { c.store(true, Ordering::Relaxed); }
         if let Some(c) = self.folder_size_cancel.take() { c.store(true, Ordering::Relaxed); }
         self.nav_version = self.nav_version.wrapping_add(1);
@@ -692,8 +710,9 @@ impl FilePane {
         }
     }
 
-    pub fn capture_session(&self) -> TabSession {
-        let selected: Vec<String> = self.selected_keys();
+    pub fn capture_session(&mut self) -> TabSession {
+        let (selected, focus) = self.deferred_selection.take().unwrap_or_else(|| (self.selected_keys(), self.focus_key()));
+        self.view.clear();
         let est: usize = self.all_entries.iter().map(|e| 96 + e.name.len() * 2).sum();
         TabSession {
             path: self.current_path.clone(),
@@ -705,15 +724,21 @@ impl FilePane {
             selected,
             back: self.back_stack.clone(),
             forward: self.forward_stack.clone(),
-            entries: Some(self.all_entries.clone()),
+            focus,
+            entries: Some(std::mem::take(&mut self.all_entries)),
+            sorted: self.sorted_state,
             estimated_bytes: est,
             last_use: tick_ms(),
             search: self.search.clone(),
         }
     }
 
-    pub fn apply_session_immediate(&mut self, s: &TabSession) {
+    pub fn apply_session_immediate(&mut self, s: &mut TabSession) {
         self.stop_watcher();
+        self.drive_space_version = self.drive_space_version.wrapping_add(1);
+        self.drive_space_text.clear();
+        self.overlays.clear();
+        self.any_overlay = false;
         // 前のタブの読み込み・検索結果が後から届いても捨てる
         self.nav_version = self.nav_version.wrapping_add(1);
         self.overlay_token = self.overlay_token.wrapping_add(1);
@@ -733,23 +758,26 @@ impl FilePane {
         self.set_address(&s.path);
         self.current_path = s.path.clone();
         self.zip_file = s.zip_file.clone();
-        self.all_entries = s.entries.clone().unwrap_or_default();
-        self.sorted_state = None;
-        self.rebuild_view(Some(&s.selected), s.top_index, false);
+        // キャッシュ予算を超えたタブは、列挙が完了してから選択を復元する。
+        self.deferred_selection = s.entries.is_none().then(|| (std::mem::take(&mut s.selected), s.focus.take()));
+        self.all_entries = s.entries.take().unwrap_or_default();
+        s.estimated_bytes = 0;
+        self.sorted_state = s.sorted;
+        self.rebuild_view_inner(Some(&s.selected), s.top_index, false, false, s.focus.as_deref());
         self.update_sort_header();
         self.update_buttons();
     }
 
     /// 並べ替えと絞り込みを適用して仮想リストを更新する。
     pub fn rebuild_view(&mut self, select_keys: Option<&[String]>, top_index: i32, scroll_to_top: bool) {
-        self.rebuild_view_inner(select_keys, top_index, scroll_to_top, false);
+        self.rebuild_view_inner(select_keys, top_index, scroll_to_top, false, None);
     }
 
-    pub fn refresh_view(&mut self, keys: &[String]) {
-        self.rebuild_view_inner(Some(keys), 0, false, true);
+    pub fn refresh_view(&mut self, keys: &[String], focus: Option<&str>) {
+        self.rebuild_view_inner(Some(keys), 0, false, true, focus);
     }
 
-    fn rebuild_view_inner(&mut self, select_keys: Option<&[String]>, top_index: i32, scroll_to_top: bool, keep_scroll: bool) {
+    fn rebuild_view_inner(&mut self, select_keys: Option<&[String]>, top_index: i32, scroll_to_top: bool, keep_scroll: bool, focus: Option<&str>) {
         let col = self.sort_col;
         let asc = self.sort_asc;
         if self.sorted_state != Some((col, asc)) {
@@ -805,44 +833,13 @@ impl FilePane {
             self.set_item_state(-1, 0, LVIS_SELECTED.0 | LVIS_FOCUSED.0);
         }
 
-        let mut first_sel: Option<usize> = None;
-        if let Some(keys) = select_keys {
-            if keys.len() == 1 {
-                let target = &keys[0];
-                let in_search = self.search.is_some();
-                for (vi, &ei) in self.view.iter().enumerate() {
-                    let e = &self.all_entries[ei];
-                    let matched = if in_search {
-                        path_eq(&e.full_path(), target)
-                    } else {
-                        let k = e.selection_key();
-                        k.eq_ignore_ascii_case(target) || (!(k.is_ascii() && target.is_ascii()) && k.to_lowercase() == target.to_lowercase())
-                    };
-                    if matched {
-                        self.set_item_state(vi as i32, LVIS_SELECTED.0 | LVIS_FOCUSED.0, LVIS_SELECTED.0 | LVIS_FOCUSED.0);
-                        first_sel = Some(vi);
-                        break;
-                    }
-                }
-            } else if keys.len() > 1 {
-                let key_set: HashSet<String> = keys.iter().map(|k| k.to_lowercase()).collect();
-                for (vi, &ei) in self.view.iter().enumerate() {
-                    if key_set.contains(&self.key_of(&self.all_entries[ei]).to_lowercase()) {
-                        let mask = if first_sel.is_none() { LVIS_SELECTED.0 | LVIS_FOCUSED.0 } else { LVIS_SELECTED.0 };
-                        self.set_item_state(vi as i32, mask, mask);
-                        if first_sel.is_none() {
-                            first_sel = Some(vi);
-                        }
-                    }
-                }
-            }
-        }
+        let (mut first_sel, focused) = self.restore_selection(select_keys.unwrap_or_default(), focus);
         if first_sel.is_none() && !self.view.is_empty() && scroll_to_top {
             self.set_item_state(0, LVIS_SELECTED.0 | LVIS_FOCUSED.0, LVIS_SELECTED.0 | LVIS_FOCUSED.0);
             first_sel = Some(0);
         }
 
-        if !keep_scroll && let Some(idx) = first_sel {
+        if !keep_scroll && let Some(idx) = focused.or(first_sel) {
             unsafe { SendMessageW(self.list, LVM_ENSUREVISIBLE, WPARAM(idx), LPARAM(0)); }
         } else if top_index > 0 && (top_index as usize) < self.view.len() {
             unsafe { SendMessageW(self.list, LVM_ENSUREVISIBLE, WPARAM(top_index as usize), LPARAM(0)); }
@@ -864,9 +861,7 @@ impl FilePane {
         } else if sel.is_empty() {
             format!("{} 個の項目", with_commas(total as u64))
         } else {
-            let files: Vec<&&FileEntry> = sel.iter().filter(|e| !e.is_dir).collect();
-            let sum: u64 = files.iter().map(|e| e.size).sum();
-            if !files.is_empty() {
+            if let Some(sum) = crate::selection::total_bytes(&sel) {
                 format!("{} 個の項目 | {} 個を選択 ({})", with_commas(total as u64), with_commas(sel.len() as u64), format_size(sum))
             } else {
                 format!("{} 個の項目 | {} 個を選択", with_commas(total as u64), with_commas(sel.len() as u64))
@@ -994,6 +989,16 @@ impl FilePane {
         tx: &mpsc::Sender<Box<dyn FnOnce() + Send>>,
         on_done: impl FnOnce(u64, Vec<(String, i32)>) + Send + 'static,
     ) {
+        self.refresh_overlays_filtered(enabled, false, tx, on_done);
+    }
+
+    pub fn refresh_overlays_filtered(
+        &mut self,
+        enabled: bool,
+        missing_only: bool,
+        tx: &mpsc::Sender<Box<dyn FnOnce() + Send>>,
+        on_done: impl FnOnce(u64, Vec<(String, i32)>) + Send + 'static,
+    ) {
         if !enabled || self.in_zip() || self.current_path.is_empty() || computer::is_computer_path(Some(&self.current_path)) {
             return;
         }
@@ -1003,7 +1008,7 @@ impl FilePane {
         let mut names = Vec::new();
         for vi in top..end {
             let e = &self.all_entries[self.view[vi]];
-            if e.location_path.is_none() {
+            if e.location_path.is_none() && (!missing_only || !self.overlays.contains_key(&e.name.to_lowercase())) {
                 names.push(e.name.clone());
             }
         }
@@ -1104,6 +1109,12 @@ impl FilePane {
         tx: &mpsc::Sender<Box<dyn FnOnce() + Send>>,
         on_done: impl FnOnce(u64, String) + Send + 'static,
     ) {
+        let now = tick_ms();
+        if !force && !self.drive_space_text.is_empty()
+            && self.last_space_query.as_ref().is_some_and(|(path, t)| path == &self.current_path && now.saturating_sub(*t) < 10000) {
+            return;
+        }
+        self.last_space_query = Some((self.current_path.clone(), now));
         self.drive_space_version = self.drive_space_version.wrapping_add(1);
         let ver = self.drive_space_version;
         let path = self.current_path.clone();
@@ -1119,7 +1130,7 @@ impl FilePane {
         let tx2 = tx.clone();
         crate::io_pool::spawn(move || {
             let desc = drive_space::get_cached_or_read(&path)
-                .map(|(f, t)| drive_space::describe(f, t))
+                .map(|space| space.describe())
                 .unwrap_or_default();
             post_ui_callback(main_hwnd, &tx2, move || on_done(ver, desc));
         });
@@ -1170,7 +1181,9 @@ impl FilePane {
                     results.push((name, sz));
                 }
             }
-            post_ui_callback(main_hwnd, &tx2, move || on_done(results, grand_total));
+            post_ui_callback(main_hwnd, &tx2, move || {
+                if !cancel.load(Ordering::Relaxed) { on_done(results, grand_total); }
+            });
         });
     }
 

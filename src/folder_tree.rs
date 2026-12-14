@@ -290,8 +290,8 @@ impl FolderTree {
                 let tx2 = tx.clone();
                 let cb = std::sync::Arc::clone(&on_drive_space);
                 crate::io_pool::spawn(move || {
-                    if let Some((free, total)) = drive_space::get_cached_or_read(&root) {
-                        let desc = drive_space::describe(free, total);
+                    if let Some(space) = drive_space::get_cached_or_read(&root) {
+                        let desc = space.describe();
                         post_ui_callback(main_hwnd, &tx2, move || cb(h, desc));
                     }
                 });

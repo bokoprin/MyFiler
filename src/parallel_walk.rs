@@ -51,10 +51,17 @@ where
     FEntry: Fn(&mut S, &str, &WIN32_FIND_DATAW, bool) -> bool + Sync,
     FFinish: Fn(S) + Sync,
 {
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(2, max_workers.max(2));
+    // 前面操作用にコアを残し、共有フォルダーや同時走査では並列度を抑える。
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    struct WalkGuard;
+    impl Drop for WalkGuard {
+        fn drop(&mut self) { ACTIVE.fetch_sub(1, Ordering::Relaxed); }
+    }
+    let active = ACTIVE.fetch_add(1, Ordering::Relaxed) + 1;
+    let _guard = WalkGuard;
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let limit = if root.starts_with(r"\\") { 3 } else { max_workers };
+    let workers = (cores.saturating_sub(1) / active).clamp(1, limit.max(1));
 
     let queue = Mutex::new(DirQueue {
         dirs: VecDeque::from([trim_end_sep(root).to_string()]),
@@ -73,6 +80,10 @@ where
             let on_finish = &on_finish;
 
             scope.spawn(move || {
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
                 let mut state = make_state();
                 let mut local_dirs: Vec<String> = Vec::with_capacity(64);
                 let mut path_buf = String::with_capacity(320);

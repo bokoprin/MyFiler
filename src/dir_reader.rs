@@ -82,7 +82,7 @@ pub fn read_directory(path: &str, show_hidden: bool, cancel: &AtomicBool) -> Res
             let name = from_wide_slice(&data.cFileName);
             let is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
             let size = if is_dir {
-                0
+                NO_FOLDER_SIZE
             } else {
                 ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
             };
@@ -270,50 +270,7 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
 
 // ---------- 起動時の先読み ----------
 
-// 列挙前に監視を開始し、次の一覧が届くまで通知を保持する。
-pub struct DirectoryWatch {
-    handle: Option<isize>,
-    next_check: u64,
-}
-
-impl DirectoryWatch {
-    fn new(path: &str) -> Self {
-        use windows::Win32::Storage::FileSystem::*;
-        let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME
-            | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE
-            | FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_CREATION;
-        let handle = unsafe {
-            FindFirstChangeNotificationW(PCWSTR(to_wide(path).as_ptr()), false, filter)
-        }.ok().map(|h| h.0 as isize);
-        Self { handle, next_check: tick_ms() + if handle.is_some() { 200 } else { 3000 } }
-    }
-
-    pub fn due(&mut self, now: u64) -> bool {
-        use windows::Win32::Foundation::WAIT_TIMEOUT;
-        use windows::Win32::System::Threading::WaitForSingleObject;
-        if now < self.next_check {
-            return false;
-        }
-        if let Some(raw) = self.handle {
-            if unsafe { WaitForSingleObject(HANDLE(raw as *mut _), 0) } == WAIT_TIMEOUT {
-                return false;
-            }
-        }
-        // 通知非対応の共有フォルダーや再読み込み失敗時は間隔を空けて再試行。
-        self.next_check = now + 3000;
-        true
-    }
-}
-
-impl Drop for DirectoryWatch {
-    fn drop(&mut self) {
-        if let Some(raw) = self.handle {
-            unsafe {
-                let _ = windows::Win32::Storage::FileSystem::FindCloseChangeNotification(HANDLE(raw as *mut _));
-            }
-        }
-    }
-}
+pub use crate::directory_watch::DirectoryWatch;
 
 type WatchedDirectory = Result<(Vec<FileEntry>, Option<DirectoryWatch>), String>;
 
@@ -388,13 +345,12 @@ mod tests {
         let snapshot = || {
             let (entries, watch) = read_watched(dir.to_str().unwrap(), true, &cancel).unwrap();
             let mut watch = watch.unwrap();
-            assert!(watch.handle.is_some());
-            assert!(!watch.due(tick_ms() + 500));
+            assert!(watch.poll(tick_ms() + 500).is_none());
             (entries, watch)
         };
         let wait = |mut watch: DirectoryWatch| {
             for _ in 0..100 {
-                if watch.due(tick_ms()) { return; }
+                if matches!(watch.poll(tick_ms()), Some(crate::directory_watch::Changes::Names(_))) { return; }
                 thread::sleep(Duration::from_millis(20));
             }
             panic!("change notification timed out");
@@ -415,7 +371,7 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         wait(watch);
         let (entries, watch) = snapshot();
-        assert!(entries.iter().any(|e| e.is_dir && e.name == "folder"));
+        assert!(entries.iter().any(|e| e.is_dir && e.name == "folder" && e.computed_folder_size().is_none()));
         fs::remove_file(renamed).unwrap();
         fs::remove_dir(folder).unwrap();
         wait(watch);
