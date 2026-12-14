@@ -270,10 +270,62 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
 
 // ---------- 起動時の先読み ----------
 
+// 列挙前に監視を開始し、次の一覧が届くまで通知を保持する。
+pub struct DirectoryWatch {
+    handle: Option<isize>,
+    next_check: u64,
+}
+
+impl DirectoryWatch {
+    fn new(path: &str) -> Self {
+        use windows::Win32::Storage::FileSystem::*;
+        let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE
+            | FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_CREATION;
+        let handle = unsafe {
+            FindFirstChangeNotificationW(PCWSTR(to_wide(path).as_ptr()), false, filter)
+        }.ok().map(|h| h.0 as isize);
+        Self { handle, next_check: tick_ms() + if handle.is_some() { 200 } else { 3000 } }
+    }
+
+    pub fn due(&mut self, now: u64) -> bool {
+        use windows::Win32::Foundation::WAIT_TIMEOUT;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        if now < self.next_check {
+            return false;
+        }
+        if let Some(raw) = self.handle {
+            if unsafe { WaitForSingleObject(HANDLE(raw as *mut _), 0) } == WAIT_TIMEOUT {
+                return false;
+            }
+        }
+        // 通知非対応の共有フォルダーや再読み込み失敗時は間隔を空けて再試行。
+        self.next_check = now + 3000;
+        true
+    }
+}
+
+impl Drop for DirectoryWatch {
+    fn drop(&mut self) {
+        if let Some(raw) = self.handle {
+            unsafe {
+                let _ = windows::Win32::Storage::FileSystem::FindCloseChangeNotification(HANDLE(raw as *mut _));
+            }
+        }
+    }
+}
+
+type WatchedDirectory = Result<(Vec<FileEntry>, Option<DirectoryWatch>), String>;
+
+pub fn read_watched(path: &str, show_hidden: bool, cancel: &AtomicBool) -> WatchedDirectory {
+    let watch = (!is_computer_path(Some(path))).then(|| DirectoryWatch::new(path));
+    read_directory(path, show_hidden, cancel).map(|entries| (entries, watch))
+}
+
 struct PrefetchedItem {
     show_hidden: bool,
     stamp: u64,
-    handle: Option<std::thread::JoinHandle<Result<Vec<FileEntry>, String>>>,
+    handle: Option<std::thread::JoinHandle<WatchedDirectory>>,
 }
 
 static PREFETCHED: OnceLock<Mutex<HashMap<String, PrefetchedItem>>> = OnceLock::new();
@@ -296,7 +348,7 @@ pub fn prefetch(path: &str, show_hidden: bool) {
             return Err("not found".to_string());
         }
         let cancel = AtomicBool::new(false);
-        read_directory(&p_owned, show_hidden, &cancel)
+        read_watched(&p_owned, show_hidden, &cancel)
     });
     let map = PREFETCHED.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut g) = map.lock() {
@@ -311,7 +363,7 @@ pub fn prefetch(path: &str, show_hidden: bool) {
     }
 }
 
-pub fn take_prefetched(path: &str, show_hidden: bool) -> Option<Result<Vec<FileEntry>, String>> {
+pub fn take_prefetched(path: &str, show_hidden: bool) -> Option<WatchedDirectory> {
     let map = PREFETCHED.get_or_init(|| Mutex::new(HashMap::new()));
     let item = map.lock().ok()?.remove(&key_of(path))?;
     if item.show_hidden != show_hidden || tick_ms().saturating_sub(item.stamp) > 5000 {
@@ -323,6 +375,53 @@ pub fn take_prefetched(path: &str, show_hidden: bool) -> Option<Result<Vec<FileE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_tracks_changes_across_snapshots() {
+        use std::{fs, thread, time::Duration};
+        let dir = std::env::temp_dir().join(format!("MyFiler-watch-{}-{}", std::process::id(), tick_ms()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("test.txt");
+        let renamed = dir.join("renamed.txt");
+        let folder = dir.join("folder");
+        let cancel = AtomicBool::new(false);
+        let snapshot = || {
+            let (entries, watch) = read_watched(dir.to_str().unwrap(), true, &cancel).unwrap();
+            let mut watch = watch.unwrap();
+            assert!(watch.handle.is_some());
+            assert!(!watch.due(tick_ms() + 500));
+            (entries, watch)
+        };
+        let wait = |mut watch: DirectoryWatch| {
+            for _ in 0..100 {
+                if watch.due(tick_ms()) { return; }
+                thread::sleep(Duration::from_millis(20));
+            }
+            panic!("change notification timed out");
+        };
+        let (_, watch) = snapshot();
+        fs::write(&file, b"a").unwrap();
+        wait(watch);
+        let (entries, watch) = snapshot();
+        assert_eq!(entries[0].size, 1);
+        fs::write(&file, b"changed").unwrap();
+        wait(watch);
+        let (entries, watch) = snapshot();
+        assert_eq!(entries[0].size, 7);
+        fs::rename(&file, &renamed).unwrap();
+        wait(watch);
+        let (entries, watch) = snapshot();
+        assert_eq!(entries[0].name, "renamed.txt");
+        fs::create_dir(&folder).unwrap();
+        wait(watch);
+        let (entries, watch) = snapshot();
+        assert!(entries.iter().any(|e| e.is_dir && e.name == "folder"));
+        fs::remove_file(renamed).unwrap();
+        fs::remove_dir(folder).unwrap();
+        wait(watch);
+        assert!(snapshot().0.is_empty());
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn filter_matching() {

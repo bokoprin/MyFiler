@@ -1,16 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HFONT, InvalidateRect, ScreenToClient};
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
-    FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
-};
-use windows::Win32::System::IO::CancelIoEx;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
@@ -119,30 +112,6 @@ impl TabSession {
     }
 }
 
-struct WatcherHandle {
-    dir_handle: Arc<Mutex<Option<isize>>>,
-    stop: Arc<AtomicBool>,
-}
-
-impl WatcherHandle {
-    fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Ok(g) = self.dir_handle.lock() {
-            if let Some(h) = *g {
-                unsafe {
-                    let _ = CancelIoEx(HANDLE(h as *mut _), None);
-                }
-            }
-        }
-    }
-}
-
-impl Drop for WatcherHandle {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
 pub struct FilePane {
     pub base_id: isize,
     pub main_hwnd: HWND,
@@ -185,11 +154,10 @@ pub struct FilePane {
     pub suppress_filter: bool,
     pub renaming_index: Option<usize>,
     pub reload_pending: bool,
-    watcher: Option<WatcherHandle>,
+    pub watcher: Option<dir_reader::DirectoryWatch>,
     pub filter_dirty_since: Option<u64>,
     /// 入力が止まったら今のフォルダー以下を検索する（インクリメンタル検索）
     pub incr_search_since: Option<u64>,
-    pub fs_dirty_since: Option<u64>,
     /// 検索結果を表示中なら Some
     pub search: Option<SearchInfo>,
     /// 中身の検索がオンのときは、入力中に名前で絞り込まない
@@ -309,7 +277,6 @@ impl FilePane {
             watcher: None,
             filter_dirty_since: None,
             incr_search_since: None,
-            fs_dirty_since: None,
             search: None,
             grep_mode: false,
             sorted_state: None,
@@ -775,6 +742,14 @@ impl FilePane {
 
     /// 並べ替えと絞り込みを適用して仮想リストを更新する。
     pub fn rebuild_view(&mut self, select_keys: Option<&[String]>, top_index: i32, scroll_to_top: bool) {
+        self.rebuild_view_inner(select_keys, top_index, scroll_to_top, false);
+    }
+
+    pub fn refresh_view(&mut self, keys: &[String]) {
+        self.rebuild_view_inner(Some(keys), 0, false, true);
+    }
+
+    fn rebuild_view_inner(&mut self, select_keys: Option<&[String]>, top_index: i32, scroll_to_top: bool, keep_scroll: bool) {
         let col = self.sort_col;
         let asc = self.sort_asc;
         if self.sorted_state != Some((col, asc)) {
@@ -824,7 +799,8 @@ impl FilePane {
         }
 
         unsafe {
-            SendMessageW(self.list, LVM_SETITEMCOUNT, WPARAM(self.view.len()), LPARAM(LVSICF_NOINVALIDATEALL as isize));
+            let flags = LVSICF_NOINVALIDATEALL | if keep_scroll { LVSICF_NOSCROLL } else { 0 };
+            SendMessageW(self.list, LVM_SETITEMCOUNT, WPARAM(self.view.len()), LPARAM(flags as isize));
             // 選択をクリア
             self.set_item_state(-1, 0, LVIS_SELECTED.0 | LVIS_FOCUSED.0);
         }
@@ -866,7 +842,7 @@ impl FilePane {
             first_sel = Some(0);
         }
 
-        if let Some(idx) = first_sel {
+        if !keep_scroll && let Some(idx) = first_sel {
             unsafe { SendMessageW(self.list, LVM_ENSUREVISIBLE, WPARAM(idx), LPARAM(0)); }
         } else if top_index > 0 && (top_index as usize) < self.view.len() {
             unsafe { SendMessageW(self.list, LVM_ENSUREVISIBLE, WPARAM(top_index as usize), LPARAM(0)); }
@@ -1007,78 +983,8 @@ impl FilePane {
         }
     }
 
-    pub fn start_watcher(&mut self, path: &str, tx: &mpsc::Sender<Box<dyn FnOnce() + Send>>, on_change: impl Fn() + Send + 'static) {
-        self.stop_watcher();
-        if path.is_empty() || self.in_zip() || computer::is_computer_path(Some(path)) {
-            return;
-        }
-        let wpath = to_wide(path);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_clone = Arc::clone(&stop);
-        let dir_handle = Arc::new(Mutex::new(None));
-        let dir_handle_clone = Arc::clone(&dir_handle);
-        let _ = tx;
-
-        std::thread::spawn(move || {
-            let handle = unsafe {
-                CreateFileW(
-                    PCWSTR(wpath.as_ptr()),
-                    FILE_LIST_DIRECTORY.0,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    None,
-                    OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS,
-                    None,
-                )
-            };
-            let Ok(handle) = handle else { return };
-            let h_raw = handle.0 as isize;
-            if let Ok(mut g) = dir_handle_clone.lock() {
-                if stop_clone.load(Ordering::SeqCst) {
-                    unsafe { let _ = windows::Win32::Foundation::CloseHandle(handle); }
-                    return;
-                }
-                *g = Some(h_raw);
-            }
-            let mut buf = vec![0u8; 32 * 1024];
-            let mut returned = 0u32;
-            let filter = FILE_NOTIFY_CHANGE_FILE_NAME
-                | FILE_NOTIFY_CHANGE_DIR_NAME
-                | FILE_NOTIFY_CHANGE_SIZE
-                | FILE_NOTIFY_CHANGE_LAST_WRITE
-                | FILE_NOTIFY_CHANGE_ATTRIBUTES;
-            while !stop_clone.load(Ordering::Relaxed) {
-                let ok = unsafe {
-                    ReadDirectoryChangesW(
-                        HANDLE(h_raw as *mut _),
-                        buf.as_mut_ptr() as *mut _,
-                        buf.len() as u32,
-                        false,
-                        filter,
-                        Some(&mut returned),
-                        None,
-                        None,
-                    )
-                };
-                if stop_clone.load(Ordering::Relaxed) || ok.is_err() {
-                    break;
-                }
-                on_change();
-            }
-            if let Ok(mut g) = dir_handle_clone.lock() {
-                if let Some(h) = g.take() {
-                    unsafe { let _ = windows::Win32::Foundation::CloseHandle(HANDLE(h as *mut _)); }
-                }
-            }
-        });
-
-        self.watcher = Some(WatcherHandle { dir_handle, stop });
-    }
-
     pub fn stop_watcher(&mut self) {
-        if let Some(w) = self.watcher.take() {
-            w.stop();
-        }
+        self.watcher = None;
     }
 
     /// オーバーレイ（Git/SVN 状態マーク）を画面に見えている行だけ問い合わせる。
@@ -1297,16 +1203,16 @@ fn folder_size_recursive(root: &str, cancel: &AtomicBool) -> u64 {
     total.load(Ordering::Relaxed)
 }
 
-pub fn load_entries_sync_or_zip(path: &str, show_hidden: bool, cancel: &AtomicBool) -> Result<(Vec<FileEntry>, Option<String>), String> {
+pub type LoadedEntries = Result<(Vec<FileEntry>, Option<String>, Option<dir_reader::DirectoryWatch>), String>;
+
+pub fn load_entries_sync_or_zip(path: &str, show_hidden: bool, cancel: &AtomicBool) -> LoadedEntries {
     if let Some((zip_file, inner)) = zip_support::try_split(path) {
         let entries = zip_support::enumerate(&zip_file, &inner, cancel)?;
-        return Ok((entries, Some(zip_file)));
+        return Ok((entries, Some(zip_file), None));
     }
-    if let Some(res) = dir_reader::take_prefetched(path, show_hidden) {
-        return res.map(|v| (v, None));
-    }
-    let entries = dir_reader::read_directory(path, show_hidden, cancel)?;
-    Ok((entries, None))
+    let (entries, watch) = dir_reader::take_prefetched(path, show_hidden)
+        .unwrap_or_else(|| dir_reader::read_watched(path, show_hidden, cancel))?;
+    Ok((entries, None, watch))
 }
 
 pub fn parent_or_computer(path: &str) -> Option<String> {

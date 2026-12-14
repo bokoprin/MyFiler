@@ -444,6 +444,10 @@ impl AppWindow {
     }
 
     fn navigate_pane(&mut self, pane_idx: usize, raw_path: &str, push_history: bool, select_name: Option<String>, quiet: bool) {
+        self.load_pane(pane_idx, raw_path, push_history, select_name, quiet, false);
+    }
+
+    fn load_pane(&mut self, pane_idx: usize, raw_path: &str, push_history: bool, select_name: Option<String>, quiet: bool, auto: bool) {
         let normalized = FilePane::normalize_input_path(raw_path);
         let pane = &mut self.groups[pane_idx].pane;
         if let Some(c) = pane.load_cancel.take() {
@@ -457,7 +461,7 @@ impl AppWindow {
         let sort_asc = pane.sort_asc;
         let cancel = Arc::new(AtomicBool::new(false));
         pane.load_cancel = Some(Arc::clone(&cancel));
-        set_window_text(pane.lbl_status, "読み込み中...");
+        if !auto { set_window_text(pane.lbl_status, "読み込み中..."); }
 
         let target = normalized.clone();
         let main_hwnd = self.hwnd.0 as isize;
@@ -475,7 +479,7 @@ impl AppWindow {
                 return;
             }
             // ファイル指定なら親フォルダーを開いてそのファイルを選択
-            if exists && Path::new(&target).is_file() && !zip_support::is_archive(&target) {
+            if !auto && exists && Path::new(&target).is_file() && !zip_support::is_archive(&target) {
                 if let Some(dir) = parent_dir(&target) {
                     let fname = file_name(&target).to_string();
                     if cancel.load(Ordering::Relaxed) {
@@ -497,7 +501,7 @@ impl AppWindow {
             }
             // COL_TYPE / COL_LOCATION 以外はバックグラウンドで事前ソートして UI スレッドのソート時間を 0ms にする
             let pre_sorted = if sort_col != COL_TYPE && sort_col != COL_LOCATION {
-                if let Ok((ref mut entries, _)) = res {
+                if let Ok((ref mut entries, _, _)) = res {
                     entries.sort_by(|a, b| compare_entries(a, b, sort_col, sort_asc));
                     Some((sort_col, sort_asc))
                 } else {
@@ -511,7 +515,7 @@ impl AppWindow {
             }
             post_ui_callback(main_hwnd, &tx, move || {
                 with_app(|app| {
-                    app.finish_load(pane_idx, ver, target, prev, push_history, select_name, quiet, res, pre_sorted);
+                    app.finish_load(pane_idx, ver, target, prev, push_history, select_name, quiet, res, pre_sorted, auto);
                 });
             });
         });
@@ -543,15 +547,23 @@ impl AppWindow {
         push_history: bool,
         select_name: Option<String>,
         quiet: bool,
-        res: Result<(Vec<FileEntry>, Option<String>), String>,
+        res: crate::file_pane::LoadedEntries,
         pre_sorted: Option<(usize, bool)>,
+        auto: bool,
     ) {
         let pane = &mut self.groups[pane_idx].pane;
         if pane.nav_version != ver {
             return;
         }
+        pane.load_cancel = None;
+        if auto && pane.renaming_index.is_some() {
+            pane.reload_pending = true;
+            return;
+        }
         match res {
-            Ok((entries, zip_file)) => {
+            Ok((entries, zip_file, watch)) => {
+                pane.watcher = if pane.visible { watch } else { None };
+                let selection = auto.then(|| pane.selected_keys());
                 let was_search = pane.search.is_some();
                 pane.end_search();
                 let changed = was_search || !path_equals(&pane.current_path, &target);
@@ -577,23 +589,16 @@ impl AppWindow {
                         c.store(true, Ordering::Relaxed);
                     }
                 }
-                pane.set_address(&target);
-                let sel_keys = select_name.map(|n| vec![n]);
-                pane.rebuild_view(sel_keys.as_deref(), 0, changed);
-                pane.update_buttons();
+                if let Some(keys) = selection {
+                    pane.refresh_view(&keys);
+                } else {
+                    pane.set_address(&target);
+                    let sel_keys = select_name.map(|n| vec![n]);
+                    pane.rebuild_view(sel_keys.as_deref(), 0, changed);
+                    pane.update_buttons();
+                }
 
-                // 監視開始
-                let main_hwnd = self.hwnd.0 as isize;
-                let tx_w = self.tx.clone();
                 let p_idx = pane_idx;
-                pane.start_watcher(&target, &self.tx, move || {
-                    post_ui_callback(main_hwnd, &tx_w, move || {
-                        with_app(|a| {
-                            a.groups[p_idx].pane.fs_dirty_since = Some(tick_ms());
-                        });
-                    });
-                });
-
                 // 空き容量取得
                 let tx_s = self.tx.clone();
                 pane.refresh_drive_space(!changed, &tx_s, move |sver, desc| {
@@ -613,6 +618,7 @@ impl AppWindow {
                     with_app(|a| a.groups[p_idx].pane.apply_overlays(tok, list));
                 });
 
+                if auto { return; }
                 self.groups[pane_idx].update_current_tab_title();
                 if pane_idx == self.active_group {
                     self.update_title();
@@ -1602,11 +1608,12 @@ impl AppWindow {
                     self.incremental_search(i);
                 }
             }
-            if let Some(t) = self.groups[i].pane.fs_dirty_since {
-                if now.saturating_sub(t) >= 500 {
-                    self.groups[i].pane.fs_dirty_since = None;
-                    self.reload_pane(i);
-                }
+            let pane = &mut self.groups[i].pane;
+            if pane.load_cancel.is_none() && pane.renaming_index.is_none()
+                && pane.watcher.as_mut().is_some_and(|watch| watch.due(now))
+            {
+                let path = pane.current_path.clone();
+                self.load_pane(i, &path, false, None, true, true);
             }
         }
         // アイコンサイズ遅延反映 (250ms)
