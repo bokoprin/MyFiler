@@ -135,6 +135,7 @@ pub(super) fn show_custom_pane_menu_detached(owner: HWND, idx: usize, screen_pt:
         add(10, "フォルダーのサイズを計算", true);
     }
     add(11, "パスをコピー", true);
+    add(15, "WSL形式のパスをコピー", true);
     add(12, "最新の情報に更新", true);
     if !in_zip {
         add(13, "プロパティ", true);
@@ -170,6 +171,7 @@ pub(super) fn show_custom_pane_menu_detached(owner: HWND, idx: usize, screen_pt:
         9 => a.create_new_folder(idx),
         10 => a.start_folder_size_calc(idx),
         11 => a.copy_paths(idx),
+        15 => a.copy_wsl_paths(idx),
         12 => a.reload_pane(idx),
         13 => a.show_selected_properties(idx),
         14 => a.open_result_location(idx),
@@ -259,6 +261,9 @@ pub(super) fn show_pane_context_menu_detached(owner: HWND, idx: usize, screen_pt
         }));
         extras.push(MenuExtra::item("パスをコピー", true, move || {
             with_app(|a| a.copy_paths(idx));
+        }));
+        extras.push(MenuExtra::item("WSL形式のパスをコピー", true, move || {
+            with_app(|a| a.copy_wsl_paths(idx));
         }));
         let fav_target = sel.first().filter(|e| e.is_dir).map(|e| e.full_path()).unwrap_or_else(|| folder.clone());
         extras.push(MenuExtra::item("お気に入りに追加", !computer::is_computer_path(Some(&fav_target)), move || {

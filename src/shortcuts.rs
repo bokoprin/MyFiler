@@ -86,6 +86,7 @@ pub const ALL_SHORTCUTS: &[ShortcutDef] = &[
     ShortcutDef { id: "SelectAll", name: "すべて選択", default_key: MOD_CONTROL | 'A' as i32, list_only: true, alternatives: &[] },
     ShortcutDef { id: "NewFolder", name: "新しいフォルダー", default_key: MOD_CONTROL | MOD_SHIFT | 'N' as i32, list_only: true, alternatives: &[] },
     ShortcutDef { id: "CopyPaths", name: "パスをコピー", default_key: MOD_CONTROL | MOD_SHIFT | 'C' as i32, list_only: true, alternatives: &[] },
+    ShortcutDef { id: "CopyWslPaths", name: "WSL形式のパスをコピー", default_key: MOD_CONTROL | MOD_ALT | 'C' as i32, list_only: true, alternatives: &[] },
     ShortcutDef { id: "Properties", name: "プロパティ", default_key: MOD_ALT | VK_RETURN, list_only: true, alternatives: &[] },
 ];
 

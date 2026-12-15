@@ -232,6 +232,32 @@ impl AppWindow {
         file_ops::set_clipboard_text(self.hwnd, &text);
     }
 
+    /// 選択項目（なければ現在のフォルダー）のパスを WSL 形式でコピーする（例: /home/me/tools、/mnt/c/work）。
+    /// 空白などを含むパスだけシェルで使えるよう単一引用符で囲む。
+    pub(super) fn copy_wsl_paths(&self, idx: usize) {
+        let pane = &self.groups[idx].pane;
+        let sel = pane.selected_entries();
+        let paths: Vec<String> = if sel.is_empty() {
+            if pane.current_path.is_empty() {
+                return;
+            }
+            vec![pane.current_path.clone()]
+        } else {
+            sel.into_iter().map(|e| e.full_path()).collect()
+        };
+        let mut lines = Vec::with_capacity(paths.len());
+        for p in &paths {
+            match external_apps::to_wsl_path(p) {
+                Some(w) => lines.push(quote_for_shell(&w)),
+                None => {
+                    msg_box(self.hwnd, &format!("WSL 形式に変換できません:\n{}", p), "MyFiler", MB_OK | MB_ICONWARNING);
+                    return;
+                }
+            }
+        }
+        file_ops::set_clipboard_text(self.hwnd, &lines.join("\n"));
+    }
+
     pub(super) fn show_selected_properties(&self, idx: usize) {
         let target = self.groups[idx]
             .pane
@@ -307,5 +333,15 @@ impl AppWindow {
                 });
             });
         });
+    }
+}
+
+/// シェルでそのまま使えるよう、必要なときだけ単一引用符で囲む。
+fn quote_for_shell(s: &str) -> String {
+    let plain = s.chars().all(|c| c.is_alphanumeric() || "/._-+,:@%=~".contains(c));
+    if plain {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
     }
 }

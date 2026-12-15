@@ -119,6 +119,27 @@ pub fn try_parse_wsl_path(folder: &str) -> Option<(String, String)> {
     Some((distro, linux))
 }
 
+/// Windows 形式のパスを WSL 内のパスに直す。
+/// \\wsl.localhost\Ubuntu\home\me → /home/me、C:\work\a → /mnt/c/work/a。
+/// それ以外（WSL 以外のネットワーク上のパスなど）は WSL から指せないので None。
+pub fn to_wsl_path(path: &str) -> Option<String> {
+    if let Some((_, linux)) = try_parse_wsl_path(path) {
+        return Some(linux);
+    }
+    let b = path.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let drive = (b[0] as char).to_ascii_lowercase();
+        let rest: Vec<&str> = path[2..].split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+        let mut out = format!("/mnt/{}", drive);
+        for part in rest {
+            out.push('/');
+            out.push_str(part);
+        }
+        return Some(out);
+    }
+    None
+}
+
 pub fn can_open_in_wsl(folder: &str) -> bool {
     try_parse_wsl_path(folder).is_some()
         || (folder.len() >= 2 && folder.as_bytes()[0].is_ascii_alphabetic() && folder.as_bytes()[1] == b':')
@@ -272,5 +293,15 @@ mod tests {
                 r"C:\Windows\System32\wsl.exe", "--cd", r"C:\work\a\;b", "--exec", "bash", "-lic", NEOVIM_IN_TMUX,
             ]
         );
+    }
+
+    #[test]
+    fn wsl_path_conversion() {
+        assert_eq!(to_wsl_path(r"\\wsl.localhost\Ubuntu\home\me\work\tools").as_deref(), Some("/home/me/work/tools"));
+        assert_eq!(to_wsl_path(r"\\wsl$\Ubuntu\home\me\").as_deref(), Some("/home/me"));
+        assert_eq!(to_wsl_path(r"\\wsl.localhost\Ubuntu").as_deref(), Some("/"));
+        assert_eq!(to_wsl_path(r"C:\Users\me\a b.txt").as_deref(), Some("/mnt/c/Users/me/a b.txt"));
+        assert_eq!(to_wsl_path(r"D:\").as_deref(), Some("/mnt/d"));
+        assert_eq!(to_wsl_path(r"\\server\share\x"), None);
     }
 }

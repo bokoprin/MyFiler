@@ -109,6 +109,7 @@ impl AppWindow {
             "SelectAll" => self.groups[idx].pane.set_item_state(-1, LVIS_SELECTED.0, LVIS_SELECTED.0),
             "NewFolder" => self.create_new_folder(idx),
             "CopyPaths" => self.copy_paths(idx),
+            "CopyWslPaths" => self.copy_wsl_paths(idx),
             "Properties" => self.show_selected_properties(idx),
             _ => return false,
         }
