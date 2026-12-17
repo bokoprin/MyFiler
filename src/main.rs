@@ -29,6 +29,7 @@ mod selection;
 mod shell_menu;
 mod shell_worker;
 mod shortcuts;
+mod toast;
 mod tree_sticky;
 mod ui_helpers;
 mod undo_history;

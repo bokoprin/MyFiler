@@ -218,18 +218,33 @@ impl AppWindow {
     pub(super) fn copy_paths(&self, idx: usize) {
         let pane = &self.groups[idx].pane;
         let sel = pane.selected_entries();
-        let text = if sel.is_empty() {
+        let paths: Vec<String> = if sel.is_empty() {
             if pane.current_path.is_empty() {
                 return;
             }
-            format!("\"{}\"", pane.current_path)
+            vec![pane.current_path.clone()]
         } else {
-            sel.into_iter()
-                .map(|e| format!("\"{}\"", e.full_path()))
-                .collect::<Vec<_>>()
-                .join("\r\n")
+            sel.into_iter().map(|e| e.full_path()).collect()
         };
-        file_ops::set_clipboard_text(self.hwnd, &text);
+        let text = paths.iter().map(|p| format!("\"{}\"", p)).collect::<Vec<_>>().join("\r\n");
+        let ok = file_ops::set_clipboard_text(self.hwnd, &text);
+        self.notify_copied(idx, ok, "パスをコピーしました", &paths);
+    }
+
+    /// パスをコピーした結果を、そのペインの一覧の上に短時間だけ通知する。
+    fn notify_copied(&self, idx: usize, ok: bool, title: &str, shown: &[String]) {
+        let list = self.groups[idx].pane.list;
+        if !ok {
+            toast::show(self.hwnd, list, self.content_font, ToastKind::Error, "コピーできませんでした", "クリップボードを開けませんでした");
+            return;
+        }
+        let title = if shown.len() > 1 { format!("{}（{} 件）", title, shown.len()) } else { title.to_string() };
+        let detail = match shown {
+            [] => String::new(),
+            [one] => one.clone(),
+            [first, rest @ ..] => format!("{} ほか {} 件", first, rest.len()),
+        };
+        toast::show(self.hwnd, list, self.content_font, ToastKind::Info, &title, &detail);
     }
 
     /// 選択項目（なければ現在のフォルダー）のパスを WSL 形式でコピーする（例: /home/me/tools、/mnt/c/work）。
@@ -246,16 +261,21 @@ impl AppWindow {
             sel.into_iter().map(|e| e.full_path()).collect()
         };
         let mut lines = Vec::with_capacity(paths.len());
+        let mut wsl_paths = Vec::with_capacity(paths.len());
         for p in &paths {
             match external_apps::to_wsl_path(p) {
-                Some(w) => lines.push(quote_for_shell(&w)),
+                Some(w) => {
+                    lines.push(quote_for_shell(&w));
+                    wsl_paths.push(w);
+                }
                 None => {
                     msg_box(self.hwnd, &format!("WSL 形式に変換できません:\n{}", p), "MyFiler", MB_OK | MB_ICONWARNING);
                     return;
                 }
             }
         }
-        file_ops::set_clipboard_text(self.hwnd, &lines.join("\n"));
+        let ok = file_ops::set_clipboard_text(self.hwnd, &lines.join("\n"));
+        self.notify_copied(idx, ok, "WSL 形式のパスをコピーしました", &wsl_paths);
     }
 
     pub(super) fn show_selected_properties(&self, idx: usize) {

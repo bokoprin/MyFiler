@@ -55,6 +55,7 @@ use crate::ui_helpers::{
     register_drop_target, revoke_drop_target, scale_dpi, set_window_text, start_file_drag,
     window_dpi, DropHandler, WM_APP_DEFERRED_INIT, WM_APP_WORK_DONE,
 };
+use crate::toast::{self, ToastKind};
 use crate::undo_history;
 use crate::winutil::{
     combine_path, ends_with_ignore_ascii_case, file_name, log_error, parent_dir, path_equals,

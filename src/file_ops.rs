@@ -450,13 +450,15 @@ pub fn get_clipboard_files(owner: HWND) -> Option<(Vec<String>, bool)> {
     }
 }
 
-pub fn set_clipboard_text(owner: HWND, text: &str) {
+/// クリップボードに文字列を入れる。入れられたら true。
+pub fn set_clipboard_text(owner: HWND, text: &str) -> bool {
     let w = to_wide(text);
     let bytes = w.len() * 2;
     unsafe {
         if !open_clipboard_retry(owner) {
-            return;
+            return false;
         }
+        let mut ok = false;
         let _ = EmptyClipboard();
         if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
             let ptr = GlobalLock(hmem) as *mut u16;
@@ -466,11 +468,14 @@ pub fn set_clipboard_text(owner: HWND, text: &str) {
                 // CF_UNICODETEXT = 13
                 if SetClipboardData(13, HANDLE(hmem.0)).is_err() {
                     let _ = GlobalFree(hmem);
+                } else {
+                    ok = true;
                 }
             } else {
                 let _ = GlobalFree(hmem);
             }
         }
         let _ = CloseClipboard();
+        ok
     }
 }
