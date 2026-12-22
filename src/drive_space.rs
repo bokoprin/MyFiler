@@ -1,3 +1,4 @@
+use crate::external_apps::try_parse_wsl_path;
 use crate::format::format_size;
 use crate::winutil::{path_root, tick_ms, to_wide};
 use std::collections::HashMap;
@@ -34,7 +35,7 @@ static CACHE: OnceLock<Mutex<HashMap<String, SpaceEntry>>> = OnceLock::new();
 
 pub fn get_cached_or_read(path: &str) -> Option<Space> {
     let root = path_root(path)?;
-    let wsl = wsl_path(path);
+    let wsl = try_parse_wsl_path(path);
     let key = cache_key(path, &root);
     let now = tick_ms();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -46,7 +47,7 @@ pub fn get_cached_or_read(path: &str) -> Option<Space> {
         }
     }
     let val = match wsl {
-        Some((distro, linux_path)) => read_wsl(distro, &linux_path),
+        Some((distro, linux_path)) => read_wsl(&distro, &linux_path),
         None => read_space(&root),
     };
     if let Ok(mut g) = cache.lock() {
@@ -72,27 +73,11 @@ pub fn invalidate(path: &str) {
 }
 
 fn cache_key(path: &str, root: &str) -> String {
-    if wsl_path(path).is_some() {
+    if try_parse_wsl_path(path).is_some() {
         path.to_owned()
     } else {
         root.to_lowercase()
     }
-}
-
-fn wsl_path(path: &str) -> Option<(&str, String)> {
-    let mut parts = path.strip_prefix(r"\\")?.splitn(3, '\\');
-    let host = parts.next()?;
-    if !host.eq_ignore_ascii_case("wsl.localhost") && !host.eq_ignore_ascii_case("wsl$") {
-        return None;
-    }
-    let distro = parts.next()?;
-    if distro.is_empty() {
-        return None;
-    }
-    Some((
-        distro,
-        format!("/{}", parts.next().unwrap_or("").replace('\\', "/")),
-    ))
 }
 
 fn parse_df(output: &str) -> Option<Space> {
@@ -178,12 +163,8 @@ mod tests {
     use super::*;
     #[test]
     fn wsl_mount_and_reserved_space() {
-        assert_eq!(
-            wsl_path(r"\\wsl.localhost\Ubuntu\mnt\c\a b"),
-            Some(("Ubuntu", "/mnt/c/a b".into()))
-        );
-        assert_eq!(wsl_path(r"\\WSL$\Ubuntu"), Some(("Ubuntu", "/".into())));
-        assert!(wsl_path(r"\\nas\share").is_none());
+        assert_eq!(cache_key(r"\\wsl.localhost\Ubuntu\mnt\c\a", r"\\wsl.localhost\Ubuntu"), r"\\wsl.localhost\Ubuntu\mnt\c\a");
+        assert_eq!(cache_key(r"\\NAS\share\a", r"\\NAS\share"), r"\\nas\share");
         assert_eq!(
             parse_df("size used avail\n1000 100 850\n"),
             Some(Space {

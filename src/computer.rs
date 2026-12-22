@@ -1,4 +1,4 @@
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use windows::core::PCWSTR;
 use windows::Win32::Storage::FileSystem::{
     GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
@@ -93,55 +93,34 @@ fn volume_label(wroot: &[u16]) -> String {
 
 struct PrefetchedDrives {
     stamp: u64,
-    handle: Option<std::thread::JoinHandle<Vec<DriveSnapshot>>>,
-    ready: Option<Vec<DriveSnapshot>>,
+    handle: std::thread::JoinHandle<Vec<DriveSnapshot>>,
 }
 
-static PREFETCHED_DRIVES: OnceLock<Mutex<Option<PrefetchedDrives>>> = OnceLock::new();
+static PREFETCHED_DRIVES: Mutex<Option<PrefetchedDrives>> = Mutex::new(None);
 
 pub fn prefetch_drives() {
-    let m = PREFETCHED_DRIVES.get_or_init(|| Mutex::new(None));
     let handle = std::thread::spawn(read_drives);
-    if let Ok(mut guard) = m.lock() {
-        *guard = Some(PrefetchedDrives {
-            stamp: tick_ms(),
-            handle: Some(handle),
-            ready: None,
-        });
+    if let Ok(mut guard) = PREFETCHED_DRIVES.lock() {
+        *guard = Some(PrefetchedDrives { stamp: tick_ms(), handle });
     }
 }
 
 /// 先読みが終わっていれば結果を取り出す。まだ読み込み中なら待たずに None を返し、先読みは残す
 /// （スリープ中のディスクなどでボリューム情報の取得に数秒かかることがあるため、UI スレッドでは待たない）。
 pub fn take_prefetched_drives_if_ready() -> Option<Vec<DriveSnapshot>> {
-    let m = PREFETCHED_DRIVES.get_or_init(|| Mutex::new(None));
-    let mut guard = m.lock().ok()?;
-    let finished = match guard.as_ref() {
-        Some(item) => item.ready.is_some() || item.handle.as_ref().map(|h| h.is_finished()).unwrap_or(false),
-        None => false,
-    };
-    if !finished {
-        return None;
-    }
-    let item = guard.take()?;
-    drop(guard);
-    if tick_ms().saturating_sub(item.stamp) > 5000 {
-        return None;
-    }
-    if let Some(v) = item.ready {
-        return Some(v);
-    }
-    item.handle.and_then(|h| h.join().ok())
+    let item = PREFETCHED_DRIVES.lock().ok()?.take_if(|item| item.handle.is_finished())?;
+    finish_prefetch(item)
 }
 
+/// 先読みの結果を、終わっていなければ待って取り出す（UI スレッドの外で呼ぶこと）。
 pub fn take_prefetched_drives() -> Option<Vec<DriveSnapshot>> {
-    let m = PREFETCHED_DRIVES.get_or_init(|| Mutex::new(None));
-    let item = m.lock().ok()?.take()?;
+    let item = PREFETCHED_DRIVES.lock().ok()?.take()?;
+    finish_prefetch(item)
+}
+
+fn finish_prefetch(item: PrefetchedDrives) -> Option<Vec<DriveSnapshot>> {
     if tick_ms().saturating_sub(item.stamp) > 5000 {
         return None;
     }
-    if let Some(v) = item.ready {
-        return Some(v);
-    }
-    item.handle.and_then(|h| h.join().ok())
+    item.handle.join().ok()
 }

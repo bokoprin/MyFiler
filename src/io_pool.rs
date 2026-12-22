@@ -10,55 +10,33 @@ struct Pool {
     cv: Condvar,
 }
 
-static POOL: OnceLock<Pool> = OnceLock::new();
+static POOL: OnceLock<&'static Pool> = OnceLock::new();
 
 fn pool() -> &'static Pool {
     POOL.get_or_init(|| {
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 6);
-        let p = Pool {
-            queue: Mutex::new(VecDeque::with_capacity(64)),
-            cv: Condvar::new(),
-        };
-        // 静的参照は初期化後に取り出すため、ワーカー起動は初回 spawn 時に行う
-        let _ = workers;
-        p
-    })
-}
-
-static STARTED: OnceLock<()> = OnceLock::new();
-
-fn ensure_started() {
-    STARTED.get_or_init(|| {
-        let p = pool();
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 6);
+        let p: &'static Pool = Box::leak(Box::new(Pool { queue: Mutex::new(VecDeque::new()), cv: Condvar::new() }));
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 6);
         for i in 0..workers {
             let _ = std::thread::Builder::new()
                 .name(format!("MyFiler io-{}", i))
                 .spawn(move || loop {
-                    let job = {
-                        let mut g = p.queue.lock().unwrap();
-                        while g.is_empty() {
-                            g = p.cv.wait(g).unwrap();
+                    let mut g = p.queue.lock().unwrap();
+                    let job = loop {
+                        match g.pop_front() {
+                            Some(job) => break job,
+                            None => g = p.cv.wait(g).unwrap(),
                         }
-                        g.pop_front()
                     };
-                    if let Some(job) = job {
-                        job();
-                    }
+                    drop(g);
+                    job();
                 });
         }
-    });
+        p
+    })
 }
 
 /// バックグラウンド I/O プールへタスクを投入する（スレッド生成オーバーヘッドゼロ）。
 pub fn spawn<F: FnOnce() + Send + 'static>(job: F) {
-    ensure_started();
     let p = pool();
     if let Ok(mut g) = p.queue.lock() {
         g.push_back(Box::new(job));

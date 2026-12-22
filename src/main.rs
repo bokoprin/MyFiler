@@ -13,6 +13,7 @@ mod everything_ipc;
 mod external_apps;
 mod file_ops;
 mod file_pane;
+mod find;
 mod folder_tree;
 mod format;
 mod libarchive;

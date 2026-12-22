@@ -15,9 +15,9 @@ WM_COMMAND, NEW_TAB, CLOSE_TAB, UP, REFRESH = 273, 4003, 4004, 2003, 2004
 LVM = 4096
 
 
-def wait_for(label, check):
+def wait_for(label, check, timeout=8):
     start = time.monotonic()
-    while time.monotonic() - start < 8:
+    while time.monotonic() - start < timeout:
         value = check()
         if value:
             print(label, round((time.monotonic() - start) * 1000), "ms")
@@ -109,6 +109,69 @@ def check_window(desktop, root):
     wait_for("continuous writes", lambda: count() == 177)
     assert len(seen) > 2 and selection() == original, (seen, original, selection())
     print("selection, focus, scroll", selection())
+    check_edits(main, listing, root, count)
+    check_hidden_in_tree(main)
+
+
+def check_edits(main, listing, root, count):
+    """名前の変更とアドレス欄。編集中に一覧の行がずれても、選んだファイルの名前が変わること。"""
+    def key(hwnd, vk):
+        gui.PostMessage(hwnd, 256, vk, 0)
+
+    def rename_edit():
+        return gui.SendMessage(listing, LVM + 24, 0, 0)
+
+    gui.SendMessage(listing, 7, 0, 0)
+    point = (48 << 16) + 80
+    gui.PostMessage(listing, 513, 1, point)
+    gui.PostMessage(listing, 514, 0, point)
+    wait_for("single selection", lambda: gui.SendMessage(listing, LVM + 50, 0, 0) == 1)
+    before = {p.name for p in root.iterdir()}
+    row = gui.SendMessage(listing, LVM + 12, -1, 2)
+    key(listing, 113)  # F2
+    edit = wait_for("rename edit", rename_edit)
+    target = gui.GetWindowText(edit) or None
+    (root / "aaa-new-first.txt").touch()
+    time.sleep(0.6)
+    assert rename_edit() == edit, "編集が中断された"
+    gui.SendMessage(edit, 12, 0, "renamed.txt")
+    key(edit, 13)
+    # シェルのファイル操作は、高負荷時に 8 秒近くかかることがある
+    wait_for("rename", lambda: (root / "renamed.txt").exists(), timeout=30)
+    after = {p.name for p in root.iterdir()}
+    gone = before - after
+    assert len(gone) == 1 and after - before == {"renamed.txt", "aaa-new-first.txt"}, (row, target, gone)
+    wait_for("reload after rename", lambda: count() == len(after))
+    print("renamed", gone)
+
+    address, crumb = gui.GetDlgItem(main, 2005), None
+    key(listing, 115)  # F4
+    wait_for("address edit", lambda: gui.IsWindowVisible(address))
+    gui.SendMessage(address, 12, 0, str(root.parent))
+    key(address, 13)
+    wait_for("address enter", lambda: count() == 2 and not gui.IsWindowVisible(address))
+
+
+def check_hidden_in_tree(main):
+    tree = gui.GetDlgItem(main, 1001)
+    if not gui.IsWindowVisible(tree):
+        return
+
+    def settled():
+        value = gui.SendMessage(tree, 0x1105, 0, 0)
+        while True:
+            time.sleep(0.4)
+            current = gui.SendMessage(tree, 0x1105, 0, 0)
+            if current == value:
+                return value
+            value = current
+
+    counts = [settled()]
+    for _ in range(2):
+        gui.SendMessage(main, WM_COMMAND, 4104, 0)
+        counts.append(settled())
+    assert counts[0] != counts[1], counts
+    print("tree items (toggle hidden)", counts)
 
 
 def main():

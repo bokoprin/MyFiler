@@ -1,5 +1,6 @@
 //! 今のフォルダー以下をマルチスレッド並列走査（スレッドローカルスタック＋ワークシェアリング）で高速に探す。
 //! 非正規表現 grep は UTF-8 / Shift_JIS ともにデコード不要のゼロコピー生バイト検索を実行する。
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
@@ -8,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use regex::{Regex, RegexBuilder};
 use windows::core::PCWSTR;
+use crate::dir_reader::CompiledFilter;
 use crate::entry::{FileEntry, FILE_ATTRIBUTE_HIDDEN, NO_FOLDER_SIZE};
 use crate::winutil::{
     combine_path_into, contains_ascii_ci, contains_bytes, filetime_to_u64, from_wide_slice,
@@ -38,13 +40,14 @@ pub struct SearchInfo {
     pub complete: bool,
     pub truncated: bool,
     pub scanned_dirs: u64,
-    pub error: Option<String>,
+    /// 途中で結果を受け取れなくなり、一部だけを表示している
+    pub incomplete: bool,
     pub everything: bool,
 }
 
 impl SearchInfo {
     pub fn new(root: String, query: String, opts: SearchOptions) -> Self {
-        Self { root, query, opts, complete: false, truncated: false, scanned_dirs: 0, error: None, everything: false }
+        Self { root, query, opts, complete: false, truncated: false, scanned_dirs: 0, incomplete: false, everything: false }
     }
 
     pub fn tab_title(&self) -> String {
@@ -55,9 +58,7 @@ impl SearchInfo {
 
     pub fn status_text(&self, count: usize) -> String {
         let what = if self.opts.grep { "中身に" } else { "名前に" };
-        let mut s = if let Some(e) = &self.error {
-            format!("検索できません: {}", e)
-        } else if self.complete {
+        let mut s = if self.complete {
             let via = if self.everything { "（Everything で検索）" } else { "" };
             format!("「{}」を{}含む {} 件{}", self.query, what, crate::format::with_commas(count as u64), via)
         } else if self.scanned_dirs == 0 {
@@ -68,13 +69,16 @@ impl SearchInfo {
         if self.truncated {
             s.push_str(&format!("（{} 件で打ち切り）", crate::format::with_commas(MAX_RESULTS as u64)));
         }
+        if self.incomplete {
+            s.push_str("（途中で取得できなくなったため一部のみ）");
+        }
         s
     }
 }
 
 pub enum Matcher {
     /// スペース区切りの AND。* ? を含む語はワイルドカード。
-    Terms { terms: Vec<String>, case_sensitive: bool },
+    Terms(CompiledFilter),
     /// 非正規表現 grep の高速リテラル検索（正規表現エンジン不使用）。
     Literal {
         utf8_bytes: Vec<u8>,
@@ -96,7 +100,7 @@ impl Matcher {
                 .case_insensitive(!opts.case_sensitive)
                 .size_limit(8 * 1024 * 1024)
                 .build()
-                .map_err(|e| format!("正規表現が正しくありません: {}", first_line(&e.to_string())))?;
+                .map_err(|e| format!("正規表現が正しくありません: {}", last_line(&e.to_string())))?;
             return Ok(Matcher::Regex(re));
         }
         if opts.grep {
@@ -110,7 +114,7 @@ impl Matcher {
                     .case_insensitive(true)
                     .size_limit(8 * 1024 * 1024)
                     .build()
-                    .map_err(|e| format!("検索条件の構築に失敗しました: {}", first_line(&e.to_string())))?;
+                    .map_err(|e| format!("検索条件の構築に失敗しました: {}", last_line(&e.to_string())))?;
                 Some(re)
             } else {
                 None
@@ -122,11 +126,7 @@ impl Matcher {
                 fallback_re,
             });
         }
-        let terms = q
-            .split_whitespace()
-            .map(|t| if opts.case_sensitive { t.to_string() } else { t.to_lowercase() })
-            .collect();
-        Ok(Matcher::Terms { terms, case_sensitive: opts.case_sensitive })
+        Ok(Matcher::Terms(CompiledFilter::with_case(q, opts.case_sensitive)))
     }
 
     #[inline]
@@ -148,47 +148,14 @@ impl Matcher {
                     fallback_re.as_ref().is_some_and(|re| re.is_match(text))
                 }
             }
-            Matcher::Terms { terms, case_sensitive } => {
-                if *case_sensitive {
-                    terms.iter().all(|term| {
-                        if term.contains('*') || term.contains('?') {
-                            crate::dir_reader::wildcard_match(term, text)
-                        } else {
-                            text.contains(term.as_str())
-                        }
-                    })
-                } else {
-                    let owned = if text.is_ascii() {
-                        text.to_ascii_lowercase()
-                    } else {
-                        text.to_lowercase()
-                    };
-                    terms.iter().all(|term| {
-                        if term.contains('*') || term.contains('?') {
-                            crate::dir_reader::wildcard_match(term, &owned)
-                        } else {
-                            owned.contains(term.as_str())
-                        }
-                    })
-                }
-            }
+            Matcher::Terms(filter) => filter.matches(text),
         }
     }
 
-    /// UTF-8 はそのまま借用し、Shift_JIS は文字に変換して検索する。
-    #[inline]
-    fn match_raw_bytes(&self, body: &[u8]) -> bool {
-        match std::str::from_utf8(body) {
-            Ok(s) => self.is_match(s),
-            Err(_) => {
-                let cow = encoding_rs::SHIFT_JIS.decode(body).0;
-                self.is_match(&cow)
-            }
-        }
-    }
 }
 
-fn first_line(s: &str) -> String {
+/// 正規表現のエラー文から、理由が書かれている最後の行を取り出す。
+fn last_line(s: &str) -> String {
     s.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or(s).trim().to_string()
 }
 
@@ -235,22 +202,29 @@ fn grep_file(path: &str, size: u64, matcher: &Matcher, buf: &mut Vec<u8>) -> boo
     match_bytes(buf, matcher)
 }
 
-#[inline]
 fn match_bytes(bytes: &[u8], matcher: &Matcher) -> bool {
-    if bytes.len() >= 2 && (bytes[..2] == [0xFF, 0xFE] || bytes[..2] == [0xFE, 0xFF]) {
-        let le = bytes[0] == 0xFF;
-        let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
-            .collect();
-        let s = String::from_utf16_lossy(&units);
-        return matcher.is_match(&s);
+    decode_text(bytes).is_some_and(|text| matcher.is_match(&text))
+}
+
+/// 文字コードを判定して文字列にする（UTF-8 はコピーせず借用）。バイナリなら None。
+fn decode_text(bytes: &[u8]) -> Option<Cow<'_, str>> {
+    let utf16: Option<(&[u8], fn([u8; 2]) -> u16)> = match bytes {
+        [0xFF, 0xFE, body @ ..] => Some((body, u16::from_le_bytes)),
+        [0xFE, 0xFF, body @ ..] => Some((body, u16::from_be_bytes)),
+        _ => None,
+    };
+    if let Some((body, to_unit)) = utf16 {
+        let units = body.chunks_exact(2).map(|c| to_unit([c[0], c[1]]));
+        return Some(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect::<String>().into());
     }
     let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     if body[..body.len().min(8192)].contains(&0) {
-        return false;
+        return None;
     }
-    matcher.match_raw_bytes(body)
+    Some(match std::str::from_utf8(body) {
+        Ok(s) => s.into(),
+        Err(_) => encoding_rs::SHIFT_JIS.decode_without_bom_handling(body).0,
+    })
 }
 
 fn gunzip(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -264,28 +238,9 @@ fn gunzip(bytes: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-#[cfg(test)]
-pub fn decode_text(bytes: &[u8]) -> Option<String> {
-    if bytes.len() >= 2 && (bytes[..2] == [0xFF, 0xFE] || bytes[..2] == [0xFE, 0xFF]) {
-        let le = bytes[0] == 0xFF;
-        let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
-            .collect();
-        return Some(String::from_utf16_lossy(&units));
-    }
-    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    if body[..body.len().min(8192)].contains(&0) {
-        return None;
-    }
-    match std::str::from_utf8(body) {
-        Ok(s) => Some(s.to_string()),
-        Err(_) => Some(encoding_rs::SHIFT_JIS.decode(body).0.into_owned()),
-    }
-}
-
 pub struct Outcome {
     pub truncated: bool,
+    pub incomplete: bool,
     pub scanned_dirs: u64,
     pub everything: bool,
 }
@@ -300,12 +255,17 @@ pub fn run_best(
     mut on_batch: impl FnMut(Vec<FileEntry>, u64) + Send,
 ) -> Outcome {
     if !opts.grep {
-        if let Some(truncated) = run_everything(root, matcher, query, opts, show_hidden, cancel, &mut on_batch) {
-            return Outcome { truncated, scanned_dirs: 0, everything: true };
+        if let Some(end) = run_everything(root, matcher, query, opts, show_hidden, cancel, &mut on_batch) {
+            return Outcome {
+                truncated: matches!(end, EverythingEnd::Truncated),
+                incomplete: matches!(end, EverythingEnd::Interrupted),
+                scanned_dirs: 0,
+                everything: true,
+            };
         }
     }
     let (truncated, scanned_dirs) = run(root, matcher, opts, show_hidden, cancel, on_batch);
-    Outcome { truncated, scanned_dirs, everything: false }
+    Outcome { truncated, incomplete: false, scanned_dirs, everything: false }
 }
 
 fn everything_query(root: &str, query: &str, opts: SearchOptions) -> Option<String> {
@@ -388,6 +348,14 @@ fn under_hidden(root_lower: &str, dir: &str, cache: &mut HashMap<String, bool>) 
     v
 }
 
+enum EverythingEnd {
+    Complete,
+    /// 件数の上限で打ち切った
+    Truncated,
+    /// 途中のページを受け取れなかった
+    Interrupted,
+}
+
 fn run_everything(
     root: &str,
     matcher: &Matcher,
@@ -396,7 +364,7 @@ fn run_everything(
     show_hidden: bool,
     cancel: &AtomicBool,
     on_batch: &mut impl FnMut(Vec<FileEntry>, u64),
-) -> Option<bool> {
+) -> Option<EverythingEnd> {
     const PAGE: u32 = 5000;
     let b = root.as_bytes();
     if !(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' || root.starts_with("\\\\")) {
@@ -461,17 +429,18 @@ fn run_everything(
             total += 1;
             if total >= MAX_RESULTS {
                 on_batch(batch, 0);
-                return Some(true);
+                return Some(EverythingEnd::Truncated);
             }
         }
         on_batch(batch, 0);
         offset += got;
         if got == 0 || offset >= page_total || cancel.load(Ordering::Relaxed) {
-            return Some(false);
+            return Some(EverythingEnd::Complete);
         }
-        match client.query(&search, offset, PAGE, cancel) {
+        // 一時的に応答しないことがあるので 1 回だけやり直す
+        match client.query(&search, offset, PAGE, cancel).or_else(|| client.query(&search, offset, PAGE, cancel)) {
             Some(p) => page = p,
-            None => return Some(false),
+            None => return Some(EverythingEnd::Interrupted),
         }
     }
 }

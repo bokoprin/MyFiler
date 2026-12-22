@@ -7,7 +7,7 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_ALL, CLSCTX_INPROC_SERVER, STGM_READ,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
@@ -21,7 +21,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK, SW_SHOWNORMAL};
 use crate::undo_history;
-use crate::winutil::{combine_path, file_name, from_pwstr, from_wide_slice, log_error, parent_dir, path_equals, to_wide};
+use crate::winutil::{combine_path, expand_env_vars, file_name, from_pwstr, from_wide_slice, log_error, parent_dir, path_equals, to_wide};
 
 pub const FO_MOVE: u32 = 1;
 pub const FO_COPY: u32 = 2;
@@ -88,7 +88,8 @@ pub fn resolve_shortcut(lnk_path: &str) -> Option<String> {
         pf.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
         let mut buf = [0u16; 1024];
         link.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).ok()?;
-        let target = from_wide_slice(&buf);
+        // SLGP_RAWPATH は %USERPROFILE% などをそのまま返すので展開する
+        let target = expand_env_vars(&from_wide_slice(&buf));
         if target.is_empty() { None } else { Some(target) }
     }
 }
@@ -102,7 +103,7 @@ pub struct PlannedOp {
     pub flags: u32,
 }
 
-/// 実行結果（UI スレッドで `finish` に渡して元に戻す履歴とエラー表示を行う）。
+/// 実行結果（`record` で元に戻す履歴に残し、`show_error` で失敗を知らせる）。
 pub struct OpOutcome {
     pub func: u32,
     pub flags: u32,
@@ -157,7 +158,9 @@ pub fn rename_item(owner: HWND, path: &str, new_name: &str) -> bool {
 
 fn run_sync(owner: HWND, op: &PlannedOp) -> bool {
     let out = execute(owner, op);
-    finish(owner, &out)
+    record(&out);
+    show_error(owner, &out);
+    out.ok
 }
 
 /// 実際のファイル操作を行う（どのスレッドからでも可。COM 初期化済みであること）。
@@ -178,8 +181,8 @@ pub fn execute(owner: HWND, op: &PlannedOp) -> OpOutcome {
     OpOutcome { func, flags, ok, completed, err, collision }
 }
 
-/// 元に戻す履歴の記録とエラー表示（UI スレッドで呼ぶ）。
-pub fn finish(owner: HWND, out: &OpOutcome) -> bool {
+/// 元に戻す履歴に記録する。変更後の項目を最大 1 万件調べるので、UI スレッドの外で呼ぶとよい。
+pub fn record(out: &OpOutcome) {
     if out.func == FO_DELETE && (out.flags & FOF_ALLOWUNDO.0 as u32) == 0 && !out.completed.is_empty() {
         undo_history::barrier("完全削除");
     } else {
@@ -187,9 +190,14 @@ pub fn finish(owner: HWND, out: &OpOutcome) -> bool {
     }
     if let Some(msg) = &out.err {
         log_error(&format!("FileOps: {}", msg));
+    }
+}
+
+/// 失敗していればメッセージを出す（APP を借用していない状態で呼ぶ）。
+pub fn show_error(owner: HWND, out: &OpOutcome) {
+    if let Some(msg) = &out.err {
         msg_box(owner, &format!("ファイル操作に失敗しました。\n{}", msg), "MyFiler", MB_OK | MB_ICONWARNING);
     }
-    out.ok
 }
 
 fn item_display_name(item: Option<&IShellItem>, sigdn: windows::Win32::UI::Shell::SIGDN) -> Option<String> {
@@ -385,9 +393,27 @@ pub fn set_clipboard_files(owner: HWND, paths: &[String], cut: bool) {
     }
 }
 
+/// クリップボードの内容が変わるたびに変わる番号。
+pub fn clipboard_sequence() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// クリップボードの内容が seq の時点から変わっていなければ空にする。
+pub fn clear_clipboard_if_unchanged(owner: HWND, seq: u32) {
+    if clipboard_sequence() != seq || !open_clipboard_retry(owner) {
+        return;
+    }
+    unsafe {
+        if clipboard_sequence() == seq {
+            let _ = EmptyClipboard();
+        }
+        let _ = CloseClipboard();
+    }
+}
+
 /// クリップボードを開く。切り取り表示の更新スレッドなどがほんの少しのあいだ開いていることがあるので、
 /// 失敗したら短く待って何度かやり直す。
-pub fn open_clipboard_retry(owner: HWND) -> bool {
+fn open_clipboard_retry(owner: HWND) -> bool {
     for i in 0..10 {
         if unsafe { OpenClipboard(owner) }.is_ok() {
             return true;

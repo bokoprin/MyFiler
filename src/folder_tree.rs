@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -10,7 +10,7 @@ use crate::computer::{self, DriveSnapshot, COMPUTER_NAME, COMPUTER_PATH, DRIVE_F
 use crate::drive_space;
 use crate::icon_cache;
 use crate::ui_helpers::{enable_explorer_theme, post_ui_callback, set_font};
-use crate::winutil::{cmp_logical, combine_path, desktop_dir, documents_dir, file_name, path_equals, path_root, to_wide, user_profile_dir};
+use crate::winutil::{combine_path, desktop_dir, documents_dir, file_name, path_equals, path_root, to_wide, user_profile_dir};
 
 pub const ID_TREE: isize = 1001;
 
@@ -43,7 +43,7 @@ pub struct FolderTree {
     pc_root: isize,
     nodes: HashMap<isize, NodeData>,
     tooltips: HashMap<isize, String>,
-    loading: HashMap<isize, bool>,
+    loading: HashSet<isize>,
     pub hover_item: isize,
     pub hover_since: u64,
 }
@@ -80,7 +80,7 @@ impl FolderTree {
             pc_root: 0,
             nodes: HashMap::new(),
             tooltips: HashMap::new(),
-            loading: HashMap::new(),
+            loading: HashSet::new(),
             hover_item: 0,
             hover_since: 0,
         }
@@ -99,6 +99,10 @@ impl FolderTree {
     }
 
     fn insert_node(&mut self, parent: isize, text: &str, image: i32, data: NodeData, add_dummy: bool) -> isize {
+        self.insert_node_after(parent, TVI_LAST, text, image, data, add_dummy)
+    }
+
+    fn insert_node_after(&mut self, parent: isize, after: HTREEITEM, text: &str, image: i32, data: NodeData, add_dummy: bool) -> isize {
         let mut wtext = to_wide(text);
         let item = TVITEMEXW {
             mask: TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE,
@@ -109,7 +113,7 @@ impl FolderTree {
         };
         let ins = TVINSERTSTRUCTW {
             hParent: HTREEITEM(parent),
-            hInsertAfter: TVI_LAST,
+            hInsertAfter: after,
             Anonymous: TVINSERTSTRUCTW_0 { itemex: item },
         };
         let h = unsafe { SendMessageW(self.hwnd, TVM_INSERTITEMW, WPARAM(0), LPARAM(&ins as *const _ as isize)).0 };
@@ -382,14 +386,14 @@ impl FolderTree {
         on_done: impl FnOnce(isize, Vec<String>) + Send + 'static,
     ) {
         let Some(data) = self.nodes.get(&hitem) else { return };
-        if data.children_loaded || self.loading.contains_key(&hitem) {
+        if data.children_loaded || self.loading.contains(&hitem) {
             return;
         }
         let Some(path) = data.path.clone() else { return };
         if computer::is_computer_path(Some(&path)) {
             return;
         }
-        self.loading.insert(hitem, true);
+        self.loading.insert(hitem);
         // ダミーノードのテキストを「読み込み中...」に変更
         unsafe {
             let child = SendMessageW(self.hwnd, TVM_GETNEXTITEM, WPARAM(TVGN_CHILD as usize), LPARAM(hitem)).0;
@@ -407,7 +411,7 @@ impl FolderTree {
         let main_hwnd = self.main_hwnd.0 as isize;
         let tx2 = tx.clone();
         crate::io_pool::spawn(move || {
-            let dirs = enumerate_subdirs(&path, show_hidden);
+            let dirs = enumerate_subdirs(&path, show_hidden).unwrap_or_default();
             post_ui_callback(main_hwnd, &tx2, move || on_done(hitem, dirs));
         });
     }
@@ -424,27 +428,96 @@ impl FolderTree {
         self.clear_children(hitem);
         let folder_img = icon_cache::folder_index();
         for dir in dirs {
-            let label = file_name(&dir).to_string();
-            self.insert_node(
-                hitem,
-                &label,
-                folder_img,
-                NodeData {
-                    path: Some(dir),
-                    is_fav_root: false,
-                    is_pc_root: false,
-                    is_fav_item: false,
-                    is_dummy: false,
-                    children_loaded: false,
-                    drive_type: None,
-                },
-                true,
-            );
+            self.insert_folder(hitem, TVI_LAST, dir, folder_img);
         }
         unsafe {
             SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(1), LPARAM(0));
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, None, true);
         }
+    }
+
+    fn insert_folder(&mut self, parent: isize, after: HTREEITEM, dir: String, image: i32) -> isize {
+        let label = file_name(&dir).to_string();
+        let data = NodeData {
+            path: Some(dir),
+            is_fav_root: false,
+            is_pc_root: false,
+            is_fav_item: false,
+            is_dummy: false,
+            children_loaded: false,
+            drive_type: None,
+        };
+        self.insert_node_after(parent, after, &label, image, data, true)
+    }
+
+    /// 読み込み済みのフォルダーを列挙し直し、増減した分だけを反映する（展開状態は保つ）。
+    pub fn refresh_loaded(
+        &self,
+        show_hidden: bool,
+        tx: &mpsc::Sender<Box<dyn FnOnce() + Send>>,
+        on_done: impl FnOnce(Vec<(isize, String, Vec<String>)>) + Send + 'static,
+    ) {
+        let loaded: Vec<(isize, String)> = self
+            .nodes
+            .iter()
+            .filter(|(_, d)| d.children_loaded && !d.is_dummy)
+            .filter_map(|(&h, d)| Some((h, d.path.clone().filter(|p| !computer::is_computer_path(Some(p)))?)))
+            .collect();
+        let main_hwnd = self.main_hwnd.0 as isize;
+        let tx2 = tx.clone();
+        crate::io_pool::spawn(move || {
+            // 読めなかったフォルダーは今の表示のままにする
+            let found = loaded
+                .into_iter()
+                .filter_map(|(h, path)| enumerate_subdirs(&path, show_hidden).map(|dirs| (h, path, dirs)))
+                .collect();
+            post_ui_callback(main_hwnd, &tx2, move || on_done(found));
+        });
+    }
+
+    pub fn apply_refreshed(&mut self, found: Vec<(isize, String, Vec<String>)>) {
+        unsafe { SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(0), LPARAM(0)); }
+        let folder_img = icon_cache::folder_index();
+        for (parent, path, dirs) in found {
+            // 親の更新で消えたノードや、作り直されて別の場所を指すノードには反映しない
+            if self.nodes.get(&parent).and_then(|d| d.path.as_ref()) != Some(&path) {
+                continue;
+            }
+            let wanted: HashSet<&str> = dirs.iter().map(String::as_str).collect();
+            let mut existing: HashMap<String, isize> = HashMap::new();
+            for child in self.children(parent) {
+                match self.node_path(child).filter(|p| wanted.contains(p.as_str())) {
+                    Some(p) => {
+                        existing.insert(p, child);
+                    }
+                    None => {
+                        self.remove_subtree_data(child);
+                        unsafe { SendMessageW(self.hwnd, TVM_DELETEITEM, WPARAM(0), LPARAM(child)); }
+                    }
+                }
+            }
+            let mut after = TVI_FIRST;
+            for dir in dirs {
+                let h = match existing.get(&dir) {
+                    Some(&h) => h,
+                    None => self.insert_folder(parent, after, dir, folder_img),
+                };
+                after = HTREEITEM(h);
+            }
+        }
+        unsafe {
+            SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(1), LPARAM(0));
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, None, true);
+        }
+    }
+
+    fn children(&self, parent: isize) -> Vec<isize> {
+        let next = |kind: u32, item: isize| unsafe {
+            SendMessageW(self.hwnd, TVM_GETNEXTITEM, WPARAM(kind as usize), LPARAM(item)).0
+        };
+        std::iter::successors(Some(next(TVGN_CHILD, parent)), |&h| Some(next(TVGN_NEXT, h)))
+            .take_while(|&h| h != 0)
+            .collect()
     }
 
     pub fn node_path(&self, hitem: isize) -> Option<String> {
@@ -581,16 +654,7 @@ impl FolderTree {
     }
 }
 
-fn enumerate_subdirs(path: &str, show_hidden: bool) -> Vec<String> {
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let Ok(entries) = crate::dir_reader::read_directory(path, show_hidden, &cancel) else {
-        return Vec::new();
-    };
-    let mut dirs: Vec<String> = entries
-        .into_iter()
-        .filter(|e| e.is_dir && e.location_path.is_none())
-        .map(|e| e.full_path())
-        .collect();
-    dirs.sort_by(|a, b| cmp_logical(file_name(a), file_name(b)));
-    dirs
+fn enumerate_subdirs(path: &str, show_hidden: bool) -> Option<Vec<String>> {
+    let dirs = crate::dir_reader::read_subfolders(path, show_hidden).ok()?;
+    Some(dirs.iter().map(|e| e.full_path()).collect())
 }

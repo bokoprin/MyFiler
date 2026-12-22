@@ -1,6 +1,43 @@
 use super::*;
 
-// ---------- DropHandler 実装 ----------
+// ---------- ドロップ先 ----------
+
+impl AppWindow {
+    /// 一覧のその位置に落としたときの宛先（フォルダーの上ならその中、それ以外は表示中のフォルダー）。
+    fn list_drop_target(&self, pane_idx: usize, pt: POINT) -> Option<String> {
+        let pane = &self.groups[pane_idx].pane;
+        if let Some(vi) = pane.hit_test_screen(pt) {
+            let e = &pane.all_entries[pane.view[vi]];
+            if e.is_dir && e.location_path.is_none() && !pane.in_zip() {
+                return Some(e.full_path());
+            }
+        }
+        pane.writable_folder().map(str::to_string)
+    }
+
+    fn tree_drop_target(&self, item: isize) -> Option<String> {
+        self.tree.node_path(item).filter(|p| !computer::is_computer_path(Some(p)))
+    }
+
+    fn tab_drop_target(&self, group_idx: usize, pt: POINT) -> Option<String> {
+        let group = &self.groups[group_idx];
+        let path = &group.tabs[group.hit_test_screen(pt)?].path;
+        let unusable = path.is_empty() || computer::is_computer_path(Some(path)) || zip_support::try_split(path).is_some();
+        (!unusable).then(|| path.clone())
+    }
+
+    /// ドロップ元の OLE 処理が終わってから、コピー・移動を始める。
+    fn accept_drop(&self, dest: Option<String>, effect: u32, files: Vec<String>) {
+        let Some(dest) = dest else { return };
+        post_ui_callback(self.hwnd.0 as isize, &self.tx, move || {
+            with_app(|a| a.start_transfer(&files, &dest, effect == DROPEFFECT_MOVE));
+        });
+    }
+}
+
+fn drop_effect(target: Option<String>, key_state: u32, allowed: u32, files: &[String]) -> u32 {
+    target.map_or(0, |t| drop_rules::decide(key_state, allowed, files, &t))
+}
 
 pub(super) struct ListDropHandler {
     pub(super) pane_idx: usize,
@@ -8,48 +45,13 @@ pub(super) struct ListDropHandler {
 
 impl DropHandler for ListDropHandler {
     fn on_drag_over(&self, pt: POINT, key_state: u32, allowed: u32, files: &[String]) -> u32 {
-        with_app(|a| {
-            let pane = &a.groups[self.pane_idx].pane;
-            let target = if let Some(vi) = pane.hit_test_screen(pt) {
-                let e = &pane.all_entries[pane.view[vi]];
-                if e.is_dir && e.location_path.is_none() && !pane.in_zip() {
-                    Some(e.full_path())
-                } else {
-                    pane.writable_folder().map(|s| s.to_string())
-                }
-            } else {
-                pane.writable_folder().map(|s| s.to_string())
-            };
-            target.map(|t| drop_rules::decide(key_state, allowed, files, &t)).unwrap_or(0)
-        })
-        .unwrap_or(0)
+        with_app(|a| drop_effect(a.list_drop_target(self.pane_idx, pt), key_state, allowed, files)).unwrap_or(0)
     }
 
     fn on_drag_leave(&self) {}
 
     fn on_drop(&self, pt: POINT, effect: u32, files: Vec<String>) {
-        with_app(|a| {
-            let pane = &a.groups[self.pane_idx].pane;
-            let target = if let Some(vi) = pane.hit_test_screen(pt) {
-                let e = &pane.all_entries[pane.view[vi]];
-                if e.is_dir && e.location_path.is_none() && !pane.in_zip() {
-                    Some(e.full_path())
-                } else {
-                    pane.writable_folder().map(|s| s.to_string())
-                }
-            } else {
-                pane.writable_folder().map(|s| s.to_string())
-            };
-            if let Some(dest) = target {
-                let main_hwnd = a.hwnd.0 as isize;
-                let tx = a.tx.clone();
-                post_ui_callback(main_hwnd, &tx, move || {
-                    with_app(|app| {
-                        let op = if effect == DROPEFFECT_MOVE { file_ops::plan_move(&files, &dest) } else { file_ops::plan_copy(&files, &dest) };                        app.start_file_op(op, |a2, ok| if ok { a2.reload_visible_panes(); });
-                    });
-                });
-            }
-        });
+        with_app(|a| a.accept_drop(a.list_drop_target(self.pane_idx, pt), effect, files));
     }
 }
 
@@ -64,12 +66,7 @@ impl DropHandler for TreeDropHandler {
                 a.tree.hover_item = h;
                 a.tree.hover_since = tick_ms();
             }
-            if let Some(p) = a.tree.node_path(h) {
-                if !computer::is_computer_path(Some(&p)) {
-                    return drop_rules::decide(key_state, allowed, files, &p);
-                }
-            }
-            0
+            drop_effect(a.tree_drop_target(h), key_state, allowed, files)
         })
         .unwrap_or(0)
     }
@@ -86,17 +83,7 @@ impl DropHandler for TreeDropHandler {
             let h = a.tree.hit_test_screen(pt);
             a.tree.set_drop_highlight(0);
             a.tree.hover_item = 0;
-            if let Some(dest) = a.tree.node_path(h) {
-                if !computer::is_computer_path(Some(&dest)) {
-                    let main_hwnd = a.hwnd.0 as isize;
-                    let tx = a.tx.clone();
-                    post_ui_callback(main_hwnd, &tx, move || {
-                        with_app(|app| {
-                            let op = if effect == DROPEFFECT_MOVE { file_ops::plan_move(&files, &dest) } else { file_ops::plan_copy(&files, &dest) };                            app.start_file_op(op, |a2, ok| if ok { a2.reload_visible_panes(); });
-                        });
-                    });
-                }
-            }
+            a.accept_drop(a.tree_drop_target(h), effect, files);
         });
     }
 }
@@ -107,34 +94,117 @@ pub(super) struct TabDropHandler {
 
 impl DropHandler for TabDropHandler {
     fn on_drag_over(&self, pt: POINT, key_state: u32, allowed: u32, files: &[String]) -> u32 {
-        with_app(|a| {
-            let idx = a.groups[self.group_idx].hit_test_screen(pt)?;
-            let p = a.groups[self.group_idx].tabs[idx].path.clone();
-            if p.is_empty() || computer::is_computer_path(Some(&p)) || zip_support::try_split(&p).is_some() {
-                return Some(0);
-            }
-            Some(drop_rules::decide(key_state, allowed, files, &p))
-        })
-        .flatten()
-        .unwrap_or(0)
+        with_app(|a| drop_effect(a.tab_drop_target(self.group_idx, pt), key_state, allowed, files)).unwrap_or(0)
     }
 
     fn on_drag_leave(&self) {}
 
     fn on_drop(&self, pt: POINT, effect: u32, files: Vec<String>) {
-        with_app(|a| {
-            let Some(idx) = a.groups[self.group_idx].hit_test_screen(pt) else { return };
-            let dest = a.groups[self.group_idx].tabs[idx].path.clone();
-            if dest.is_empty() || computer::is_computer_path(Some(&dest)) || zip_support::try_split(&dest).is_some() {
-                return;
+        with_app(|a| a.accept_drop(a.tab_drop_target(self.group_idx, pt), effect, files));
+    }
+}
+
+// ---------- アーカイブの中からのドラッグ ----------
+
+pub(super) struct ArchiveDrag {
+    pub(super) pane_idx: usize,
+    pub(super) archive: String,
+    pub(super) inners: Vec<String>,
+}
+
+/// ドラッグ用に展開した最後の結果。展開中にボタンを離したときも、もう一度ドラッグすればすぐ始められる。
+struct DragCache {
+    archive: String,
+    stamp: Option<std::time::SystemTime>,
+    inners: Vec<String>,
+    /// 展開中・失敗なら None
+    paths: Option<Vec<String>>,
+}
+
+thread_local! {
+    static DRAG_CACHE: RefCell<Option<DragCache>> = const { RefCell::new(None) };
+}
+
+/// アーカイブの項目を別スレッドで展開してからドラッグを始める。
+/// 待つ間もメッセージを処理するので画面は固まらない（APP を借用していない状態で呼ぶ）。
+pub(super) fn drag_from_archive(drag: ArchiveDrag) {
+    let ArchiveDrag { pane_idx, archive, inners } = drag;
+    let stamp = std::fs::metadata(&archive).and_then(|m| m.modified()).ok();
+    let cached = DRAG_CACHE.with_borrow(|c| {
+        c.as_ref()
+            .filter(|c| c.archive == archive && c.stamp == stamp && c.inners == inners)
+            .and_then(|c| c.paths.clone())
+            .filter(|paths| paths.iter().all(|p| Path::new(p).exists()))
+    });
+    if let Some(paths) = cached {
+        start_file_drag(&paths);
+        return;
+    }
+
+    let Some((main_hwnd, tx)) = with_app(|a| {
+        set_window_text(a.groups[pane_idx].pane.lbl_status, "アーカイブを展開中...");
+        (a.hwnd.0 as isize, a.tx.clone())
+    }) else {
+        return;
+    };
+    DRAG_CACHE.set(Some(DragCache { archive: archive.clone(), stamp, inners: inners.clone(), paths: None }));
+    let finished = Arc::new(AtomicBool::new(false));
+    let released = Arc::new(AtomicBool::new(false));
+    let (finished2, released2) = (Arc::clone(&finished), Arc::clone(&released));
+    std::thread::spawn(move || {
+        let res = zip_support::extract(&archive, &inners, &zip_support::new_temp_dir());
+        post_ui_callback(main_hwnd, &tx, move || {
+            finished2.store(true, Ordering::Relaxed);
+            with_app(|a| a.groups[pane_idx].pane.update_status());
+            match res {
+                Ok(paths) => {
+                    DRAG_CACHE.with_borrow_mut(|c| {
+                        if let Some(c) = c.as_mut().filter(|c| c.archive == archive && c.stamp == stamp && c.inners == inners) {
+                            c.paths = Some(paths);
+                        }
+                    });
+                    if released2.load(Ordering::Relaxed) {
+                        with_app(|a| {
+                            let list = a.groups[pane_idx].pane.list;
+                            toast::show(a.hwnd, list, a.content_font, ToastKind::Info, "展開が終わりました", "もう一度ドラッグしてください");
+                        });
+                    }
+                }
+                Err(e) => {
+                    let hwnd = HWND(main_hwnd as *mut _);
+                    msg_box(hwnd, &format!("展開できませんでした:\n{}", e), "MyFiler", MB_OK | MB_ICONWARNING);
+                }
             }
-            let main_hwnd = a.hwnd.0 as isize;
-            let tx = a.tx.clone();
-            post_ui_callback(main_hwnd, &tx, move || {
-                with_app(|app| {
-                    let op = if effect == DROPEFFECT_MOVE { file_ops::plan_move(&files, &dest) } else { file_ops::plan_copy(&files, &dest) };                    app.start_file_op(op, |a2, ok| if ok { a2.reload_visible_panes(); });
-                });
-            });
         });
+    });
+
+    while !finished.load(Ordering::Relaxed) {
+        if !drag_button_down() {
+            released.store(true, Ordering::Relaxed);
+            return;
+        }
+        unsafe {
+            MsgWaitForMultipleObjects(None, false, 30, QS_ALLINPUT);
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                    return;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    let paths = DRAG_CACHE.with_borrow(|c| c.as_ref().and_then(|c| c.paths.clone()));
+    if let Some(paths) = paths.filter(|_| drag_button_down()) {
+        start_file_drag(&paths);
+    }
+}
+
+fn drag_button_down() -> bool {
+    unsafe {
+        let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        GetAsyncKeyState(button.0 as i32) < 0
     }
 }

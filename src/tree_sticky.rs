@@ -191,7 +191,8 @@ fn paint(overlay: HWND) {
         // 文字の左端は、見えている先頭行の位置と深さから求める（横スクロールにも追従する）。
         let first = send(tree, TVM_GETNEXTITEM, TVGN_FIRSTVISIBLE as usize, 0);
         let mut frc = RECT::default();
-        *(&mut frc as *mut RECT as *mut isize) = first;
+        // RECT は 4 バイト境界なので、項目ハンドルは境界を仮定せずに書く
+        (&mut frc as *mut RECT as *mut isize).write_unaligned(first);
         let have_first = first != 0 && send(tree, TVM_GETITEMRECT, 1, &mut frc as *mut _ as isize) != 0;
         let first_depth = ancestors(tree, first).len() as i32;
         let gap = 3;

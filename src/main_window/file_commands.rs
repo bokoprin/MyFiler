@@ -31,33 +31,44 @@ impl AppWindow {
                 }
             }
         }
-        // ファイルを開く（ZIP 内なら一時展開してから開く）
-        if let Some(zip_file) = self.groups[pane_idx].pane.zip_file.clone() {
-            let inners: Vec<String> = entries.iter().filter_map(|e| e.zip_inner.as_deref().map(str::to_string)).collect();
-            let tmp = zip_support::new_temp_dir();
-            let main_hwnd = self.hwnd.0 as isize;
-            let tx = self.tx.clone();
-            set_window_text(self.groups[pane_idx].pane.lbl_status, "アーカイブを展開中...");
-            crate::io_pool::spawn(move || {
-                let res = zip_support::extract(&zip_file, &inners, &tmp);
-                post_ui_callback(main_hwnd, &tx, move || {
-                    let hwnd = HWND(main_hwnd as *mut _);
-                    with_app(|a| a.groups[pane_idx].pane.update_status());
-                    match res {
-                        Ok(extracted) => {
-                            for p in extracted {
-                                file_ops::open(hwnd, &p);
-                            }
-                        }
-                        Err(e) => msg_box(hwnd, &format!("展開できませんでした:\n{}", e), "MyFiler", MB_OK | MB_ICONWARNING),
-                    }
-                });
+        // ファイルを開く（アーカイブの中なら一時展開してから開く）。
+        // 開くアプリの確認画面などが出ることがあるので、APP の借用を外してから行う。
+        if self.groups[pane_idx].pane.in_zip() {
+            self.extract_selection(pane_idx, |hwnd, paths| {
+                for p in paths {
+                    file_ops::open(hwnd, &p);
+                }
             });
         } else {
-            for e in entries {
-                file_ops::open(self.hwnd, &e.full_path());
-            }
+            let main_hwnd = self.hwnd.0 as isize;
+            let paths: Vec<String> = entries.iter().map(|e| e.full_path()).collect();
+            post_ui_callback(main_hwnd, &self.tx, move || {
+                for p in paths {
+                    file_ops::open(HWND(main_hwnd as *mut _), &p);
+                }
+            });
         }
+    }
+
+    /// アーカイブの中の選択項目を別スレッドで一時フォルダーへ展開し、UI スレッドで `ready` に渡す。
+    fn extract_selection(&self, pane_idx: usize, ready: impl FnOnce(HWND, Vec<String>) + Send + 'static) {
+        let pane = &self.groups[pane_idx].pane;
+        let Some(archive) = pane.zip_file.clone() else { return };
+        let inners = pane.selected_inner_paths();
+        let main_hwnd = self.hwnd.0 as isize;
+        let tx = self.tx.clone();
+        set_window_text(pane.lbl_status, "アーカイブを展開中...");
+        std::thread::spawn(move || {
+            let res = zip_support::extract(&archive, &inners, &zip_support::new_temp_dir());
+            post_ui_callback(main_hwnd, &tx, move || {
+                let hwnd = HWND(main_hwnd as *mut _);
+                with_app(|a| a.groups[pane_idx].pane.update_status());
+                match res {
+                    Ok(paths) => ready(hwnd, paths),
+                    Err(e) => msg_box(hwnd, &format!("展開できませんでした:\n{}", e), "MyFiler", MB_OK | MB_ICONWARNING),
+                }
+            });
+        });
     }
 
     pub(super) fn open_external_app(&self, kind: &'static str) {
@@ -104,7 +115,7 @@ impl AppWindow {
     }
 
     /// コピー・移動・削除を別スレッドで実行する（進捗ダイアログは出るが、その間もウィンドウを操作できる）。
-    /// 終わったら UI スレッドで元に戻す履歴を記録し、`after` を呼ぶ。
+    /// 元に戻す履歴もそのスレッドで記録し、終わったら UI スレッドで `after` を呼ぶ。
     pub(super) fn start_file_op(&mut self, op: Option<file_ops::PlannedOp>, after: impl FnOnce(&mut AppWindow, bool) + Send + 'static) {
         let Some(op) = op else { return };
         self.active_file_ops += 1;
@@ -113,49 +124,55 @@ impl AppWindow {
         std::thread::spawn(move || {
             unsafe { let _ = windows::Win32::System::Ole::OleInitialize(None); }
             let out = file_ops::execute(HWND(main_hwnd as *mut _), &op);
+            file_ops::record(&out);
             post_ui_callback(main_hwnd, &tx, move || {
+                // 表示中も一覧の描画や通知を処理できるよう、APP の借用の外で出す
+                file_ops::show_error(HWND(main_hwnd as *mut _), &out);
                 with_app(|a| {
                     a.active_file_ops = a.active_file_ops.saturating_sub(1);
-                    if a.close_when_ops_done {
-                        // 閉じる予約中は結果の記録だけ行い、最後の操作が終わったら閉じる
-                        let _ = file_ops::finish(a.hwnd, &out);
-                        if a.active_file_ops == 0 {
-                            unsafe { let _ = DestroyWindow(a.hwnd); }
-                        }
-                        return;
+                    if !a.close_when_ops_done {
+                        after(a, out.ok);
+                    } else if a.active_file_ops == 0 {
+                        // 閉じる予約中なら、最後の操作が終わったところで閉じる
+                        unsafe { let _ = DestroyWindow(a.hwnd); }
                     }
-                    let ok = file_ops::finish(a.hwnd, &out);
-                    after(a, ok);
                 });
             });
             unsafe { windows::Win32::System::Ole::OleUninitialize(); }
         });
     }
 
+    /// ファイルを dest へコピーまたは移動し、終わったら一覧を更新する。
+    pub(super) fn start_transfer(&mut self, files: &[String], dest: &str, is_move: bool) {
+        let op = if is_move { file_ops::plan_move(files, dest) } else { file_ops::plan_copy(files, dest) };
+        self.start_file_op(op, |a, ok| if ok { a.reload_visible_panes(); });
+    }
+
     pub(super) fn copy_or_cut(&mut self, idx: usize, cut: bool) {
         let pane = &self.groups[idx].pane;
-        let sel: Vec<FileEntry> = pane.selected_entries().into_iter().cloned().collect();
-        if sel.is_empty() {
+        if pane.in_zip() {
+            if cut || pane.selected_entries().is_empty() {
+                return;
+            }
+            let seq = file_ops::clipboard_sequence();
+            self.extract_selection(idx, move |hwnd, paths| {
+                // 展開中に別のものがコピーされていたら、そちらを残す
+                if file_ops::clipboard_sequence() == seq {
+                    file_ops::set_clipboard_files(hwnd, &paths, false);
+                }
+            });
             return;
         }
-        if let Some(zip_file) = &pane.zip_file {
-            if cut { return; }
-            let inners: Vec<String> = sel.iter().filter_map(|e| e.zip_inner.as_deref().map(str::to_string)).collect();
-            let tmp = zip_support::new_temp_dir();
-            if let Ok(paths) = zip_support::extract(zip_file, &inners, &tmp) {
-                file_ops::set_clipboard_files(self.hwnd, &paths, false);
-            }
-        } else {
-            let paths: Vec<String> = sel.into_iter().filter(|e| e.location_path.is_none()).map(|e| e.full_path()).collect();
-            if !paths.is_empty() {
-                file_ops::set_clipboard_files(self.hwnd, &paths, cut);
-                self.refresh_cut_paths();
-            }
+        let paths = pane.selected_file_paths();
+        if !paths.is_empty() {
+            file_ops::set_clipboard_files(self.hwnd, &paths, cut);
+            self.refresh_cut_paths();
         }
     }
 
     pub(super) fn paste_into(&mut self, idx: usize) {
         let Some(dest) = self.groups[idx].pane.writable_folder().map(|s| s.to_string()) else { return };
+        let seq = file_ops::clipboard_sequence();
         let Some((files, cut)) = file_ops::get_clipboard_files(self.hwnd) else { return };
         if files.is_empty() {
             return;
@@ -163,12 +180,7 @@ impl AppWindow {
         let op = if cut { file_ops::plan_move(&files, &dest) } else { file_ops::plan_copy(&files, &dest) };
         self.start_file_op(op, move |a, ok| {
             if ok && cut {
-                unsafe {
-                    if file_ops::open_clipboard_retry(a.hwnd) {
-                        let _ = windows::Win32::System::DataExchange::EmptyClipboard();
-                        let _ = windows::Win32::System::DataExchange::CloseClipboard();
-                    }
-                }
+                file_ops::clear_clipboard_if_unchanged(a.hwnd, seq);
             }
             a.refresh_cut_paths();
             a.reload_visible_panes();
@@ -179,13 +191,7 @@ impl AppWindow {
         if self.groups[idx].pane.in_zip() {
             return;
         }
-        let paths: Vec<String> = self.groups[idx]
-            .pane
-            .selected_entries()
-            .into_iter()
-            .filter(|e| e.location_path.is_none())
-            .map(|e| e.full_path())
-            .collect();
+        let paths = self.groups[idx].pane.selected_file_paths();
         if paths.is_empty() {
             return;
         }
@@ -215,17 +221,24 @@ impl AppWindow {
         });
     }
 
-    pub(super) fn copy_paths(&self, idx: usize) {
+    /// 選択項目（なければ現在のフォルダー）のパス。
+    fn paths_to_copy(&self, idx: usize) -> Vec<String> {
         let pane = &self.groups[idx].pane;
         let sel = pane.selected_entries();
-        let paths: Vec<String> = if sel.is_empty() {
-            if pane.current_path.is_empty() {
-                return;
-            }
+        if !sel.is_empty() {
+            sel.into_iter().map(|e| e.full_path()).collect()
+        } else if !pane.current_path.is_empty() {
             vec![pane.current_path.clone()]
         } else {
-            sel.into_iter().map(|e| e.full_path()).collect()
-        };
+            Vec::new()
+        }
+    }
+
+    pub(super) fn copy_paths(&self, idx: usize) {
+        let paths = self.paths_to_copy(idx);
+        if paths.is_empty() {
+            return;
+        }
         let text = paths.iter().map(|p| format!("\"{}\"", p)).collect::<Vec<_>>().join("\r\n");
         let ok = file_ops::set_clipboard_text(self.hwnd, &text);
         self.notify_copied(idx, ok, "パスをコピーしました", &paths);
@@ -250,16 +263,10 @@ impl AppWindow {
     /// 選択項目（なければ現在のフォルダー）のパスを WSL 形式でコピーする（例: /home/me/tools、/mnt/c/work）。
     /// 空白などを含むパスだけシェルで使えるよう単一引用符で囲む。
     pub(super) fn copy_wsl_paths(&self, idx: usize) {
-        let pane = &self.groups[idx].pane;
-        let sel = pane.selected_entries();
-        let paths: Vec<String> = if sel.is_empty() {
-            if pane.current_path.is_empty() {
-                return;
-            }
-            vec![pane.current_path.clone()]
-        } else {
-            sel.into_iter().map(|e| e.full_path()).collect()
-        };
+        let paths = self.paths_to_copy(idx);
+        if paths.is_empty() {
+            return;
+        }
         let mut lines = Vec::with_capacity(paths.len());
         let mut wsl_paths = Vec::with_capacity(paths.len());
         for p in &paths {
@@ -269,7 +276,7 @@ impl AppWindow {
                     wsl_paths.push(w);
                 }
                 None => {
-                    msg_box(self.hwnd, &format!("WSL 形式に変換できません:\n{}", p), "MyFiler", MB_OK | MB_ICONWARNING);
+                    self.post_msg_box(format!("WSL 形式に変換できません:\n{}", p), "MyFiler", MB_OK | MB_ICONWARNING);
                     return;
                 }
             }
@@ -286,7 +293,8 @@ impl AppWindow {
             .map(|e| e.full_path())
             .unwrap_or_else(|| self.groups[idx].pane.current_path.clone());
         if !target.is_empty() {
-            file_ops::show_properties(self.hwnd, &target);
+            let main_hwnd = self.hwnd.0 as isize;
+            post_ui_callback(main_hwnd, &self.tx, move || file_ops::show_properties(HWND(main_hwnd as *mut _), &target));
         }
     }
 
@@ -308,6 +316,7 @@ impl AppWindow {
         let writable = pane.writable_folder().is_some();
         Some((folder, sel, in_search, use_explorer, other_dir, writable))
     }
+
     pub(super) fn start_folder_size_calc(&mut self, idx: usize) {
         let tx = self.tx.clone();
         self.groups[idx].pane.calculate_folder_sizes(&tx, move |results, grand| {
@@ -316,13 +325,13 @@ impl AppWindow {
                 p.folder_size_cancel = None;
                 let sizes: std::collections::HashMap<_, _> = results.into_iter().collect();
                 for e in &mut p.all_entries {
-                    if e.is_dir && let Some(&sz) = sizes.get(&e.name) {
+                    if e.is_dir && let Some(&sz) = sizes.get(&e.full_path()) {
                         e.set_computed_folder_size(sz);
                     }
                 }
                 if p.sort_col == crate::entry::COL_SIZE {
                     p.sorted_state = None;
-                    p.refresh_view(&p.selected_keys(), p.focus_key().as_deref());
+                    p.refresh_view_in_place();
                 }
                 p.folder_size_status = Some(format!("合計サイズ: {}", format_size(grand)));
                 p.update_status();
@@ -331,6 +340,8 @@ impl AppWindow {
         });
     }
 
+    /// 切り取り中のファイルを別スレッドで読み取り、両ペインの表示に反映する。
+    /// クリップボードの読み取りはコピー元の応答待ちで数秒止まることがあるため UI スレッドでは行わない。
     pub(super) fn refresh_cut_paths(&mut self) {
         if self.cut_read_running {
             self.cut_read_again = true;

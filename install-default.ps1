@@ -11,12 +11,21 @@ if (-not (Test-Path $exe)) {
 
 # 変更前の状態をバックアップ（初回のみ。再実行しても元の状態のバックアップを上書きしない）
 $backupDir = Join-Path $PSScriptRoot 'registry-backup'
-if (-not (Test-Path $backupDir)) {
-    New-Item -ItemType Directory $backupDir | Out-Null
+# フォルダーだけ作って中断した以前の版の残り（空のフォルダー）は、まだ登録していなければ取り直す。
+$registered = Test-Path 'Registry::HKEY_CURRENT_USER\Software\Classes\Directory\shell\MyFiler'
+$hasBackup = (Test-Path $backupDir) -and ($registered -or (Get-ChildItem $backupDir | Select-Object -First 1))
+if (-not $hasBackup) {
+    New-Item -ItemType Directory -Force $backupDir | Out-Null
     foreach ($cls in 'Directory', 'Drive') {
-        $key = "HKCU\Software\Classes\$cls\shell"
-        reg query $key *> $null
-        if ($LASTEXITCODE -eq 0) { reg export $key (Join-Path $backupDir "$cls-shell.reg") /y | Out-Null }
+        # キーが無いとき reg.exe のエラー出力で止まらないよう、有無は PowerShell で確かめる
+        if (Test-Path "Registry::HKEY_CURRENT_USER\Software\Classes\$cls\shell") {
+            reg export "HKCU\Software\Classes\$cls\shell" (Join-Path $backupDir "$cls-shell.reg") /y | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                # 一部だけのバックアップを次回「取得済み」とみなさないよう、消してから中断する
+                Remove-Item (Join-Path $backupDir '*-shell.reg')
+                throw "変更前の設定をバックアップできませんでした: $cls"
+            }
+        }
     }
     Write-Host "変更前の設定をバックアップしました: $backupDir"
 }

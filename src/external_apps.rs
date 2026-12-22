@@ -274,6 +274,10 @@ mod tests {
             try_parse_wsl_path(r"\\wsl$\Ubuntu"),
             Some(("Ubuntu".into(), "/".into()))
         );
+        assert_eq!(
+            try_parse_wsl_path(r"\\WSL.localhost\Ubuntu\mnt\c\a b"),
+            Some(("Ubuntu".into(), "/mnt/c/a b".into()))
+        );
         assert_eq!(try_parse_wsl_path(r"\\server\share\dir"), None);
         assert!(can_open_in_wsl(r"C:\work"));
         assert!(!can_open_in_wsl(r"\\server\share"));

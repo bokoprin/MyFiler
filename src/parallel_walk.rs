@@ -4,26 +4,10 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
-use windows::Win32::Storage::FileSystem::{
-    FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-    FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
-};
+use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
 use crate::entry::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
+use crate::find::{is_dot_entry, Find};
 use crate::winutil::{combine_path, combine_path_into, from_wide_slice, to_wide_into, trim_end_sep};
-
-#[inline]
-pub fn is_dot_or_dotdot_u16(c: &[u16]) -> bool {
-    c[0] == b'.' as u16 && (c[1] == 0 || (c[1] == b'.' as u16 && c[2] == 0))
-}
-
-struct FindGuard(HANDLE);
-impl Drop for FindGuard {
-    fn drop(&mut self) {
-        unsafe { let _ = FindClose(self.0); }
-    }
-}
 
 struct DirQueue {
     dirs: VecDeque<String>,
@@ -129,38 +113,26 @@ where
                         combine_path_into(&mut path_buf, &cur_dir, "*");
                         to_wide_into(&path_buf, &mut wpat);
 
-                        if let Ok(handle) = unsafe {
-                            FindFirstFileExW(
-                                PCWSTR(wpat.as_ptr()),
-                                FindExInfoBasic,
-                                &mut data as *mut _ as *mut _,
-                                FindExSearchNameMatch,
-                                None,
-                                FIND_FIRST_EX_LARGE_FETCH,
-                            )
-                        } {
-                            if handle != INVALID_HANDLE_VALUE {
-                                let _guard = FindGuard(handle);
-                                loop {
-                                    if cancel.load(Ordering::Relaxed) {
+                        if let Ok(find) = Find::open(&wpat, &mut data) {
+                            loop {
+                                if cancel.load(Ordering::Relaxed) {
+                                    aborted = true;
+                                    break;
+                                }
+                                let attr = data.dwFileAttributes;
+                                if (attr & skip_attr_mask) == 0 && !is_dot_entry(&data) {
+                                    let is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                                    if is_dir && (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+                                        let name = from_wide_slice(&data.cFileName);
+                                        local_dirs.push(combine_path(&cur_dir, &name));
+                                    }
+                                    if !on_entry(&mut state, &cur_dir, &data, is_dir) {
                                         aborted = true;
                                         break;
                                     }
-                                    let attr = data.dwFileAttributes;
-                                    if (attr & skip_attr_mask) == 0 && !is_dot_or_dotdot_u16(&data.cFileName) {
-                                        let is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                                        if is_dir && (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-                                            let name = from_wide_slice(&data.cFileName);
-                                            local_dirs.push(combine_path(&cur_dir, &name));
-                                        }
-                                        if !on_entry(&mut state, &cur_dir, &data, is_dir) {
-                                            aborted = true;
-                                            break;
-                                        }
-                                    }
-                                    if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
-                                        break;
-                                    }
+                                }
+                                if !find.next(&mut data).unwrap_or(false) {
+                                    break;
                                 }
                             }
                         }

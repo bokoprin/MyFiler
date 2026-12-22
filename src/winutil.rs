@@ -268,7 +268,8 @@ pub fn cmp_logical(a: &str, b: &str) -> Ordering {
             }
         }
     }
-    ab.len().cmp(&bb.len()).then(tie_break)
+    // 全体の長さではなく、比べ終わっていない残りの長さで決める（0 の個数が違うと全体の長さでは順序が循環する）
+    (ab.len() - ia).cmp(&(bb.len() - ib)).then(tie_break)
 }
 
 #[inline]
@@ -431,6 +432,24 @@ mod tests {
         assert_eq!(cmp_logical("a01", "a1"), Ordering::Greater);
         assert_eq!(cmp_logical("資料2", "資料10"), Ordering::Less);
         assert_eq!(cmp_logical("999999999999999999999", "1000000000000000000000"), Ordering::Less);
+    }
+
+    #[test]
+    fn natural_ordering_is_total() {
+        let names: Vec<String> = ["1", "01", "001", "10"]
+            .iter()
+            .flat_map(|n| ["", "a", "B", ".txt", "あ", "-2", "-02"].iter().map(move |s| format!("a{n}{s}")))
+            .collect();
+        for a in &names {
+            for b in &names {
+                assert_eq!(cmp_logical(a, b), cmp_logical(b, a).reverse(), "{a} {b}");
+                for c in &names {
+                    if cmp_logical(a, b).is_le() && cmp_logical(b, c).is_le() {
+                        assert!(cmp_logical(a, c).is_le(), "{a} <= {b} <= {c}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

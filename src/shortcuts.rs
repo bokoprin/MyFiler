@@ -169,7 +169,7 @@ pub fn label_id(settings: &Settings, id: &str) -> String {
     parts.join(" / ")
 }
 
-pub fn menu_zoom_direction(key: i32) -> i32 {
+pub fn zoom_direction(key: i32) -> i32 {
     match key {
         k if k == (MOD_CONTROL | VK_OEM_PLUS)
             || k == (MOD_CONTROL | MOD_SHIFT | VK_OEM_PLUS)
@@ -184,7 +184,7 @@ pub fn is_allowed(key: i32) -> bool {
     if key == KEY_NONE {
         return true;
     }
-    if menu_zoom_direction(key) != 0 {
+    if zoom_direction(key) != 0 {
         return false;
     }
     let code = key & KEY_CODE_MASK;

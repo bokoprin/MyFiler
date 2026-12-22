@@ -18,7 +18,6 @@ const REQ_NAME: u32 = 0x1;
 const REQ_PATH: u32 = 0x2;
 const REQ_SIZE: u32 = 0x10;
 const REQ_DATE_MODIFIED: u32 = 0x40;
-const REQ_ATTRIBUTES: u32 = 0x100;
 const REQUEST: u32 = REQ_NAME | REQ_PATH | REQ_SIZE | REQ_DATE_MODIFIED;
 const ITEM_FOLDER: u32 = 0x1;
 const SORT_NAME_ASCENDING: u32 = 1;
@@ -206,10 +205,6 @@ fn parse(b: &[u8]) -> Option<Page> {
         }
         if request & REQ_DATE_MODIFIED != 0 {
             modified_ft = u64_at(b, p)?;
-            p = p.checked_add(8)?;
-        }
-        if request & REQ_ATTRIBUTES != 0 {
-            let _ = u32_at(b, p)?;
         }
         let is_dir = flags & ITEM_FOLDER != 0;
         items.push(Item {

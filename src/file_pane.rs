@@ -6,7 +6,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HFONT, InvalidateRect, ScreenToClient};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::computer::{self, COMPUTER_PATH};
 use crate::dir_reader;
@@ -14,7 +14,7 @@ use crate::drive_space;
 use crate::entry::{compare_entries, FileEntry, COL_MODIFIED, COL_NAME, COL_SIZE, COL_TYPE};
 use crate::format::{format_size, with_commas, write_column_size};
 use crate::icon_cache;
-use crate::overlay_service::{self, OverlayRequest};
+use crate::overlay_service::{self, OverlayItem, OverlayRequest};
 use crate::settings::Settings;
 use crate::shortcuts;
 use crate::ui_helpers::{
@@ -22,12 +22,37 @@ use crate::ui_helpers::{
     set_font, set_window_text, unscale_dpi, window_dpi,
 };
 use crate::winutil::{
-    expand_env_vars, parent_dir, tick_ms, to_wide, to_wide_into,
+    cmp_logical, expand_env_vars, parent_dir, tick_ms, to_wide, to_wide_into,
     trim_end_sep, user_profile_dir, write_filetime_local,
 };
 use crate::zip_support;
 use crate::search::SearchInfo;
-use crate::winutil::path_equals as path_eq;
+
+/// 名前の変更を編集中の項目。編集中に一覧が変わっても対象を取り違えないよう、行番号ではなくパスで覚える。
+pub struct RenameTarget {
+    pub path: String,
+    pub name: String,
+}
+
+/// 一覧の読み込みが終わってから戻す選択とスクロール位置。
+pub struct DeferredView {
+    selected: Vec<String>,
+    focus: Option<String>,
+    top_index: i32,
+}
+
+/// 一覧を作り直した後のスクロール位置。
+#[derive(Clone, Copy)]
+enum Scroll {
+    /// 今の位置のまま
+    Keep,
+    /// 選択した行が見える位置（選択が無ければこの行を先頭に）
+    Selection(i32),
+    /// 先頭から（選択が無ければ最初の行を選ぶ）
+    Start,
+    /// この行を先頭に
+    Top(i32),
+}
 
 /// 検索したフォルダーからの相対的な場所（そのフォルダー自身なら「.」）。
 fn relative_location(root: &str, parent: &str) -> String {
@@ -156,9 +181,15 @@ pub struct FilePane {
     pub folder_size_cancel: Option<Arc<AtomicBool>>,
     pub folder_size_status: Option<String>,
     pub suppress_filter: bool,
-    pub renaming_index: Option<usize>,
+    pub renaming: Option<RenameTarget>,
+    /// 名前の変更中に来た再読み込み・並べ直し（編集が終わってから行う）
     pub reload_pending: bool,
-    pub deferred_selection: Option<(Vec<String>, Option<String>)>,
+    pub rebuild_pending: bool,
+    pub deferred_view: Option<DeferredView>,
+    /// ステータス表示の更新を予約済み
+    pub status_queued: bool,
+    /// 種類で並べ替えたときの種類名の版（icon_cache::types_version）
+    pub types_version: u64,
     pub watcher: Option<dir_reader::DirectoryWatch>,
     pub filter_dirty_since: Option<u64>,
     /// 入力が止まったら今のフォルダー以下を検索する（インクリメンタル検索）
@@ -278,9 +309,12 @@ impl FilePane {
             folder_size_cancel: None,
             folder_size_status: None,
             suppress_filter: false,
-            renaming_index: None,
+            renaming: None,
             reload_pending: false,
-            deferred_selection: None,
+            rebuild_pending: false,
+            deferred_view: None,
+            status_queued: false,
+            types_version: 0,
             watcher: None,
             filter_dirty_since: None,
             incr_search_since: None,
@@ -534,7 +568,48 @@ impl FilePane {
         self.zip_file.is_some()
     }
 
-    pub fn focus_list(&self) {
+    /// 名前の変更の編集を取り消し、延ばしていた更新も捨てる（一覧の中身を入れ替える前に呼ぶ）。
+    pub fn discard_rename(&mut self) {
+        self.cancel_rename();
+        self.reload_pending = false;
+        self.rebuild_pending = false;
+    }
+
+    fn cancel_rename(&mut self) {
+        if self.renaming.take().is_some() {
+            unsafe { SendMessageW(self.list, LVM_CANCELEDITLABEL, WPARAM(0), LPARAM(0)); }
+        }
+    }
+
+    /// 編集欄が閉じたのに通知を受け取れなかったとき（他の処理中に閉じた場合）の状態を直す。
+    pub fn settle_inline_edits(&mut self) {
+        if self.editing_address && unsafe { GetFocus() } != self.txt_address {
+            self.end_address_edit();
+        }
+        if self.renaming.is_some()
+            && unsafe { SendMessageW(self.list, LVM_GETEDITCONTROL, WPARAM(0), LPARAM(0)) }.0 == 0
+        {
+            self.renaming = None;
+        }
+    }
+
+    /// 種類で並べた後に種類名が分かっていれば並べ直す（問い合わせが落ち着いてから 1 回だけ）。
+    pub fn resort_by_new_types(&mut self) {
+        if self.sort_col == COL_TYPE
+            && self.visible
+            && self.renaming.is_none()
+            && self.load_cancel.is_none()
+            && icon_cache::settled_types_version().is_some_and(|v| v != self.types_version)
+        {
+            self.sorted_state = None;
+            self.refresh_view_in_place();
+        }
+    }
+
+    pub fn focus_list(&mut self) {
+        // この中では EN_KILLFOCUS や編集終了の通知を受け取れないので、先に終わらせる
+        self.end_address_edit();
+        self.cancel_rename();
         unsafe { let _ = SetFocus(self.list); }
         if self.view.is_empty() {
             return;
@@ -582,6 +657,16 @@ impl FilePane {
             .into_iter()
             .filter_map(|vi| self.view.get(vi).and_then(|&ei| self.all_entries.get(ei)))
             .collect()
+    }
+
+    /// 選択項目のパス（「PC」などの特殊な項目を除く）。
+    pub fn selected_file_paths(&self) -> Vec<String> {
+        self.selected_entries().into_iter().filter(|e| e.location_path.is_none()).map(|e| e.full_path()).collect()
+    }
+
+    /// 選択項目のアーカイブ内でのパス。
+    pub fn selected_inner_paths(&self) -> Vec<String> {
+        self.selected_entries().into_iter().filter_map(|e| e.zip_inner.as_deref().map(str::to_string)).collect()
     }
 
     pub fn top_index(&self) -> i32 {
@@ -637,18 +722,15 @@ impl FilePane {
     }
 
     /// 検索結果の表示を始める（中身は空にして、見つかった分を append_search_results で足す）。
-    pub fn begin_search(&mut self, info: SearchInfo, push_history: bool) {
-        self.deferred_selection = None;
+    pub fn begin_search(&mut self, info: SearchInfo) {
+        self.discard_rename();
+        self.deferred_view = None;
         self.stop_watcher();
         self.drive_space_version = self.drive_space_version.wrapping_add(1);
         self.drive_space_text.clear();
         if let Some(c) = self.load_cancel.take() { c.store(true, Ordering::Relaxed); }
         if let Some(c) = self.folder_size_cancel.take() { c.store(true, Ordering::Relaxed); }
         self.nav_version = self.nav_version.wrapping_add(1);
-        if push_history && self.search.is_none() && !self.current_path.is_empty() && !path_eq(&self.current_path, &info.root) {
-            self.back_stack.push(self.current_path.clone());
-            self.forward_stack.clear();
-        }
         self.folder_size_status = None;
         self.overlay_token = self.overlay_token.wrapping_add(1);
         self.overlay_gen.store(self.overlay_token, Ordering::Relaxed);
@@ -681,6 +763,11 @@ impl FilePane {
         let start = self.all_entries.len();
         self.all_entries.append(&mut found);
         self.sorted_state = None;
+        if self.renaming.is_some() {
+            // 行数を変えると編集が中断されるので、終わってから表示に足す
+            self.rebuild_pending = true;
+            return;
+        }
         let filter_raw = if self.grep_mode && self.search.is_none() { String::new() } else { get_window_text(self.txt_filter) };
         let compiled = dir_reader::CompiledFilter::new(&filter_raw);
         if compiled.is_empty() {
@@ -711,7 +798,12 @@ impl FilePane {
     }
 
     pub fn capture_session(&mut self) -> TabSession {
-        let (selected, focus) = self.deferred_selection.take().unwrap_or_else(|| (self.selected_keys(), self.focus_key()));
+        self.discard_rename();
+        let view = self.deferred_view.take().unwrap_or_else(|| DeferredView {
+            selected: self.selected_keys(),
+            focus: self.focus_key(),
+            top_index: self.top_index(),
+        });
         self.view.clear();
         let est: usize = self.all_entries.iter().map(|e| 96 + e.name.len() * 2).sum();
         TabSession {
@@ -720,11 +812,11 @@ impl FilePane {
             zip_file: self.zip_file.clone(),
             sort_col: self.sort_col,
             sort_asc: self.sort_asc,
-            top_index: self.top_index(),
-            selected,
+            top_index: view.top_index,
+            selected: view.selected,
             back: self.back_stack.clone(),
             forward: self.forward_stack.clone(),
-            focus,
+            focus: view.focus,
             entries: Some(std::mem::take(&mut self.all_entries)),
             sorted: self.sorted_state,
             estimated_bytes: est,
@@ -734,6 +826,7 @@ impl FilePane {
     }
 
     pub fn apply_session_immediate(&mut self, s: &mut TabSession) {
+        self.discard_rename();
         self.stop_watcher();
         self.drive_space_version = self.drive_space_version.wrapping_add(1);
         self.drive_space_text.clear();
@@ -759,57 +852,53 @@ impl FilePane {
         self.current_path = s.path.clone();
         self.zip_file = s.zip_file.clone();
         // キャッシュ予算を超えたタブは、列挙が完了してから選択を復元する。
-        self.deferred_selection = s.entries.is_none().then(|| (std::mem::take(&mut s.selected), s.focus.take()));
+        self.deferred_view = s.entries.is_none().then(|| DeferredView {
+            selected: std::mem::take(&mut s.selected),
+            focus: s.focus.take(),
+            top_index: s.top_index,
+        });
         self.all_entries = s.entries.take().unwrap_or_default();
         s.estimated_bytes = 0;
-        self.sorted_state = s.sorted;
-        self.rebuild_view_inner(Some(&s.selected), s.top_index, false, false, s.focus.as_deref());
+        // 裏にいる間に種類名が分かっていることがあるので、種類の並びは作り直す
+        self.sorted_state = s.sorted.filter(|&(col, _)| col != COL_TYPE);
+        self.rebuild_view_inner(Some(&s.selected), Scroll::Top(s.top_index), s.focus.as_deref());
         self.update_sort_header();
         self.update_buttons();
     }
 
     /// 並べ替えと絞り込みを適用して仮想リストを更新する。
     pub fn rebuild_view(&mut self, select_keys: Option<&[String]>, top_index: i32, scroll_to_top: bool) {
-        self.rebuild_view_inner(select_keys, top_index, scroll_to_top, false, None);
+        let scroll = if scroll_to_top { Scroll::Start } else { Scroll::Selection(top_index) };
+        self.rebuild_view_inner(select_keys, scroll, None);
     }
 
     pub fn refresh_view(&mut self, keys: &[String], focus: Option<&str>) {
-        self.rebuild_view_inner(Some(keys), 0, false, true, focus);
+        self.rebuild_view_inner(Some(keys), Scroll::Keep, focus);
     }
 
-    fn rebuild_view_inner(&mut self, select_keys: Option<&[String]>, top_index: i32, scroll_to_top: bool, keep_scroll: bool, focus: Option<&str>) {
-        let col = self.sort_col;
-        let asc = self.sort_asc;
-        if self.sorted_state != Some((col, asc)) {
-            if col == COL_LOCATION {
-                self.all_entries.sort_by(|a, b| {
-                    let o = crate::winutil::cmp_logical(&a.parent_path, &b.parent_path)
-                        .then_with(|| compare_entries(a, b, COL_NAME, true));
-                    if asc { o } else { o.reverse() }
-                });
-            } else if col == COL_TYPE {
-                // Schwartzian Transform: type_name のロック＋文字列生成を O(N log N) → O(N) に削減
-                let mut keyed: Vec<(String, FileEntry)> = self
-                    .all_entries
-                    .drain(..)
-                    .map(|e| {
-                        let t = icon_cache::type_name(&e);
-                        (t, e)
-                    })
-                    .collect();
-                keyed.sort_by(|(ta, a), (tb, b)| {
-                    if a.can_navigate() != b.can_navigate() {
-                        return if a.can_navigate() { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
-                    }
-                    let o = crate::winutil::cmp_logical(ta, tb)
-                        .then_with(|| crate::winutil::cmp_logical(&a.name, &b.name));
-                    if asc { o } else { o.reverse() }
-                });
-                self.all_entries = keyed.into_iter().map(|(_, e)| e).collect();
-            } else {
-                self.all_entries.sort_by(|a, b| compare_entries(a, b, col, asc));
-            }
-            self.sorted_state = Some((col, asc));
+    /// 今の選択とスクロール位置のまま、並べ替えと絞り込みをやり直す。
+    pub fn refresh_view_in_place(&mut self) {
+        self.refresh_view(&self.selected_keys(), self.focus_key().as_deref());
+    }
+
+    /// 選択とスクロール位置を戻す（読み込みを待っていたタブ用）。
+    pub fn restore_deferred_view(&mut self, view: DeferredView) {
+        self.rebuild_view_inner(Some(&view.selected), Scroll::Top(view.top_index), view.focus.as_deref());
+    }
+
+    fn ensure_visible(&self, row: usize) {
+        unsafe { SendMessageW(self.list, LVM_ENSUREVISIBLE, WPARAM(row), LPARAM(0)); }
+    }
+
+    fn rebuild_view_inner(&mut self, select_keys: Option<&[String]>, scroll: Scroll, focus: Option<&str>) {
+        if self.renaming.is_some() {
+            self.rebuild_pending = true;
+            return;
+        }
+        let order = (self.sort_col, self.sort_asc);
+        if self.sorted_state != Some(order) {
+            self.types_version = sort_entries(&mut self.all_entries, order.0, order.1);
+            self.sorted_state = Some(order);
         }
 
         self.view.clear();
@@ -826,25 +915,31 @@ impl FilePane {
             }
         }
 
+        let keep = matches!(scroll, Scroll::Keep);
         unsafe {
-            let flags = LVSICF_NOINVALIDATEALL | if keep_scroll { LVSICF_NOSCROLL } else { 0 };
+            let flags = LVSICF_NOINVALIDATEALL | if keep { LVSICF_NOSCROLL } else { 0 };
             SendMessageW(self.list, LVM_SETITEMCOUNT, WPARAM(self.view.len()), LPARAM(flags as isize));
-            // 選択をクリア
-            self.set_item_state(-1, 0, LVIS_SELECTED.0 | LVIS_FOCUSED.0);
         }
+        // 選択をクリア
+        self.set_item_state(-1, 0, LVIS_SELECTED.0 | LVIS_FOCUSED.0);
 
-        let (mut first_sel, focused) = self.restore_selection(select_keys.unwrap_or_default(), focus);
-        if first_sel.is_none() && !self.view.is_empty() && scroll_to_top {
-            self.set_item_state(0, LVIS_SELECTED.0 | LVIS_FOCUSED.0, LVIS_SELECTED.0 | LVIS_FOCUSED.0);
-            first_sel = Some(0);
-        }
-
-        if !keep_scroll && let Some(idx) = focused.or(first_sel) {
-            unsafe { SendMessageW(self.list, LVM_ENSUREVISIBLE, WPARAM(idx), LPARAM(0)); }
-        } else if top_index > 0 && (top_index as usize) < self.view.len() {
-            unsafe { SendMessageW(self.list, LVM_ENSUREVISIBLE, WPARAM(top_index as usize), LPARAM(0)); }
-        } else if scroll_to_top && !self.view.is_empty() {
-            unsafe { SendMessageW(self.list, LVM_ENSUREVISIBLE, WPARAM(0), LPARAM(0)); }
+        let (first_sel, focused) = self.restore_selection(select_keys.unwrap_or_default(), focus);
+        let target = focused.or(first_sel);
+        if !self.view.is_empty() {
+            match (scroll, target) {
+                (Scroll::Keep, _) => {}
+                (Scroll::Top(top), _) | (Scroll::Selection(top), None) => {
+                    // いったん末尾まで送ってから戻すと、その行が一番上に来る
+                    let last = self.view.len() - 1;
+                    self.ensure_visible(last);
+                    self.ensure_visible((top.max(0) as usize).min(last));
+                }
+                (Scroll::Selection(_) | Scroll::Start, Some(row)) => self.ensure_visible(row),
+                (Scroll::Start, None) => {
+                    self.set_item_state(0, LVIS_SELECTED.0 | LVIS_FOCUSED.0, LVIS_SELECTED.0 | LVIS_FOCUSED.0);
+                    self.ensure_visible(0);
+                }
+            }
         }
 
         unsafe { let _ = InvalidateRect(self.list, None, false); }
@@ -919,7 +1014,7 @@ impl FilePane {
         if (disp.item.mask.0 & LVIF_IMAGE.0) != 0 && disp.item.iSubItem == 0 {
             let mut img = icon_cache::for_entry(entry);
             if !self.overlays.is_empty() && img >= 0 {
-                if let Some(&ov) = self.overlays.get(&entry.name.to_lowercase()) {
+                if let Some(&ov) = self.overlays.get(&self.overlay_key(entry)) {
                     if ov > 0 {
                         img = icon_cache::with_overlay(img, ov);
                     }
@@ -982,6 +1077,11 @@ impl FilePane {
         self.watcher = None;
     }
 
+    /// マークを対応づける鍵。検索結果は別フォルダーに同じ名前があるのでフルパスにする。
+    fn overlay_key(&self, e: &FileEntry) -> String {
+        if self.search.is_some() { e.full_path().to_lowercase() } else { e.name.to_lowercase() }
+    }
+
     /// オーバーレイ（Git/SVN 状態マーク）を画面に見えている行だけ問い合わせる。
     pub fn refresh_overlays(
         &mut self,
@@ -1005,26 +1105,28 @@ impl FilePane {
         let top = self.top_index().max(0) as usize;
         let per_page = unsafe { SendMessageW(self.list, LVM_GETCOUNTPERPAGE, WPARAM(0), LPARAM(0)).0.max(20) as usize };
         let end = (top + per_page + 4).min(self.view.len());
-        let mut names = Vec::new();
+        let mut items = Vec::new();
         for vi in top..end {
             let e = &self.all_entries[self.view[vi]];
-            if e.location_path.is_none() && (!missing_only || !self.overlays.contains_key(&e.name.to_lowercase())) {
-                names.push(e.name.clone());
+            if e.location_path.is_some() {
+                continue;
+            }
+            let key = self.overlay_key(e);
+            if !missing_only || !self.overlays.contains_key(&key) {
+                items.push(OverlayItem { folder: Arc::clone(&e.parent_path), name: e.name.clone(), key });
             }
         }
-        if names.is_empty() {
+        if items.is_empty() {
             return;
         }
         self.overlay_token = self.overlay_token.wrapping_add(1);
         let token = self.overlay_token;
         self.overlay_gen.store(token, Ordering::Relaxed);
         let gen_ref = Arc::clone(&self.overlay_gen);
-        let folder = self.current_path.clone();
         let main_hwnd = self.main_hwnd.0 as isize;
         let tx2 = tx.clone();
         overlay_service::query(OverlayRequest {
-            folder,
-            names,
+            items,
             is_wanted: Box::new(move || gen_ref.load(Ordering::Relaxed) == token),
             done: Box::new(move |res| {
                 if let Some(list) = res {
@@ -1039,8 +1141,7 @@ impl FilePane {
             return;
         }
         let mut changed = false;
-        for (name, icon) in list {
-            let key = name.to_lowercase();
+        for (key, icon) in list {
             if icon > 0 {
                 self.any_overlay = true;
             }
@@ -1074,7 +1175,8 @@ impl FilePane {
         } else {
             None
         };
-        self.renaming_index = Some(vi);
+        let target = RenameTarget { path: entry.full_path(), name: entry.name.clone() };
+        self.renaming = Some(target);
         Some((self.list, vi, sel_end))
     }
 
@@ -1151,15 +1253,16 @@ impl FilePane {
         let cancel = Arc::new(AtomicBool::new(false));
         self.folder_size_cancel = Some(Arc::clone(&cancel));
 
-        let targets: Vec<(String, String)> = {
-            let sel: Vec<(String, String)> = self
+        // (フォルダー, 一覧に表示するか)。選択が無ければ今のフォルダー全体の合計だけを出す。
+        let targets: Vec<(String, bool)> = {
+            let sel: Vec<(String, bool)> = self
                 .selected_entries()
                 .into_iter()
                 .filter(|e| e.is_dir && e.location_path.is_none())
-                .map(|e| (e.name.clone(), e.full_path()))
+                .map(|e| (e.full_path(), true))
                 .collect();
             if sel.is_empty() {
-                vec![(String::new(), self.current_path.clone())]
+                vec![(self.current_path.clone(), false)]
             } else {
                 sel
             }
@@ -1172,13 +1275,13 @@ impl FilePane {
         crate::io_pool::spawn(move || {
             let mut results = Vec::new();
             let mut grand_total = 0u64;
-            for (name, path) in targets {
+            for (path, listed) in targets {
                 if cancel.load(Ordering::Relaxed) { return; }
                 let sz = folder_size_recursive(&path, &cancel);
                 if cancel.load(Ordering::Relaxed) { return; }
                 grand_total = grand_total.saturating_add(sz);
-                if !name.is_empty() {
-                    results.push((name, sz));
+                if listed {
+                    results.push((path, sz));
                 }
             }
             post_ui_callback(main_hwnd, &tx2, move || {
@@ -1214,6 +1317,30 @@ fn folder_size_recursive(root: &str, cancel: &AtomicBool) -> u64 {
         },
     );
     total.load(Ordering::Relaxed)
+}
+
+/// 一覧を並べ替え、使った種類名の版を返す（どのスレッドからでも可）。
+pub fn sort_entries(entries: &mut Vec<FileEntry>, col: usize, asc: bool) -> u64 {
+    let types_version = icon_cache::types_version();
+    match col {
+        COL_LOCATION => entries.sort_by(|a, b| {
+            let o = cmp_logical(&a.parent_path, &b.parent_path).then_with(|| compare_entries(a, b, COL_NAME, true));
+            if asc { o } else { o.reverse() }
+        }),
+        COL_TYPE => {
+            // 種類名の取得（ロックと文字列生成）は 1 項目につき 1 回だけにする
+            let mut keyed: Vec<(String, FileEntry)> = entries.drain(..).map(|e| (icon_cache::type_name(&e), e)).collect();
+            keyed.sort_by(|(ta, a), (tb, b)| {
+                b.can_navigate().cmp(&a.can_navigate()).then_with(|| {
+                    let o = cmp_logical(ta, tb).then_with(|| cmp_logical(&a.name, &b.name));
+                    if asc { o } else { o.reverse() }
+                })
+            });
+            entries.extend(keyed.into_iter().map(|(_, e)| e));
+        }
+        _ => entries.sort_by(|a, b| compare_entries(a, b, col, asc)),
+    }
+    types_version
 }
 
 pub type LoadedEntries = Result<(Vec<FileEntry>, Option<String>, Option<dir_reader::DirectoryWatch>), String>;

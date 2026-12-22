@@ -55,9 +55,7 @@ pub(super) fn show_search_options_menu_detached(idx: usize) {
                 for g in 0..2 {
                     a.groups[g].pane.grep_mode = a.settings.search_grep;
                     a.groups[g].pane.update_shortcut_hints(&a.settings);
-                    let keys = a.groups[g].pane.selected_keys();
-                    let top = a.groups[g].pane.top_index();
-                    a.groups[g].pane.rebuild_view(Some(&keys), top, false);
+                    a.groups[g].pane.refresh_view_in_place();
                 }
             }
             _ => {}
@@ -77,7 +75,7 @@ pub(super) fn begin_rename_detached(pane_idx: usize) {
         let _ = SetFocus(list);
         let edit = HWND(SendMessageW(list, LVM_EDITLABELW, WPARAM(vi), LPARAM(0)).0 as *mut _);
         if edit.is_invalid() {
-            with_app(|a| a.groups[pane_idx].pane.renaming_index = None);
+            with_app(|a| a.groups[pane_idx].pane.renaming = None);
             return;
         }
         if let Some(utf16_len) = sel_end {
@@ -209,14 +207,12 @@ pub(super) fn show_pane_context_menu_detached(owner: HWND, idx: usize, screen_pt
                 let od2 = od.clone();
                 extras.push(MenuExtra::item("もう一方のペインへコピー", !paths.is_empty(), move || {
                     with_app(|a| {
-                        let op = file_ops::plan_copy(&paths, &od);
-                        a.start_file_op(op, |app, ok| if ok { app.reload_visible_panes(); });
+                        a.start_transfer(&paths, &od, false);
                     });
                 }));
                 extras.push(MenuExtra::item("もう一方のペインへ移動", !p2.is_empty(), move || {
                     with_app(|a| {
-                        let op = file_ops::plan_move(&p2, &od2);
-                        a.start_file_op(op, |app, ok| if ok { app.reload_visible_panes(); });
+                        a.start_transfer(&p2, &od2, true);
                     });
                 }));
             }
@@ -231,12 +227,11 @@ pub(super) fn show_pane_context_menu_detached(owner: HWND, idx: usize, screen_pt
             let parent = folder.clone();
             extras.push(MenuExtra::item("フォルダーに展開", true, move || {
                 with_app(|a| {
-                    let dest = combine_path(&parent, &base_name);
                     let main_hwnd = a.hwnd.0 as isize;
                     let tx = a.tx.clone();
                     set_window_text(a.groups[idx].pane.lbl_status, "アーカイブを展開中...");
                     std::thread::spawn(move || {
-                        let res = zip_support::extract_all(&zf, &dest);
+                        let res = zip_support::extract_to_new_folder(&zf, &parent, &base_name);
                         post_ui_callback(main_hwnd, &tx, move || {
                             if let Err(e) = res {
                                 msg_box(HWND(main_hwnd as *mut _), &format!("展開に失敗しました:\n{}", e), "MyFiler", MB_OK | MB_ICONWARNING);
@@ -273,16 +268,15 @@ pub(super) fn show_pane_context_menu_detached(owner: HWND, idx: usize, screen_pt
         let mut intercepted = None::<String>;
         let shown = shell_menu::show(owner, &folder, &items, screen_pt, extended, extras, |verb| {
             let v = verb.to_lowercase();
-            if matches!(v.as_str(), "open" | "opennewtab" | "opennewwindow" | "opennewprocess" | "rename") {
-                if v == "open" && sel.len() == 1 && (sel[0].can_navigate() || zip_support::is_archive(&sel[0].full_path())) {
-                    intercepted = Some(v);
-                    return true;
-                } else if v != "open" {
-                    intercepted = Some(v);
-                    return true;
-                }
+            let ours = match v.as_str() {
+                "open" => sel.len() == 1 && (sel[0].can_navigate() || zip_support::is_archive(&sel[0].full_path())),
+                "opennewtab" | "opennewwindow" | "opennewprocess" | "rename" => true,
+                _ => false,
+            };
+            if ours {
+                intercepted = Some(v);
             }
-            false
+            ours
         });
         if let Some(v) = intercepted {
             with_app(|a| match v.as_str() {

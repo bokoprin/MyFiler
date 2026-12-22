@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -29,6 +30,19 @@ pub const WM_APP_ICONS_UPDATED: u32 = WM_APP + 10;
 
 pub const MIN_ICON_SIZE: i32 = 16;
 pub const MAX_ICON_SIZE: i32 = 48;
+
+/// 種類名が新しく分かるたびに増える番号（種類で並べた一覧の並べ直しに使う）。
+static TYPES_VERSION: AtomicU64 = AtomicU64::new(0);
+
+pub fn types_version() -> u64 {
+    TYPES_VERSION.load(Ordering::Relaxed)
+}
+
+/// 種類名の問い合わせが残っていなければ、現在の番号を返す。
+pub fn settled_types_version() -> Option<u64> {
+    let s = state().lock().ok()?;
+    s.pending_types.is_empty().then(types_version)
+}
 
 struct PendingIconResult {
     generation: u32,
@@ -312,22 +326,32 @@ pub fn write_type_name(e: &FileEntry, out: &mut String) {
         (false, 0)
     };
     if should_query {
-        let _ = shell_worker::post(move || {
+        let ext_key = ext_owned.clone();
+        let posted = shell_worker::post(move || {
             let name = read_type_sync(&ext_owned);
+            let mut added = false;
             if let Ok(mut tm) = type_map().write() {
                 if tm.len() < 1024 {
                     tm.insert(ext_owned.clone(), name.into_boxed_str());
+                    added = true;
                 }
             }
             if let Ok(mut s) = state().lock() {
+                if added {
+                    TYPES_VERSION.fetch_add(1, Ordering::Relaxed);
+                }
                 s.pending_types.remove(&ext_owned);
             }
-            if notify != 0 {
+            // 上限で覚えられなかったときに知らせると、再描画と問い合わせを繰り返してしまう
+            if added && notify != 0 {
                 unsafe {
                     let _ = PostMessageW(HWND(notify as *mut _), WM_APP_ICONS_UPDATED, WPARAM(0), LPARAM(0));
                 }
             }
         });
+        if !posted && let Ok(mut s) = state().lock() {
+            s.pending_types.remove(&ext_key);
+        }
     }
     if ext.len() > 1 {
         for b in ext[1..].bytes() {

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::path::Path;
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -141,7 +141,6 @@ fn system_time_to_filetime(t: SystemTime) -> u64 {
         .saturating_add((dur.subsec_nanos() / 100) as u64)
 }
 
-#[derive(Clone)]
 struct ZipItem {
     name: String,
     is_dir: bool,
@@ -149,20 +148,22 @@ struct ZipItem {
     modified_ft: u64,
 }
 
-#[derive(Clone)]
 struct ZipIndex {
     stamp: u64,
     length: u64,
-    zip_time_ft: u64,
     items: Vec<ZipItem>,
     estimated_bytes: u64,
+}
+
+struct CachedIndex {
+    index: Arc<ZipIndex>,
     last_use: u64,
 }
 
 const CACHE_BUDGET: u64 = 8 * 1024 * 1024;
-static ZIP_CACHE: OnceLock<Mutex<(u64, HashMap<String, ZipIndex>)>> = OnceLock::new();
+static ZIP_CACHE: OnceLock<Mutex<(u64, HashMap<String, CachedIndex>)>> = OnceLock::new();
 
-fn get_index(zip_file: &str, cancel: &AtomicBool) -> Result<ZipIndex, String> {
+fn get_index(zip_file: &str, cancel: &AtomicBool) -> Result<Arc<ZipIndex>, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
@@ -174,12 +175,13 @@ fn get_index(zip_file: &str, cancel: &AtomicBool) -> Result<ZipIndex, String> {
     let cache = ZIP_CACHE.get_or_init(|| Mutex::new((0, HashMap::new())));
     if let Ok(mut guard) = cache.lock() {
         let (clock, map) = &mut *guard;
-        if let Some(c) = map.get_mut(&key) {
-            if c.stamp == stamp && c.length == length {
-                *clock += 1;
-                c.last_use = *clock;
-                return Ok(c.clone());
-            }
+        if let Some(c) = map.get_mut(&key)
+            && c.index.stamp == stamp
+            && c.index.length == length
+        {
+            *clock += 1;
+            c.last_use = *clock;
+            return Ok(Arc::clone(&c.index));
         }
         map.remove(&key);
     }
@@ -189,34 +191,21 @@ fn get_index(zip_file: &str, cancel: &AtomicBool) -> Result<ZipIndex, String> {
     } else {
         read_libarchive_items(zip_file, cancel)?
     };
+    let index = Arc::new(ZipIndex { stamp, length, items, estimated_bytes });
 
-    let mut index = ZipIndex {
-        stamp,
-        length,
-        zip_time_ft: stamp,
-        items,
-        estimated_bytes,
-        last_use: 0,
-    };
-
-    if estimated_bytes <= CACHE_BUDGET {
-        if let Ok(mut guard) = cache.lock() {
-            let (clock, map) = &mut *guard;
-            map.remove(&key);
-            while !map.is_empty()
-                && (map.len() >= 8
-                    || map.values().map(|v| v.estimated_bytes).sum::<u64>() + estimated_bytes > CACHE_BUDGET)
-            {
-                if let Some(oldest_k) = map.iter().min_by_key(|(_, v)| v.last_use).map(|(k, _)| k.clone()) {
-                    map.remove(&oldest_k);
-                } else {
-                    break;
-                }
-            }
-            *clock += 1;
-            index.last_use = *clock;
-            map.insert(key, index.clone());
+    if estimated_bytes <= CACHE_BUDGET
+        && let Ok(mut guard) = cache.lock()
+    {
+        let (clock, map) = &mut *guard;
+        map.remove(&key);
+        while map.len() >= 8
+            || map.values().map(|v| v.index.estimated_bytes).sum::<u64>() + estimated_bytes > CACHE_BUDGET
+        {
+            let Some(oldest) = map.iter().min_by_key(|(_, v)| v.last_use).map(|(k, _)| k.clone()) else { break };
+            map.remove(&oldest);
         }
+        *clock += 1;
+        map.insert(key, CachedIndex { index: Arc::clone(&index), last_use: *clock });
     }
     Ok(index)
 }
@@ -239,9 +228,85 @@ fn read_libarchive_items(file: &str, cancel: &AtomicBool) -> Result<(Vec<ZipItem
     Ok((items, estimated_bytes))
 }
 
+/// 移動しても読み込み済みの内容を捨てないリーダー。
+/// zip クレートは項目ごとに短い見出しへ移動して読むので、BufReader では毎回読み直しになってしまう。
+struct BlockReader<R> {
+    inner: R,
+    /// 次に読む位置と、inner の現在位置
+    pos: u64,
+    inner_pos: u64,
+    /// block には block_start からの内容が入っている
+    block: Vec<u8>,
+    block_start: u64,
+}
+
+impl<R: Read + Seek> BlockReader<R> {
+    const BLOCK: usize = 16 * 1024;
+
+    /// inner は先頭にあること。
+    fn new(inner: R) -> Self {
+        Self { inner, pos: 0, inner_pos: 0, block: Vec::new(), block_start: 0 }
+    }
+
+    fn read_inner(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.inner_pos != self.pos {
+            self.inner_pos = self.inner.seek(SeekFrom::Start(self.pos))?;
+        }
+        let n = self.inner.read(buf)?;
+        self.inner_pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Read + Seek> Read for BlockReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let cached = |r: &Self| {
+            let offset = r.pos.checked_sub(r.block_start).and_then(|o| usize::try_from(o).ok());
+            offset.filter(|&o| o < r.block.len())
+        };
+        let offset = match cached(self) {
+            Some(o) => o,
+            None if buf.len() >= Self::BLOCK => {
+                let n = self.read_inner(buf)?;
+                self.pos += n as u64;
+                return Ok(n);
+            }
+            None => {
+                let mut block = std::mem::take(&mut self.block);
+                block.resize(Self::BLOCK, 0);
+                let n = self.read_inner(&mut block)?;
+                block.truncate(n);
+                self.block = block;
+                self.block_start = self.pos;
+                0
+            }
+        };
+        let n = buf.len().min(self.block.len() - offset);
+        buf[..n].copy_from_slice(&self.block[offset..offset + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Read + Seek> Seek for BlockReader<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.pos = match to {
+            SeekFrom::Start(p) => p,
+            SeekFrom::Current(d) => {
+                self.pos.checked_add_signed(d).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+            }
+            SeekFrom::End(_) => {
+                self.inner_pos = self.inner.seek(to)?;
+                self.inner_pos
+            }
+        };
+        Ok(self.pos)
+    }
+}
+
 fn read_zip_items(zip_file: &str, cancel: &AtomicBool) -> Result<(Vec<ZipItem>, u64), String> {
     let file = File::open(zip_file).map_err(|e| format!("ZIP を開けません: {}", e))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("ZIP の読み込みに失敗: {}", e))?;
+    let mut archive = zip::ZipArchive::new(BlockReader::new(file)).map_err(|e| format!("ZIP の読み込みに失敗: {}", e))?;
     let mut items = Vec::with_capacity(archive.len());
     let mut estimated_bytes = 0u64;
     for i in 0..archive.len() {
@@ -266,12 +331,20 @@ fn read_zip_items(zip_file: &str, cancel: &AtomicBool) -> Result<(Vec<ZipItem>, 
     Ok((items, estimated_bytes))
 }
 
+/// 大文字小文字を区別せずに name が prefix で始まるか（prefix_lower は prefix を小文字化したもの）。
+fn starts_with_ci(name: &str, prefix: &str, prefix_lower: &str) -> bool {
+    match name.as_bytes().get(..prefix.len()) {
+        None => false,
+        Some(head) if head.is_ascii() && prefix.is_ascii() => head.eq_ignore_ascii_case(prefix.as_bytes()),
+        _ => name.to_lowercase().starts_with(prefix_lower),
+    }
+}
+
 /// アーカイブ内のフォルダー（inner = "" ならルート）の直下の項目を返す。
 pub fn enumerate(zip_file: &str, inner: &str, cancel: &AtomicBool) -> Result<Vec<FileEntry>, String> {
     let index = get_index(zip_file, cancel)?;
     let prefix = if inner.is_empty() { String::new() } else { format!("{}/", inner) };
     let prefix_lower = prefix.to_lowercase();
-    let inner_lower = inner.to_lowercase();
     let base_path: Arc<str> = if inner.is_empty() {
         Arc::from(zip_file)
     } else {
@@ -281,28 +354,28 @@ pub fn enumerate(zip_file: &str, inner: &str, cancel: &AtomicBool) -> Result<Vec
     let mut dirs: HashMap<String, (String, u64, bool)> = HashMap::new();
     let mut result = Vec::new();
     let mut found = inner.is_empty();
+    // 同じフォルダーの項目はふつう連続しているので、直前と同じ名前なら登録を省く
+    let mut last_dir = "";
 
     for it in &index.items {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
-        let it_lower = it.name.to_lowercase();
-        if !inner.is_empty() && it_lower == inner_lower && it.is_dir {
+        if it.is_dir && crate::winutil::path_equals(&it.name, inner) {
             found = true;
             continue;
         }
-        if !it_lower.starts_with(&prefix_lower) {
-            continue;
-        }
-        if !it.name.is_char_boundary(prefix.len()) {
+        if !starts_with_ci(&it.name, &prefix, &prefix_lower) || !it.name.is_char_boundary(prefix.len()) {
             continue;
         }
         found = true;
         let rest = &it.name[prefix.len()..];
         if let Some(slash) = rest.find('/') {
             let dn = &rest[..slash];
-            let dn_key = dn.to_lowercase();
-            dirs.entry(dn_key).or_insert_with(|| (dn.to_string(), index.zip_time_ft, false));
+            if dn != last_dir {
+                last_dir = dn;
+                dirs.entry(dn.to_lowercase()).or_insert_with(|| (dn.to_string(), index.stamp, false));
+            }
         } else if it.is_dir {
             let dn_key = rest.to_lowercase();
             let entry = dirs.entry(dn_key).or_insert_with(|| (rest.to_string(), it.modified_ft, true));
@@ -341,7 +414,7 @@ pub fn enumerate(zip_file: &str, inner: &str, cancel: &AtomicBool) -> Result<Vec
 }
 
 struct ExtractWriter {
-    file: File,
+    file: BufWriter<File>,
     written: u64,
     remaining_total: u64,
 }
@@ -381,7 +454,7 @@ fn extract_file(
     let file = OpenOptions::new().write(true).create_new(true).open(&temp)
         .map_err(|e| e.to_string())?;
     let mut writer = ExtractWriter {
-        file,
+        file: BufWriter::with_capacity(64 * 1024, file),
         written: 0,
         remaining_total: EXTRACT_MAX_TOTAL_BYTES.saturating_sub(*total_written),
     };
@@ -397,175 +470,159 @@ fn extract_file(
     result
 }
 
+/// 展開先フォルダー。書き込み先が必ずその中に収まることを確かめながら 1 ファイルずつ書く。
+struct Dest<'a> {
+    dir: &'a str,
+    root_prefix: String,
+    /// 直前に作成・確認した親フォルダー（同じフォルダーのファイルが続くとき確認を省く）
+    checked_parent: PathBuf,
+    total_written: u64,
+}
+
+impl<'a> Dest<'a> {
+    fn new(dir: &'a str) -> Result<Self, String> {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let root_prefix = canonical_dir_prefix(Path::new(dir))
+            .ok_or_else(|| "展開先フォルダーを確認できません".to_string())?;
+        Ok(Self { dir, root_prefix, checked_parent: PathBuf::new(), total_written: 0 })
+    }
+
+    fn create_dir(&self, rel: &str) {
+        let _ = fs::create_dir_all(combine_path(self.dir, rel));
+    }
+
+    fn write(&mut self, rel: &str, write_entry: impl FnOnce(&mut ExtractWriter) -> Result<(), String>) -> Result<(), String> {
+        let target = PathBuf::from(combine_path(self.dir, rel));
+        if let Some(parent) = target.parent()
+            && parent != self.checked_parent
+        {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            if !is_under_dest_root(parent, &self.root_prefix) {
+                return Err(format!("展開先が不正です: {}", rel));
+            }
+            self.checked_parent = parent.to_path_buf();
+        }
+        extract_file(&target, &mut self.total_written, write_entry)
+    }
+}
+
+/// 展開する項目の選択（None なら全部）。選んだ項目の名前から始まる相対パスに直す。
+struct Picks(Option<HashMap<String, usize>>);
+
+impl Picks {
+    fn new(inner_paths: &[String]) -> Self {
+        Self(Some(inner_paths.iter().map(|p| (p.to_lowercase(), leaf_start(p))).collect()))
+    }
+
+    /// 選ばれた項目そのものか、その中の項目なら、展開先での相対パスを返す。
+    fn target_rel(&self, name: &str) -> Option<String> {
+        let name = name.trim_end_matches('/');
+        let cut = match &self.0 {
+            None => 0,
+            Some(cuts) => {
+                let lower = name.to_lowercase();
+                *cuts
+                    .get(&lower)
+                    .or_else(|| lower.match_indices('/').find_map(|(i, _)| cuts.get(&lower[..i])))?
+            }
+        };
+        sanitize_rel_path(name.get(cut..)?)
+    }
+}
+
+fn leaf_start(inner: &str) -> usize {
+    inner.rfind('/').map_or(0, |i| i + 1)
+}
+
+fn extract_picked(archive_file: &str, picks: &Picks, dest_dir: &str) -> Result<(), String> {
+    let mut dest = Dest::new(dest_dir)?;
+    if is_zip_format(archive_file) {
+        extract_zip(archive_file, picks, &mut dest)
+    } else {
+        extract_libarchive(archive_file, picks, &mut dest)
+    }
+}
+
 /// アーカイブ内の選択項目を dest_dir へ展開し、展開したトップレベルパスのリストを返す。
-pub fn extract(zip_file: &str, inner_paths: &[String], dest_dir: &str) -> Result<Vec<String>, String> {
-    fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
-    let dest_root = canonical_dir_prefix(Path::new(dest_dir))
-        .ok_or_else(|| "展開先フォルダーを確認できません".to_string())?;
-
-    if !is_zip_format(zip_file) {
-        return extract_libarchive(zip_file, Some(inner_paths), dest_dir, &dest_root);
-    }
-    let file = File::open(zip_file).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-    let names: Vec<String> = (0..archive.len())
-        .filter_map(|i| archive.by_index_raw(i).ok().map(|e| decode_zip_name(e.name_raw()).replace('\\', "/")))
-        .collect();
-
-    let mut result = Vec::new();
-    let mut total_written = 0u64;
-    for inner in inner_paths {
-        let inner_lower = inner.to_lowercase();
-        let prefix_lower = format!("{}/", inner_lower);
-        let cut = inner.rfind('/').map(|i| i + 1).unwrap_or(0);
-        let Some(top_rel) = sanitize_rel_path(&inner[cut..]) else {
-            continue;
-        };
-        let top = combine_path(dest_dir, &top_rel);
-        result.push(top.clone());
-
-        for (idx, raw_name) in names.iter().enumerate() {
-            let n = raw_name.trim_end_matches('/');
-            let n_lower = n.to_lowercase();
-            if n_lower != inner_lower && !n_lower.starts_with(&prefix_lower) {
-                continue;
-            }
-            if cut > n.len() || !n.is_char_boundary(cut) {
-                continue;
-            }
-            let Some(rel) = sanitize_rel_path(&n[cut..]) else {
-                continue;
-            };
-            let target = combine_path(dest_dir, &rel);
-            if raw_name.ends_with('/') {
-                let _ = fs::create_dir_all(&target);
-                continue;
-            }
-            if let Some(parent) = Path::new(&target).parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                if !is_under_dest_root(parent, &dest_root) {
-                    return Err(format!("展開先が不正です: {}", raw_name));
-                }
-            }
-            let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
-            extract_file(Path::new(&target), &mut total_written, |out| {
-                io::copy(&mut entry, out).map(|_| ()).map_err(|e| e.to_string())
-            })?;
-        }
-        if !Path::new(&top).exists() {
-            let _ = fs::create_dir_all(&top);
-        }
-    }
-    Ok(result)
-}
-
-/// アーカイブ全体を dest_dir へ展開する。
-pub fn extract_all(zip_file: &str, dest_dir: &str) -> Result<(), String> {
-    fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
-    let dest_root = canonical_dir_prefix(Path::new(dest_dir))
-        .ok_or_else(|| "展開先フォルダーを確認できません".to_string())?;
-    if !is_zip_format(zip_file) {
-        return extract_libarchive(zip_file, None, dest_dir, &dest_root).map(|_| ());
-    }
-    let file = File::open(zip_file).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-    let mut total_written = 0u64;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let raw_name = decode_zip_name(entry.name_raw()).replace('\\', "/");
-        let Some(rel) = sanitize_rel_path(&raw_name) else {
-            continue;
-        };
-        let target = combine_path(dest_dir, &rel);
-        if raw_name.ends_with('/') {
-            let _ = fs::create_dir_all(&target);
-        } else {
-            if let Some(parent) = Path::new(&target).parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                if !is_under_dest_root(parent, &dest_root) {
-                    return Err(format!("展開先が不正です: {}", raw_name));
-                }
-            }
-            extract_file(Path::new(&target), &mut total_written, |out| {
-                io::copy(&mut entry, out).map(|_| ()).map_err(|e| e.to_string())
-            })?;
-        }
-    }
-    Ok(())
-}
-
-/// libarchive で読む形式の展開。inner_paths が None なら全部。
-fn extract_libarchive(file: &str, inner_paths: Option<&[String]>, dest_dir: &str, dest_root: &str) -> Result<Vec<String>, String> {
-    let selected = inner_paths.unwrap_or(&[]);
-    let picks: Vec<(String, usize)> = selected
+pub fn extract(archive_file: &str, inner_paths: &[String], dest_dir: &str) -> Result<Vec<String>, String> {
+    extract_picked(archive_file, &Picks::new(inner_paths), dest_dir)?;
+    let mut tops: Vec<String> = inner_paths
         .iter()
-        .map(|p| (p.to_lowercase(), p.rfind('/').map(|i| i + 1).unwrap_or(0)))
+        .filter_map(|p| sanitize_rel_path(&p[leaf_start(p)..]))
+        .map(|rel| combine_path(dest_dir, &rel))
         .collect();
-    let mut result: Vec<String> = selected
-        .iter()
-        .filter_map(|p| {
-            let cut = p.rfind('/').map(|i| i + 1).unwrap_or(0);
-            sanitize_rel_path(&p[cut..]).map(|rel| combine_path(dest_dir, &rel))
-        })
-        .collect();
-    let mut rd = crate::libarchive::Reader::open(file)?;
-    let mut first_err: Option<String> = None;
-    let mut total_written = 0u64;
-    while let Some(e) = rd.next() {
-        let e = e?;
-        let lower = e.name.to_lowercase();
-        let cut = if inner_paths.is_none() {
-            Some(0)
-        } else {
-            picks
-                .iter()
-                .find(|(p, _)| lower == *p || (lower.starts_with(p.as_str()) && lower.as_bytes().get(p.len()) == Some(&b'/')))
-                .map(|(_, c)| *c)
-        };
-        let Some(cut) = cut else { continue };
-        if cut > e.name.len() || !e.name.is_char_boundary(cut) {
-            continue;
-        }
-        let Some(rel) = sanitize_rel_path(&e.name[cut..]) else {
-            continue;
-        };
-        let target = combine_path(dest_dir, &rel);
-        if e.is_dir {
-            let _ = fs::create_dir_all(&target);
-            continue;
-        }
-        if let Some(parent) = Path::new(&target).parent() {
-            if let Err(err) = fs::create_dir_all(parent) {
-                first_err.get_or_insert(err.to_string());
-                continue;
-            }
-            if !is_under_dest_root(parent, dest_root) {
-                first_err.get_or_insert_with(|| format!("展開先が不正です: {}", e.name));
-                continue;
-            }
-        }
-        if e.size > EXTRACT_MAX_FILE_BYTES {
-            first_err.get_or_insert_with(|| "展開後のファイルサイズが上限（512MB）を超えています".into());
-            continue;
-        }
-        let remaining = EXTRACT_MAX_TOTAL_BYTES - total_written;
-        if e.size > remaining {
-            return Err("展開後の合計サイズが上限（2 GiB）を超えています".into());
-        }
-        if let Err(err) = extract_file(Path::new(&target), &mut total_written, |out| rd.copy_data(out)) {
-            first_err.get_or_insert(err);
-        }
-    }
-    if let Some(err) = first_err {
-        return Err(err);
-    }
-    for top in &result {
+    tops.dedup();
+    for top in &tops {
         if !Path::new(top).exists() {
             let _ = fs::create_dir_all(top);
         }
     }
-    result.dedup();
-    Ok(result)
+    Ok(tops)
+}
+
+/// アーカイブ全体を parent の下の新しいフォルダーへ展開する。
+/// 同じ名前のものが既にあれば「名前 (2)」のように番号を付け、既存のファイルには触れない。
+pub fn extract_to_new_folder(archive_file: &str, parent: &str, base_name: &str) -> Result<(), String> {
+    let mut n = 1u32;
+    let dest = loop {
+        let name = if n == 1 { base_name.to_string() } else { format!("{} ({})", base_name, n) };
+        let dest = combine_path(parent, &name);
+        match fs::create_dir(&dest) {
+            Ok(()) => break dest,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 10_000 => n += 1,
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let result = extract_picked(archive_file, &Picks(None), &dest);
+    if result.is_err() {
+        // 何も展開できなかったときだけ、作ったフォルダーを消す（空でなければ失敗して残る）
+        let _ = fs::remove_dir(&dest);
+    }
+    result
+}
+
+fn extract_zip(file: &str, picks: &Picks, dest: &mut Dest) -> Result<(), String> {
+    let file = File::open(file).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(BlockReader::new(file)).map_err(|e| e.to_string())?;
+    for i in 0..archive.len() {
+        let name = {
+            let entry = archive.by_index_raw(i).map_err(|e| e.to_string())?;
+            decode_zip_name(entry.name_raw()).replace('\\', "/")
+        };
+        let Some(rel) = picks.target_rel(&name) else { continue };
+        if name.ends_with('/') {
+            dest.create_dir(&rel);
+            continue;
+        }
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        dest.write(&rel, |out| io::copy(&mut entry, out).map(|_| ()).map_err(|e| e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// libarchive で読む形式の展開。読めない項目があっても残りを展開し、最初のエラーを返す。
+fn extract_libarchive(file: &str, picks: &Picks, dest: &mut Dest) -> Result<(), String> {
+    let mut rd = crate::libarchive::Reader::open(file)?;
+    let mut first_err: Option<String> = None;
+    while let Some(e) = rd.next() {
+        let e = e?;
+        let Some(rel) = picks.target_rel(&e.name) else { continue };
+        if e.is_dir {
+            dest.create_dir(&rel);
+            continue;
+        }
+        if e.size > EXTRACT_MAX_FILE_BYTES {
+            first_err.get_or_insert_with(|| "展開後のファイルサイズが上限（512 MiB）を超えています".into());
+            continue;
+        }
+        if e.size > EXTRACT_MAX_TOTAL_BYTES - dest.total_written {
+            return Err("展開後の合計サイズが上限（2 GiB）を超えています".into());
+        }
+        if let Err(err) = dest.write(&rel, |out| rd.copy_data(out)) {
+            first_err.get_or_insert(err);
+        }
+    }
+    first_err.map_or(Ok(()), Err)
 }
 
 fn temp_root() -> String {
@@ -583,14 +640,11 @@ pub fn cleanup_temp() {
     let cutoff = SystemTime::now().checked_sub(Duration::from_secs(86_400));
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            if let (Some(c), Ok(meta)) = (cutoff, entry.metadata()) {
-                if let Ok(mtime) = meta.modified() {
-                    if mtime < c {
-                        let _ = fs::remove_dir_all(&path);
-                    }
-                }
-            }
+        if path.is_dir()
+            && let (Some(cutoff), Ok(mtime)) = (cutoff, entry.metadata().and_then(|m| m.modified()))
+            && mtime < cutoff
+        {
+            let _ = fs::remove_dir_all(&path);
         }
     }
 }
@@ -645,6 +699,72 @@ mod tests {
         fs::remove_dir(&root).unwrap();
     }
 
+    #[test]
+    fn block_reader_matches_plain_reader() {
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i * 7 / 3) as u8).collect();
+        let mut plain = io::Cursor::new(data.clone());
+        let mut block = BlockReader::new(io::Cursor::new(data));
+        let mut seed = 1u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 8) % n
+        };
+        for _ in 0..3000 {
+            let to = match next(4) {
+                0 => SeekFrom::Start(next(110_000) as u64),
+                1 => SeekFrom::End(-(next(100_000) as i64)),
+                2 => SeekFrom::Current(next(300) as i64),
+                _ => SeekFrom::Current(0),
+            };
+            assert_eq!(plain.seek(to).unwrap(), block.seek(to).unwrap());
+            let len = if next(8) == 0 { next(40_000) } else { next(200) } as u64;
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            Read::by_ref(&mut plain).take(len).read_to_end(&mut a).unwrap();
+            Read::by_ref(&mut block).take(len).read_to_end(&mut b).unwrap();
+            assert!(a == b);
+        }
+    }
+
+    #[test]
+    fn zip_extracts_picked_items_and_keeps_existing_folder() {
+        let root = std::env::temp_dir().join(format!("myfiler-zip-test-{}-{}", std::process::id(), tick_ms()));
+        fs::create_dir(&root).unwrap();
+        let arc = root.join("t.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&arc).unwrap());
+        for (name, body) in [("Docs/a.txt", "a"), ("Docs/in/b.txt", "b"), ("Docs2/c.txt", "c"), ("d.txt", "d")] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let arc_s = arc.to_string_lossy().to_string();
+        let root_s = root.to_string_lossy().to_string();
+
+        let list = |inner: &str| {
+            let mut v: Vec<String> = enumerate(&arc_s, inner, &AtomicBool::new(false)).unwrap().into_iter().map(|e| e.name).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(list(""), ["Docs", "Docs2", "d.txt"]);
+        assert_eq!(list("docs"), ["a.txt", "in"]);
+        assert!(enumerate(&arc_s, "none", &AtomicBool::new(false)).is_err());
+
+        let out = root.join("out");
+        let out_s = out.to_string_lossy().to_string();
+        let tops = extract(&arc_s, &["Docs".to_string(), "d.txt".to_string()], &out_s).unwrap();
+        assert_eq!(tops, [combine_path(&out_s, "Docs"), combine_path(&out_s, "d.txt")]);
+        assert_eq!(fs::read_to_string(out.join("Docs").join("in").join("b.txt")).unwrap(), "b");
+        assert!(!out.join("Docs2").exists());
+
+        // 同名のフォルダーがあれば別の名前で展開し、中のファイルは変えない
+        fs::create_dir(root.join("t")).unwrap();
+        fs::write(root.join("t").join("d.txt"), b"mine").unwrap();
+        extract_to_new_folder(&arc_s, &root_s, "t").unwrap();
+        assert_eq!(fs::read_to_string(root.join("t").join("d.txt")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(root.join("t (2)").join("d.txt")).unwrap(), "d");
+        assert_eq!(fs::read_to_string(root.join("t (2)").join("Docs2").join("c.txt")).unwrap(), "c");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// Windows 標準の tar.exe で 7z を作り、一覧と展開ができることを確かめる。
     #[test]
     fn seven_zip_list_and_extract() {
@@ -686,10 +806,9 @@ mod tests {
         assert_eq!(tops, vec![combine_path(&out, "深い")]);
         assert_eq!(fs::read_to_string(Path::new(&out).join("深い").join("b.txt")).unwrap(), "日本語");
 
-        let all = root.join("all").to_string_lossy().to_string();
-        extract_all(&arc_s, &all).unwrap();
-        assert_eq!(fs::read_to_string(Path::new(&all).join("a.txt")).unwrap(), "hello");
-        assert!(Path::new(&all).join("sub").join("深い").join("b.txt").is_file());
+        extract_to_new_folder(&arc_s, &root.to_string_lossy(), "all").unwrap();
+        assert_eq!(fs::read_to_string(root.join("all").join("a.txt")).unwrap(), "hello");
+        assert!(root.join("all").join("sub").join("深い").join("b.txt").is_file());
         let _ = fs::remove_dir_all(&root);
     }
 }

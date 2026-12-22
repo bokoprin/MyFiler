@@ -96,7 +96,7 @@ impl AppWindow {
                     return;
                 }
                 post_ui_callback(main_hwnd, &tx, move || {
-                    with_app(|app| app.navigate_failed(pane_idx, ver, &target, quiet, exists));
+                    with_app(|app| app.navigate_failed(pane_idx, ver, &target, quiet));
                 });
                 return;
             }
@@ -122,17 +122,11 @@ impl AppWindow {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            // COL_TYPE / COL_LOCATION 以外はバックグラウンドで事前ソートして UI スレッドのソート時間を 0ms にする
-            let pre_sorted = if sort_col != COL_TYPE && sort_col != COL_LOCATION {
-                if let Ok((ref mut entries, _, _)) = res {
-                    entries.sort_by(|a, b| compare_entries(a, b, sort_col, sort_asc));
-                    Some((sort_col, sort_asc))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            // UI スレッドを止めないよう、並べ替えもここで済ませる
+            let pre_sorted = res
+                .as_mut()
+                .ok()
+                .map(|(entries, _, _)| ((sort_col, sort_asc), sort_entries(entries, sort_col, sort_asc)));
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
@@ -161,7 +155,6 @@ impl AppWindow {
         ver: u64,
         target: &str,
         quiet: bool,
-        exists: bool,
     ) {
         let pane = &mut self.groups[pane_idx].pane;
         if pane.nav_version != ver {
@@ -179,7 +172,6 @@ impl AppWindow {
                 MB_OK | MB_ICONWARNING,
             );
         } else if self.startup_path.as_deref() == Some(target)
-            && !exists
             && pane.current_path.is_empty()
         {
             // コントロールパネル等の特殊フォルダーは標準エクスプローラーへ
@@ -198,7 +190,7 @@ impl AppWindow {
         select_name: Option<String>,
         quiet: bool,
         res: crate::file_pane::LoadedEntries,
-        pre_sorted: Option<(usize, bool)>,
+        pre_sorted: Option<((usize, bool), u64)>,
     ) {
         let auto = mode == Navigation::Automatic;
         let pane = &mut self.groups[pane_idx].pane;
@@ -206,9 +198,12 @@ impl AppWindow {
             return;
         }
         pane.load_cancel = None;
-        if auto && pane.renaming_index.is_some() {
-            pane.reload_pending = true;
-            return;
+        if pane.renaming.is_some() {
+            if auto || path_equals(&pane.current_path, &target) {
+                pane.reload_pending = true;
+                return;
+            }
+            pane.discard_rename();
         }
         match res {
             Ok((mut entries, zip_file, watch)) => {
@@ -217,9 +212,9 @@ impl AppWindow {
                 let was_search = pane.search.is_some();
                 pane.end_search();
                 let changed = was_search || !path_equals(&pane.current_path, &target);
-                let deferred = pane.deferred_selection.take();
-                let selection = (!changed && select_name.is_none())
-                    .then(|| deferred.unwrap_or_else(|| (pane.selected_keys(), pane.focus_key())));
+                let deferred = pane.deferred_view.take();
+                let selection = (!changed && select_name.is_none() && deferred.is_none())
+                    .then(|| (pane.selected_keys(), pane.focus_key()));
                 if changed && !prev.is_empty() && !path_equals(&prev, &target) {
                     mode.commit(&mut pane.back_stack, &mut pane.forward_stack, prev);
                 }
@@ -229,8 +224,15 @@ impl AppWindow {
                 pane.current_path = target.clone();
                 pane.zip_file = zip_file;
                 pane.all_entries = entries;
-                pane.sorted_state =
-                    pre_sorted.filter(|&(col, _)| changed || col != crate::entry::COL_SIZE);
+                pane.reload_pending = false;
+                pane.rebuild_pending = false;
+                pane.sorted_state = None;
+                if let Some((order, types_version)) = pre_sorted
+                    && (changed || order.0 != crate::entry::COL_SIZE)
+                {
+                    pane.sorted_state = Some(order);
+                    pane.types_version = types_version;
+                }
                 if changed || pane.folder_size_cancel.is_none() {
                     pane.folder_size_status = None;
                 }
@@ -250,6 +252,9 @@ impl AppWindow {
                 }
                 if let Some((keys, focus)) = selection {
                     pane.refresh_view(&keys, focus.as_deref());
+                    pane.update_buttons();
+                } else if let Some(view) = deferred.filter(|_| !changed && select_name.is_none()) {
+                    pane.restore_deferred_view(view);
                     pane.update_buttons();
                 } else {
                     pane.set_address(&target);
@@ -311,7 +316,7 @@ impl AppWindow {
         if pane.current_path.is_empty() {
             return;
         }
-        if pane.renaming_index.is_some() {
+        if pane.renaming.is_some() {
             pane.reload_pending = true;
             return;
         }
@@ -357,7 +362,7 @@ impl AppWindow {
     pub(super) fn poll_directory(&mut self, idx: usize, now: u64) {
         use crate::directory_watch::Changes;
         let pane = &mut self.groups[idx].pane;
-        if !pane.visible || pane.load_cancel.is_some() || pane.renaming_index.is_some() {
+        if !pane.visible || pane.load_cancel.is_some() || pane.renaming.is_some() {
             return;
         }
         let Some(changes) = pane.watcher.as_mut().and_then(|w| w.poll(now)) else {
@@ -386,7 +391,7 @@ impl AppWindow {
                         return;
                     }
                     pane.load_cancel = None;
-                    if pane.renaming_index.is_some() || delta.is_none() {
+                    if pane.renaming.is_some() || delta.is_none() {
                         if let Some(w) = &mut pane.watcher {
                             w.rescan();
                         }

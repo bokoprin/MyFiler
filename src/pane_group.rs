@@ -205,7 +205,12 @@ impl PaneGroup {
 
     pub fn save_current_tab(&mut self) {
         if self.selected < self.tabs.len() {
-            self.tabs[self.selected] = self.pane.capture_session();
+            let mut session = self.pane.capture_session();
+            if session.path.is_empty() {
+                // まだ開けていないタブ（オフラインの共有など）は、開こうとした場所を残す
+                session.path = std::mem::take(&mut self.tabs[self.selected].path);
+            }
+            self.tabs[self.selected] = session;
             // 裏タブの一覧キャッシュはペイン全体で 8MiB まで
             let mut budget: usize = 8 * 1024 * 1024;
             let mut order: Vec<(usize, u64)> = self
@@ -236,6 +241,13 @@ impl PaneGroup {
             self.tabs.push(TabSession::new(home.to_string(), 0, true));
         }
         self.selected = selected_index.min(self.tabs.len() - 1);
+        // 最初の読み込みから、覚えていた並び順で表示する（「場所」列は検索結果だけのもの）
+        for tab in self.tabs.iter_mut().filter(|t| t.sort_col >= crate::file_pane::COL_LOCATION) {
+            tab.sort_col = crate::entry::COL_NAME;
+        }
+        self.pane.sort_col = self.tabs[self.selected].sort_col;
+        self.pane.sort_asc = self.tabs[self.selected].sort_asc;
+        self.pane.update_sort_header();
         self.sync_tab_headers();
     }
 
@@ -258,12 +270,7 @@ impl PaneGroup {
         }
         let was_current = index == self.selected;
         let removed = self.tabs.remove(index);
-        if !removed.path.is_empty() {
-            self.closed_paths.push(removed.path);
-            if self.closed_paths.len() > 20 {
-                self.closed_paths.remove(0);
-            }
-        }
+        self.remember_closed(removed.path);
         if self.selected >= self.tabs.len() {
             self.selected = self.tabs.len() - 1;
         } else if index < self.selected {
@@ -271,6 +278,31 @@ impl PaneGroup {
         }
         self.sync_tab_headers();
         was_current
+    }
+
+    /// keep 以外のタブを閉じる。閉じたタブは「閉じたタブを開く」で戻せる。表示の切り替えが必要なら true。
+    pub fn close_others(&mut self, keep: usize) -> bool {
+        if keep >= self.tabs.len() {
+            return false;
+        }
+        let was_current = keep == self.selected;
+        let kept = self.tabs.remove(keep);
+        for closed in std::mem::replace(&mut self.tabs, vec![kept]) {
+            self.remember_closed(closed.path);
+        }
+        self.selected = 0;
+        self.sync_tab_headers();
+        !was_current
+    }
+
+    fn remember_closed(&mut self, path: String) {
+        if path.is_empty() {
+            return;
+        }
+        self.closed_paths.push(path);
+        if self.closed_paths.len() > 20 {
+            self.closed_paths.remove(0);
+        }
     }
 
     pub fn move_tab(&mut self, from: usize, to: usize) {
@@ -336,7 +368,9 @@ impl PaneGroup {
 
     pub fn get_pane_states(&mut self) -> Vec<PaneState> {
         if self.visible && let Some(tab) = self.tabs.get_mut(self.selected) {
-            tab.path.clone_from(&self.pane.current_path);
+            if !self.pane.current_path.is_empty() {
+                tab.path.clone_from(&self.pane.current_path);
+            }
             tab.sort_col = self.pane.sort_col;
             tab.sort_asc = self.pane.sort_asc;
         }

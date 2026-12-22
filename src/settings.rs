@@ -85,8 +85,6 @@ pub struct Settings {
     pub shortcut_version: i32,
     #[serde(default = "default_zoom_percent")]
     pub content_zoom_percent: i32,
-    #[serde(default = "default_zoom_percent")]
-    pub menu_zoom_percent: i32,
     #[serde(default = "default_active_tab_color")]
     pub active_tab_color: u32,
     #[serde(default = "default_zoom_step")]
@@ -128,7 +126,6 @@ impl Default for Settings {
             shortcut_keys: HashMap::new(),
             shortcut_version: 2,
             content_zoom_percent: 100,
-            menu_zoom_percent: 100,
             active_tab_color: default_active_tab_color(),
             zoom_step: 10,
             everything_path: String::new(),
@@ -249,7 +246,7 @@ impl Settings {
                 self.shortcut_keys.remove("AddressF4");
             }
             for keys in self.shortcut_keys.values_mut() {
-                keys.retain(|&k| shortcuts::menu_zoom_direction(k) == 0);
+                keys.retain(|&k| shortcuts::zoom_direction(k) == 0);
             }
             let explicit: HashSet<i32> = self.shortcut_keys.values().flatten().copied().collect();
             for item in shortcuts::ALL_SHORTCUTS {
@@ -272,7 +269,6 @@ impl Settings {
             }
         }
         self.content_zoom_percent = self.content_zoom_percent.clamp(50, 300);
-        self.menu_zoom_percent = self.menu_zoom_percent.clamp(50, 300);
         if self.active_tab_color > 0x00FFFFFF {
             self.active_tab_color = default_active_tab_color();
         }
@@ -310,7 +306,6 @@ impl Settings {
                 }
                 if !save_zoom {
                     to_save.content_zoom_percent = latest.content_zoom_percent;
-                    to_save.menu_zoom_percent = latest.menu_zoom_percent;
                 }
                 if !save_column_widths {
                     to_save.list_column_widths = latest.list_column_widths;

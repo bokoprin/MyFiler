@@ -25,17 +25,19 @@ use windows::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveCli
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetCapture, ReleaseCapture, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetAsyncKeyState, GetFocus, GetKeyState, SetCapture, ReleaseCapture, SetFocus, VK_CONTROL, VK_LBUTTON, VK_MENU,
+    VK_RBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::computer::{self, COMPUTER_PATH};
 use crate::dialogs;
 use crate::drop_rules::{self, DROPEFFECT_MOVE};
-use crate::entry::{compare_entries, FileEntry, COL_TYPE};
+use crate::dir_reader;
+use crate::entry::FileEntry;
 use crate::external_apps;
 use crate::file_ops::{self, msg_box};
 use crate::file_pane::{
-    load_entries_sync_or_zip, parent_or_computer, FilePane, COL_LOCATION, OFF_ADDRESS,
+    load_entries_sync_or_zip, parent_or_computer, sort_entries, FilePane, OFF_ADDRESS,
     OFF_BACK, OFF_FILTER, OFF_FWD, OFF_REFRESH, OFF_SEARCH_OPTS, OFF_UP,
 };
 use crate::search::{self, Matcher, SearchInfo, SearchOptions};
@@ -628,6 +630,25 @@ impl AppWindow {
         self.groups[1].pane.show_hidden = self.settings.show_hidden;
         self.reload_visible_panes();
         self.sync_menu_checks();
+        self.tree.refresh_loaded(self.settings.show_hidden, &self.tx, |found| {
+            with_app(|a| {
+                a.tree.apply_refreshed(found);
+                a.sync_tree();
+            });
+        });
+    }
+
+    /// 選択の変化をステータスに反映する。まとめて選択すると通知が大量に届くので、1 回にまとめる。
+    fn queue_status_update(&mut self, idx: usize) {
+        if std::mem::replace(&mut self.groups[idx].pane.status_queued, true) {
+            return;
+        }
+        post_ui_callback(self.hwnd.0 as isize, &self.tx, move || {
+            with_app(|a| {
+                a.groups[idx].pane.status_queued = false;
+                a.groups[idx].pane.update_status();
+            });
+        });
     }
 
     fn save_all_on_close(&mut self) {
@@ -652,8 +673,7 @@ impl AppWindow {
         self.settings.save(false, false, false);
     }
 
-    /// 切り取り中のファイルを別スレッドで読み取り、両ペインの表示に反映する。
-    /// クリップボードの読み取りはコピー元の応答待ちで数秒止まることがあるため UI スレッドでは行わない。
+    /// 最初の描画の後に、ツリーの構築やドロップ先の登録など急がない準備を行う。
     fn run_deferred_init(&mut self) {
         if self.deferred_done {
             return;
@@ -721,6 +741,18 @@ impl AppWindow {
         let now = tick_ms();
         // 絞り込みデバウンス (150ms)
         for i in 0..2 {
+            let pane = &mut self.groups[i].pane;
+            pane.settle_inline_edits();
+            if pane.renaming.is_none() {
+                // 名前の変更中に延ばしていた更新
+                if std::mem::take(&mut pane.rebuild_pending) {
+                    pane.refresh_view_in_place();
+                }
+                if std::mem::take(&mut pane.reload_pending) {
+                    self.reload_pane(i);
+                }
+            }
+            self.groups[i].pane.resort_by_new_types();
             if let Some(t) = self.groups[i].pane.filter_dirty_since {
                 if now.saturating_sub(t) >= 150 {
                     self.groups[i].pane.filter_dirty_since = None;
@@ -1222,7 +1254,8 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
             let mut result_override: Option<LRESULT> = None;
             let mut pending_drag: Option<Vec<String>> = None;
-            let mut pending_rename: Option<(usize, usize, String, String, bool)> = None;
+            let mut pending_archive_drag: Option<ArchiveDrag> = None;
+            let mut pending_rename: Option<(usize, String, String)> = None;
             with_app(|a| {
                 // タブ切り替え
                 for g in 0..2 {
@@ -1293,7 +1326,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                                 a.open_selected(g);
                             }
                             LVN_ITEMCHANGED | LVN_ODSTATECHANGED => {
-                                a.groups[g].pane.update_status();
+                                a.queue_status_update(g);
                             }
                             NM_SETFOCUS => {
                                 a.set_active_group(g);
@@ -1314,44 +1347,30 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                             }
                             LVN_BEGINLABELEDITW => {
                                 // F2 / 右クリックからの開始のみ許可し、クリック誤爆による編集開始を防ぐ
-                                let allow = a.groups[g].pane.renaming_index.is_some();
+                                let allow = a.groups[g].pane.renaming.is_some();
                                 result_override = Some(LRESULT(if allow { 0 } else { 1 }));
                             }
                             LVN_ENDLABELEDITW => {
                                 let disp = unsafe { &*(lparam.0 as *const NMLVDISPINFOW) };
-                                let renaming = a.groups[g].pane.renaming_index.take();
-                                let reload_after = std::mem::take(&mut a.groups[g].pane.reload_pending);
-                                if let Some(vi) = renaming {
-                                    if !disp.item.pszText.0.is_null() {
-                                        let new_name = unsafe { crate::winutil::from_pwstr(disp.item.pszText) };
-                                        let new_name = new_name.trim().to_string();
-                                        if let Some(&ei) = a.groups[g].pane.view.get(vi) {
-                                            let old_entry = &a.groups[g].pane.all_entries[ei];
-                                            if !new_name.is_empty() && new_name != old_entry.name {
-                                                pending_rename = Some((g, ei, old_entry.full_path(), new_name, reload_after));
-                                                return;
-                                            }
-                                        }
+                                // 編集中に延ばしていた更新は on_timer が行う
+                                if let Some(target) = a.groups[g].pane.renaming.take()
+                                    && !disp.item.pszText.0.is_null()
+                                {
+                                    let new_name = unsafe { crate::winutil::from_pwstr(disp.item.pszText) }.trim().to_string();
+                                    if !new_name.is_empty() && new_name != target.name {
+                                        pending_rename = Some((g, target.path, new_name));
                                     }
-                                }
-                                if reload_after {
-                                    a.reload_pane(g);
                                 }
                             }
                             LVN_BEGINDRAG => {
                                 let pane = &a.groups[g].pane;
-                                let sel: Vec<FileEntry> = pane.selected_entries().into_iter().cloned().collect();
-                                if !sel.is_empty() {
-                                    let paths: Vec<String> = if let Some(zf) = &pane.zip_file {
-                                        let inners: Vec<String> = sel.iter().filter_map(|e| e.zip_inner.as_deref().map(str::to_string)).collect();
-                                        let tmp = zip_support::new_temp_dir();
-                                        zip_support::extract(zf, &inners, &tmp).unwrap_or_default()
-                                    } else {
-                                        sel.into_iter().filter(|e| e.location_path.is_none()).map(|e| e.full_path()).collect()
-                                    };
-                                    if !paths.is_empty() {
-                                        pending_drag = Some(paths);
+                                if let Some(archive) = pane.zip_file.clone() {
+                                    let inners = pane.selected_inner_paths();
+                                    if !inners.is_empty() {
+                                        pending_archive_drag = Some(ArchiveDrag { pane_idx: g, archive, inners });
                                     }
+                                } else {
+                                    pending_drag = Some(pane.selected_file_paths()).filter(|p| !p.is_empty());
                                 }
                             }
                             _ => {}
@@ -1371,18 +1390,14 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     }
                 }
             });
-            if let Some((g, ei, old_path, new_name, reload_after)) = pending_rename {
+            if let Some((g, old_path, new_name)) = pending_rename {
                 let invalid = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
                 if new_name.chars().any(|c| invalid.contains(&c)) {
                     msg_box(hwnd, "ファイル名に使えない文字が含まれています。", "名前の変更", MB_OK | MB_ICONWARNING);
-                    if reload_after {
-                        with_app(|a| a.reload_pane(g));
-                    }
                 } else if file_ops::rename_item(hwnd, &old_path, &new_name) {
                     with_app(|a| {
                         if a.groups[g].pane.search.is_some() {
                             let p = &mut a.groups[g].pane;
-                            let _ = ei;
                             if let Some(e) = p.all_entries.iter_mut().find(|e| path_equals(&e.full_path(), &old_path)) {
                                 e.name = new_name.clone();
                                 p.sorted_state = None;
@@ -1392,15 +1407,19 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                             }
                             return;
                         }
+                        // 確認画面などの間に別の場所へ移っていたら、そのままにする
                         let dir = a.groups[g].pane.current_path.clone();
-                        a.navigate_pane(g, &dir, false, Some(new_name), true);
+                        if parent_dir(&old_path).is_some_and(|p| path_equals(&p, &dir)) {
+                            a.navigate_pane(g, &dir, false, Some(new_name), true);
+                        }
                     });
-                } else if reload_after {
-                    with_app(|a| a.reload_pane(g));
                 }
             }
             if let Some(paths) = pending_drag {
                 start_file_drag(&paths);
+            }
+            if let Some(drag) = pending_archive_drag {
+                drag_from_archive(drag);
             }
             if let Some(r) = result_override {
                 return r;
@@ -1468,7 +1487,8 @@ fn on_crumb_action(crumb: HWND, act: crate::breadcrumb::CrumbAction) {
             let children: Vec<(String, String)> = if computer::is_computer_path(Some(&path)) {
                 computer::read_drives().into_iter().map(|d| (d.name, d.root)).collect()
             } else {
-                list_subfolders(&path, show_hidden)
+                let dirs = dir_reader::read_subfolders(&path, show_hidden).unwrap_or_default();
+                dirs.into_iter().map(|e| (e.name.clone(), e.full_path())).collect()
             };
             let labels: Vec<String> = children.iter().map(|(l, _)| l.clone()).collect();
             popup_list(main, &labels, pt).map(|i| children[i].1.clone())
@@ -1481,25 +1501,4 @@ fn on_crumb_action(crumb: HWND, act: crate::breadcrumb::CrumbAction) {
             a.groups[g].pane.focus_list();
         });
     }
-}
-
-/// フォルダー直下のフォルダー（表示名, パス）を名前順で返す。
-fn list_subfolders(path: &str, show_hidden: bool) -> Vec<(String, String)> {
-    use std::os::windows::fs::MetadataExt;
-    let mut out: Vec<(String, String)> = Vec::new();
-    let Ok(rd) = std::fs::read_dir(path) else { return out };
-    for e in rd.flatten() {
-        let Ok(md) = e.metadata() else { continue };
-        if !md.is_dir() {
-            continue;
-        }
-        let attr = md.file_attributes();
-        if !show_hidden && (attr & 0x2 != 0 || attr & 0x4 != 0) {
-            continue;
-        }
-        let name = e.file_name().to_string_lossy().to_string();
-        out.push((name.clone(), crate::winutil::combine_path(path, &name)));
-    }
-    out.sort_by(|a, b| crate::winutil::cmp_logical(&a.0, &b.0));
-    out
 }

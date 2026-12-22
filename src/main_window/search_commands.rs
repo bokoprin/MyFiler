@@ -32,32 +32,40 @@ impl AppWindow {
             (p.current_path.clone(), 1 - src)
         };
         if dst != src {
-            if !self.settings.dual_pane {
-                self.toggle_dual_pane();
-            }
-            // もう一方のペインで検索結果タブを表示中ならそれを使い、そうでなければ新しいタブを開く
-            if self.groups[dst].pane.search.is_none() {
-                let (sc, sa) = (self.groups[dst].pane.sort_col, self.groups[dst].pane.sort_asc);
-                self.groups[dst].add_tab(root.clone(), true, sc, sa);
-            }
+            self.prepare_result_tab(dst, &root);
             // 元のペインの絞り込みは外す（結果は隣に出る）
             let sp = &mut self.groups[src].pane;
             sp.suppress_filter = true;
             set_window_text(sp.txt_filter, "");
             sp.suppress_filter = false;
             sp.filter_dirty_since = None;
-            let keys = sp.selected_keys();
-            sp.rebuild_view(Some(&keys), sp.top_index(), false);
+            sp.rebuild_view(Some(&sp.selected_keys()), sp.top_index(), false);
         }
         // 入力中の検索で同じ条件の結果が出ていれば、探し直さずにそのまま使う
-        let same = self.groups[dst].pane.search.as_ref().is_some_and(|s| {
-            s.root == root && s.query == query && s.opts == opts
-        });
-        if !same {
+        if !self.shows_result_of(dst, &root, &query, opts) {
             self.start_search(dst, SearchInfo::new(root, query, opts));
         }
         self.set_active_group(dst);
         self.groups[dst].pane.focus_list();
+    }
+
+    /// 結果を出すペインを用意する。検索結果タブを表示中ならそれを使い、そうでなければ新しいタブを開く。
+    fn prepare_result_tab(&mut self, dst: usize, root: &str) {
+        if !self.settings.dual_pane {
+            self.toggle_dual_pane();
+        }
+        let group = &mut self.groups[dst];
+        if group.pane.search.is_none() {
+            let (sc, sa) = (group.pane.sort_col, group.pane.sort_asc);
+            group.add_tab(root.to_string(), true, sc, sa);
+            // 前のタブの履歴は add_tab が保存済み。新しいタブには引き継がない
+            group.pane.back_stack.clear();
+            group.pane.forward_stack.clear();
+        }
+    }
+
+    fn shows_result_of(&self, idx: usize, root: &str, query: &str, opts: SearchOptions) -> bool {
+        self.groups[idx].pane.search.as_ref().is_some_and(|s| s.root == root && s.query == query && s.opts == opts)
     }
 
     /// 検索欄への入力が止まったら、今のフォルダー以下を探して隣のペインに出す。
@@ -80,18 +88,10 @@ impl AppWindow {
         let txt = p.txt_filter;
         let had_focus = unsafe { GetFocus() } == txt;
         let dst = 1 - src;
-        if let Some(s) = &self.groups[dst].pane.search {
-            if s.root == root && s.query == query && s.opts == opts {
-                return;
-            }
+        if self.shows_result_of(dst, &root, &query, opts) {
+            return;
         }
-        if !self.settings.dual_pane {
-            self.toggle_dual_pane();
-        }
-        if self.groups[dst].pane.search.is_none() {
-            let (sc, sa) = (self.groups[dst].pane.sort_col, self.groups[dst].pane.sort_asc);
-            self.groups[dst].add_tab(root.clone(), true, sc, sa);
-        }
+        self.prepare_result_tab(dst, &root);
         self.start_search(dst, SearchInfo::new(root, query, opts));
         // 2画面への切り替えなどで入力欄からフォーカスが外れたときだけ戻す
         unsafe {
@@ -114,7 +114,7 @@ impl AppWindow {
             }
         };
         let pane = &mut self.groups[pane_idx].pane;
-        pane.begin_search(info.clone(), false);
+        pane.begin_search(info.clone());
         let ver = pane.nav_version;
         let cancel = Arc::new(AtomicBool::new(false));
         pane.load_cancel = Some(Arc::clone(&cancel));
@@ -149,12 +149,11 @@ impl AppWindow {
                     if let Some(s) = &mut p.search {
                         s.complete = true;
                         s.truncated = outcome.truncated;
+                        s.incomplete = outcome.incomplete;
                         s.scanned_dirs = outcome.scanned_dirs;
                         s.everything = outcome.everything;
                     }
-                    let sel = p.selected_keys();
-                    let top = p.top_index();
-                    p.rebuild_view(Some(&sel), top, false);
+                    p.refresh_view_in_place();
                     a.groups[pane_idx].update_current_tab_title();
                 });
             });

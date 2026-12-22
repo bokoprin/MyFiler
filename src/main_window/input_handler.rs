@@ -238,13 +238,8 @@ pub(super) fn handle_pre_translate_message(msg: &MSG) -> bool {
                             }
                         }
                         TabMenuAction::CloseOthers(keep) => {
-                            if keep < a.groups[g].tabs.len() {
-                                let current = keep == a.groups[g].selected;
-                                let keep_path = a.groups[g].tabs.remove(keep);
-                                a.groups[g].tabs = vec![keep_path];
-                                a.groups[g].selected = 0;
-                                a.groups[g].sync_tab_headers();
-                                if !current { a.activate_tab(g); }
+                            if a.groups[g].close_others(keep) {
+                                a.activate_tab(g);
                             }
                         }
                         TabMenuAction::Duplicate(i) => {
@@ -294,7 +289,7 @@ pub(super) fn handle_pre_translate_message(msg: &MSG) -> bool {
             return with_app(|a| {
                 let focused = unsafe { GetFocus() };
                 // インライン名前編集中はショートカットを横取りしない
-                if a.groups[0].pane.renaming_index.is_some() || a.groups[1].pane.renaming_index.is_some() {
+                if a.groups.iter().any(|g| g.pane.renaming.is_some()) {
                     return false;
                 }
                 // アドレスバー / 絞り込みバーでの専用キー
@@ -308,7 +303,6 @@ pub(super) fn handle_pre_translate_message(msg: &MSG) -> bool {
                             return true;
                         }
                         if vk == 0x1B {
-                            a.groups[g].pane.end_address_edit();
                             a.groups[g].pane.focus_list();
                             return true;
                         }
@@ -352,10 +346,10 @@ pub(super) fn handle_pre_translate_message(msg: &MSG) -> bool {
                         return true;
                     }
                 }
-                // メニューズーム (Ctrl+±) → コンテンツズームとしても利便性高く扱う
-                let mz = shortcuts::menu_zoom_direction(key);
-                if mz != 0 {
-                    a.apply_zoom(a.settings.content_zoom_percent + mz * a.settings.zoom_step);
+                // Ctrl+± で文字の大きさを変える
+                let dir = shortcuts::zoom_direction(key);
+                if dir != 0 {
+                    a.apply_zoom(a.settings.content_zoom_percent + dir * a.settings.zoom_step);
                     return true;
                 }
                 for def in ALL_SHORTCUTS {

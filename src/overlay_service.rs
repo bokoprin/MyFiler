@@ -1,14 +1,20 @@
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::UI::Shell::{IShellFolder, IShellIconOverlay, SHGetDesktopFolder};
 use crate::winutil::{log_error, to_wide};
 
+/// 問い合わせる項目。key は結果を対応づけるための鍵（一覧側で決める）。
+pub struct OverlayItem {
+    pub folder: Arc<str>,
+    pub name: String,
+    pub key: String,
+}
+
 pub struct OverlayRequest {
-    pub folder: String,
-    pub names: Vec<String>,
+    pub items: Vec<OverlayItem>,
     pub is_wanted: Box<dyn Fn() -> bool + Send>,
     pub done: Box<dyn FnOnce(Option<Vec<(String, i32)>>) + Send>,
 }
@@ -23,21 +29,9 @@ fn sender() -> &'static SyncSender<OverlayRequest> {
             .spawn(move || {
                 unsafe { let _ = OleInitialize(None); }
                 let desktop = unsafe { SHGetDesktopFolder().ok() };
-                let mut current_folder: Option<String> = None;
-                let mut folder_obj: Option<IShellFolder> = None;
+                let mut bound = BoundFolder { path: None, folder: None, overlay: None };
                 while let Ok(req) = rx.recv() {
-                    let mut results = None;
-                    if (req.is_wanted)() {
-                        let need_rebind = current_folder
-                            .as_deref()
-                            .map(|f| !f.eq_ignore_ascii_case(&req.folder))
-                            .unwrap_or(true);
-                        if need_rebind {
-                            folder_obj = desktop.as_ref().and_then(|d| bind_folder(d, &req.folder));
-                            current_folder = Some(req.folder.clone());
-                        }
-                        results = lookup(folder_obj.as_ref(), &req);
-                    }
+                    let results = if (req.is_wanted)() { lookup(desktop.as_ref(), &mut bound, &req) } else { None };
                     (req.done)(results);
                 }
             })
@@ -73,16 +67,27 @@ fn bind_folder(desktop: &IShellFolder, path: &str) -> Option<IShellFolder> {
     }
 }
 
-fn lookup(folder: Option<&IShellFolder>, req: &OverlayRequest) -> Option<Vec<(String, i32)>> {
-    let overlay: Option<IShellIconOverlay> = folder.and_then(|f| f.cast::<IShellIconOverlay>().ok());
-    let mut out = Vec::with_capacity(req.names.len());
-    for name in &req.names {
+/// 直前に開いたフォルダー。同じフォルダーの項目が続く間は開き直さない。
+struct BoundFolder {
+    path: Option<Arc<str>>,
+    folder: Option<IShellFolder>,
+    overlay: Option<IShellIconOverlay>,
+}
+
+fn lookup(desktop: Option<&IShellFolder>, bound: &mut BoundFolder, req: &OverlayRequest) -> Option<Vec<(String, i32)>> {
+    let mut out = Vec::with_capacity(req.items.len());
+    for item in &req.items {
         if !(req.is_wanted)() {
             return None;
         }
+        if !bound.path.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&item.folder)) {
+            bound.folder = desktop.and_then(|d| bind_folder(d, &item.folder));
+            bound.overlay = bound.folder.as_ref().and_then(|f| f.cast().ok());
+            bound.path = Some(Arc::clone(&item.folder));
+        }
         let mut icon = -1i32;
-        if let (Some(sf), Some(ov)) = (folder, &overlay) {
-            let w = to_wide(name);
+        if let (Some(sf), Some(ov)) = (&bound.folder, &bound.overlay) {
+            let w = to_wide(&item.name);
             let mut pidl = std::ptr::null_mut();
             let mut attrs = 0u32;
             let ok = unsafe {
@@ -97,7 +102,7 @@ fn lookup(folder: Option<&IShellFolder>, req: &OverlayRequest) -> Option<Vec<(St
                 unsafe { CoTaskMemFree(Some(pidl as *const _)); }
             }
         }
-        out.push((name.clone(), icon));
+        out.push((item.key.clone(), icon));
     }
     Some(out)
 }

@@ -418,8 +418,8 @@ pub fn show_shortcut_dialog(owner: HWND, settings: &Settings) -> Option<Shortcut
                         set_window_text(ed_capture, &shortcuts::label_key(key));
                     } else {
                         state.borrow_mut().captured_key = KEY_NONE;
-                        let hint = if shortcuts::menu_zoom_direction(key) != 0 {
-                            "Ctrl+＋/－ はメニュー拡大縮小専用です"
+                        let hint = if shortcuts::zoom_direction(key) != 0 {
+                            "Ctrl+＋/－ は文字の拡大縮小専用です"
                         } else {
                             "Ctrl / Alt / F1〜F24 等を指定してください"
                         };
@@ -677,8 +677,8 @@ pub fn show_help_dialog(owner: HWND, settings: &Settings) {
             )
         })
         .collect();
-    lines.push("Ctrl+＋                メニューバーを拡大".into());
-    lines.push("Ctrl+－                メニューバーを縮小".into());
+    lines.push("Ctrl+＋                文字を拡大".into());
+    lines.push("Ctrl+－                文字を縮小".into());
     let text = format!(
         "{}\n\nEnter / ダブルクリック：開く\nフォルダーを中クリック：新しいタブ\nタブを中クリック：閉じる\n\nキーの変更：オプション → ショートカットキーの設定",
         lines.join("\n")

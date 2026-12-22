@@ -1,7 +1,8 @@
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Storage::FileSystem::{GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA};
 use windows::Win32::UI::Shell::{FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOFX_RECYCLEONDELETE};
@@ -14,7 +15,8 @@ use crate::winutil::{combine_path, file_name, filetime_to_u64, log_error, parent
 struct Step {
     path: String,
     restore_to: Option<String>,
-    fingerprint: String,
+    /// 操作直後の内容（名前・属性・サイズ・更新日時）のハッシュ。この起動中だけで比べる。
+    fingerprint: u64,
     shell_path: Option<String>,
 }
 
@@ -54,8 +56,7 @@ fn estimate(entry: &Entry) -> usize {
         .map(|s| {
             160 + 2 * (s.path.len()
                 + s.restore_to.as_ref().map(|x| x.len()).unwrap_or(0)
-                + s.shell_path.as_ref().map(|x| x.len()).unwrap_or(0)
-                + s.fingerprint.len())
+                + s.shell_path.as_ref().map(|x| x.len()).unwrap_or(0))
         })
         .sum::<usize>()
 }
@@ -139,10 +140,10 @@ pub fn record_created_folder(path: &str) {
     }
 }
 
-fn fingerprint(path: &str, max_items: usize) -> Result<(String, usize), String> {
-    let mut hasher = Sha256::new();
+fn fingerprint(path: &str, max_items: usize) -> Result<(u64, usize), String> {
+    let mut hasher = DefaultHasher::new();
     let mut count = 0usize;
-    fn walk(item: &str, rel: &str, depth: usize, max_items: usize, count: &mut usize, hasher: &mut Sha256) -> Result<(), String> {
+    fn walk(item: &str, rel: &str, depth: usize, max_items: usize, count: &mut usize, hasher: &mut DefaultHasher) -> Result<(), String> {
         if depth > 128 {
             return Err("履歴の確認範囲を超えました。".into());
         }
@@ -160,8 +161,7 @@ fn fingerprint(path: &str, max_items: usize) -> Result<(String, usize), String> 
         let is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
         let len = if is_dir { 0u64 } else { ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64) };
         let ft = filetime_to_u64(data.ftLastWriteTime);
-        let line = format!("{}\0{}\0{}\0{}\n", rel, attr, len, ft);
-        hasher.update(line.as_bytes());
+        (rel, attr, len, ft).hash(hasher);
         if is_dir && (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
             let rd = fs::read_dir(item).map_err(|e| e.to_string())?;
             let mut children: Vec<String> = Vec::new();
@@ -172,7 +172,7 @@ fn fingerprint(path: &str, max_items: usize) -> Result<(String, usize), String> 
                     return Err("履歴の確認範囲を超えました。".into());
                 }
             }
-            children.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+            children.sort_by_cached_key(|c| c.to_lowercase());
             for child in children {
                 let child_rel = if rel.is_empty() {
                     file_name(&child).to_string()
@@ -185,9 +185,7 @@ fn fingerprint(path: &str, max_items: usize) -> Result<(String, usize), String> 
         Ok(())
     }
     walk(path, "", 0, max_items, &mut count, &mut hasher)?;
-    let hash = hasher.finalize();
-    let hex: String = hash.iter().map(|b| format!("{:02X}", b)).collect();
-    Ok((hex, count))
+    Ok((hasher.finish(), count))
 }
 
 fn remove_restored_metadata(recycled: &str, target: &str) {

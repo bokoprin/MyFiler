@@ -2,20 +2,11 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
-use windows::Win32::Storage::FileSystem::{
-    FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-    FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
-};
+use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
 use crate::computer::{self, is_computer_path, COMPUTER_NAME, COMPUTER_PATH};
 use crate::entry::{FileEntry, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, NO_FOLDER_SIZE};
-use crate::winutil::{combine_path, contains_ascii_ci, desktop_dir, filetime_to_u64, from_wide_slice, path_equals, tick_ms, to_wide, trim_end_sep};
-
-#[inline]
-fn is_dot_or_dotdot_u16(c: &[u16]) -> bool {
-    c[0] == b'.' as u16 && (c[1] == 0 || (c[1] == b'.' as u16 && c[2] == 0))
-}
+use crate::find::{is_dot_entry, Find};
+use crate::winutil::{cmp_logical, combine_path, contains_ascii_ci, contains_bytes, desktop_dir, filetime_to_u64, from_wide_slice, path_equals, tick_ms, to_wide, trim_end_sep};
 
 /// 高速ディレクトリ列挙（FindFirstFileExW + FindExInfoBasic + FIND_FIRST_EX_LARGE_FETCH）。
 pub fn read_directory(path: &str, show_hidden: bool, cancel: &AtomicBool) -> Result<Vec<FileEntry>, String> {
@@ -47,29 +38,7 @@ pub fn read_directory(path: &str, show_hidden: bool, cancel: &AtomicBool) -> Res
     let pattern = combine_path(&full, "*");
     let wpat = to_wide(&pattern);
     let mut data = WIN32_FIND_DATAW::default();
-    let handle: HANDLE = unsafe {
-        FindFirstFileExW(
-            PCWSTR(wpat.as_ptr()),
-            FindExInfoBasic,
-            &mut data as *mut _ as *mut _,
-            FindExSearchNameMatch,
-            None,
-            FIND_FIRST_EX_LARGE_FETCH,
-        )
-    }
-    .map_err(|e| format!("フォルダーを開けません: {}", e.message()))?;
-
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(format!("フォルダーを開けません: {}", full));
-    }
-
-    struct FindGuard(HANDLE);
-    impl Drop for FindGuard {
-        fn drop(&mut self) {
-            unsafe { let _ = FindClose(self.0); }
-        }
-    }
-    let _guard = FindGuard(handle);
+    let find = Find::open(&wpat, &mut data).map_err(|e| format!("フォルダーを開けません: {}", e.message()))?;
 
     let parent: Arc<str> = Arc::from(full.as_str());
     let mut result = Vec::with_capacity(128);
@@ -78,7 +47,7 @@ pub fn read_directory(path: &str, show_hidden: bool, cancel: &AtomicBool) -> Res
             return Err("cancelled".into());
         }
         let attr = data.dwFileAttributes;
-        if (show_hidden || (attr & FILE_ATTRIBUTE_HIDDEN) == 0) && !is_dot_or_dotdot_u16(&data.cFileName) {
+        if (show_hidden || (attr & FILE_ATTRIBUTE_HIDDEN) == 0) && !is_dot_entry(&data) {
             let name = from_wide_slice(&data.cFileName);
             let is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
             let size = if is_dir {
@@ -96,12 +65,7 @@ pub fn read_directory(path: &str, show_hidden: bool, cancel: &AtomicBool) -> Res
                 modified_ft: filetime_to_u64(data.ftLastWriteTime),
             });
         }
-        let next = unsafe { FindNextFileW(handle, &mut data) };
-        if next.is_err() {
-            let err = unsafe { GetLastError() };
-            if err != ERROR_NO_MORE_FILES {
-                return Err(format!("読み込みエラー (code={})", err.0));
-            }
+        if !find.next(&mut data).map_err(|e| format!("読み込みエラー: {}", e.message()))? {
             break;
         }
     }
@@ -120,40 +84,51 @@ pub fn read_directory(path: &str, show_hidden: bool, cancel: &AtomicBool) -> Res
     Ok(result)
 }
 
-enum FilterTerm {
-    AsciiSubstr(Vec<u8>),
-    UnicodeSubstr(String),
-    AsciiWildcard(Vec<u8>),
-    UnicodeWildcard(Vec<char>),
+/// フォルダー直下のフォルダーを名前順で返す（ツリーとパンくずのメニュー用）。
+pub fn read_subfolders(path: &str, show_hidden: bool) -> Result<Vec<FileEntry>, String> {
+    let mut dirs = read_directory(path, show_hidden, &AtomicBool::new(false))?;
+    dirs.retain(|e| e.is_dir && e.location_path.is_none());
+    dirs.sort_by(|a, b| cmp_logical(&a.name, &b.name));
+    Ok(dirs)
 }
 
-/// 事前コンパイル済み絞り込みフィルタ（大量エントリに対してゼロアロケーションで高速判定）。
+enum FilterTerm {
+    /// ASCII だけの語（名前を小文字化せずに比べられる）
+    AsciiSubstr(Vec<u8>),
+    Substr(String),
+    Wildcard { chars: Vec<char>, ascii: Option<Vec<u8>> },
+}
+
+/// 事前コンパイル済みの名前フィルター（スペース区切りの AND、* ? はワイルドカード）。
+/// 絞り込みと名前検索で使う。名前が ASCII ならヒープ確保なしで判定する。
 pub struct CompiledFilter {
     terms: Vec<FilterTerm>,
+    case_sensitive: bool,
 }
 
 impl CompiledFilter {
     pub fn new(filter: &str) -> Self {
-        let mut terms = Vec::new();
-        for raw in filter.split_whitespace() {
-            let has_wild = raw.contains('*') || raw.contains('?');
-            if raw.is_ascii() {
-                let lower: Vec<u8> = raw.bytes().map(|b| b.to_ascii_lowercase()).collect();
-                if has_wild {
-                    terms.push(FilterTerm::AsciiWildcard(lower));
+        Self::with_case(filter, false)
+    }
+
+    pub fn with_case(filter: &str, case_sensitive: bool) -> Self {
+        let terms = filter
+            .split_whitespace()
+            .map(|raw| {
+                let term = if case_sensitive { raw.to_string() } else { raw.to_lowercase() };
+                if term.contains(['*', '?']) {
+                    FilterTerm::Wildcard {
+                        chars: term.chars().collect(),
+                        ascii: term.is_ascii().then(|| term.into_bytes()),
+                    }
+                } else if term.is_ascii() && !case_sensitive {
+                    FilterTerm::AsciiSubstr(term.into_bytes())
                 } else {
-                    terms.push(FilterTerm::AsciiSubstr(lower));
+                    FilterTerm::Substr(term)
                 }
-            } else {
-                let lower = raw.to_lowercase();
-                if has_wild {
-                    terms.push(FilterTerm::UnicodeWildcard(lower.chars().collect()));
-                } else {
-                    terms.push(FilterTerm::UnicodeSubstr(lower));
-                }
-            }
-        }
-        Self { terms }
+            })
+            .collect();
+        Self { terms, case_sensitive }
     }
 
     #[inline]
@@ -163,66 +138,45 @@ impl CompiledFilter {
 
     #[inline]
     pub fn matches(&self, name: &str) -> bool {
-        if self.terms.is_empty() {
-            return true;
-        }
+        let name_ascii = name.is_ascii();
         let mut lower_cache: Option<String> = None;
-        for term in &self.terms {
-            match term {
-                FilterTerm::AsciiSubstr(needle) => {
-                    if !contains_ascii_ci(name.as_bytes(), needle) {
-                        if name.is_ascii() {
-                            return false;
-                        }
-                        let lc = lower_cache.get_or_insert_with(|| name.to_lowercase());
-                        if !crate::winutil::contains_bytes(lc.as_bytes(), needle) {
-                            return false;
-                        }
-                    }
-                }
-                FilterTerm::AsciiWildcard(pat) => {
-                    if name.is_ascii() {
-                        if !wildcard_match_ascii_ci(pat, name.as_bytes()) {
-                            return false;
-                        }
-                    } else {
-                        let lc = lower_cache.get_or_insert_with(|| name.to_lowercase());
-                        let p: Vec<char> = pat.iter().map(|&b| b as char).collect();
-                        if !wildcard_match_chars(&p, lc) {
-                            return false;
-                        }
-                    }
-                }
-                FilterTerm::UnicodeSubstr(needle) => {
-                    let lc = lower_cache.get_or_insert_with(|| name.to_lowercase());
-                    if !lc.contains(needle.as_str()) {
-                        return false;
-                    }
-                }
-                FilterTerm::UnicodeWildcard(pat) => {
-                    let lc = lower_cache.get_or_insert_with(|| name.to_lowercase());
-                    if !wildcard_match_chars(pat, lc) {
-                        return false;
-                    }
-                }
+        let mut folded = || -> String { if self.case_sensitive { name.to_string() } else { name.to_lowercase() } };
+        self.terms.iter().all(|term| match term {
+            FilterTerm::AsciiSubstr(needle) => {
+                contains_ascii_ci(name.as_bytes(), needle)
+                    || (!name_ascii && contains_bytes(lower_cache.get_or_insert_with(&mut folded).as_bytes(), needle))
             }
-        }
-        true
+            FilterTerm::Substr(needle) if self.case_sensitive => name.contains(needle.as_str()),
+            FilterTerm::Substr(needle) => {
+                !name_ascii && lower_cache.get_or_insert_with(&mut folded).contains(needle.as_str())
+            }
+            FilterTerm::Wildcard { ascii: Some(pat), .. } if name_ascii => {
+                let ci = !self.case_sensitive;
+                wildcard_match(pat, name.as_bytes(), b'*', |p, c| {
+                    p == b'?' || p == if ci { c.to_ascii_lowercase() } else { c }
+                })
+            }
+            FilterTerm::Wildcard { chars, .. } => {
+                let text: Vec<char> = lower_cache.get_or_insert_with(&mut folded).chars().collect();
+                wildcard_match(chars, &text, '*', |p, c| p == '?' || p == c)
+            }
+        })
     }
 }
 
+/// ワイルドカード照合。same は「?」の扱いも含めて 1 文字が合うかを返す。
 #[inline]
-fn wildcard_match_ascii_ci(p: &[u8], t: &[u8]) -> bool {
+fn wildcard_match<T: Copy + PartialEq>(p: &[T], t: &[T], star: T, same: impl Fn(T, T) -> bool) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti].to_ascii_lowercase()) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
+        if pi < p.len() && p[pi] == star {
             star_pi = Some(pi);
             star_ti = ti;
             pi += 1;
+        } else if pi < p.len() && same(p[pi], t[ti]) {
+            pi += 1;
+            ti += 1;
         } else if let Some(sp) = star_pi {
             pi = sp + 1;
             star_ti += 1;
@@ -231,41 +185,7 @@ fn wildcard_match_ascii_ci(p: &[u8], t: &[u8]) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-fn wildcard_match_chars(p: &[char], text: &str) -> bool {
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-pub fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    wildcard_match_chars(&p, text)
+    p[pi..].iter().all(|&c| c == star)
 }
 
 // ---------- 起動時の先読み ----------
@@ -388,6 +308,12 @@ mod tests {
         assert!(!CompiledFilter::new("*.pdf").matches("report_2026.txt"));
         assert!(CompiledFilter::new("a?c.*").matches("abc.txt"));
         assert!(CompiledFilter::new("会議 *.pdf").matches("2026_会議資料.PDF"));
+        assert!(CompiledFilter::new("k*").matches("\u{212A}.txt"));
+        assert!(CompiledFilter::new("会議").matches("2026_会議.pdf"));
+        assert!(!CompiledFilter::new("会議").matches("report.pdf"));
+        assert!(CompiledFilter::with_case("Rep *.TXT", true).matches("Report.TXT"));
+        assert!(!CompiledFilter::with_case("rep", true).matches("Report.TXT"));
+        assert!(!CompiledFilter::with_case("*.txt", true).matches("Report.TXT"));
         assert!(CompiledFilter::new("K").matches("K.txt"));
     }
 }
