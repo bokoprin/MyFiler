@@ -7,7 +7,9 @@ use windows::Win32::System::Registry::{
 };
 use crate::winutil::{combine_path, from_wide_slice, to_wide};
 
-pub const NEOVIM_IN_TMUX: &str = "exec tmux new-session nvim .";
+/// destroy-unattached: ウィンドウを閉じたら tmux のセッションと nvim も終了させる。
+/// 付けないと閉じた後も nvim が裏に残り、次に同じファイルを開くと swap の警告が出る。
+pub const NEOVIM_IN_TMUX: &str = "exec tmux new-session nvim . ';' set-option destroy-unattached on";
 
 pub fn find_in_path(file_name: &str) -> Option<String> {
     let path_var = std::env::var("PATH").ok()?;
@@ -294,7 +296,8 @@ mod tests {
             args,
             [
                 "-w", "-1", "new-tab", "-p", "Neovim", "--title", "Neovim", "--suppressApplicationTitle",
-                r"C:\Windows\System32\wsl.exe", "--cd", r"C:\work\a\;b", "--exec", "bash", "-lic", NEOVIM_IN_TMUX,
+                r"C:\Windows\System32\wsl.exe", "--cd", r"C:\work\a\;b", "--exec", "bash", "-lic",
+                r"exec tmux new-session nvim . '\;' set-option destroy-unattached on",
             ]
         );
     }
