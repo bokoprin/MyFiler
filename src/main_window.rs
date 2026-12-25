@@ -1091,6 +1091,9 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     }
                     if (id == base + OFF_ADDRESS as u32 || id == base + OFF_FILTER as u32) && code == EN_SETFOCUS {
                         a.set_active_group(g);
+                        if id == base + OFF_FILTER as u32 {
+                            crate::wsl_search::prewarm(&a.groups[g].pane.current_path);
+                        }
                         return;
                     }
                 }

@@ -1,16 +1,17 @@
 //! 今のフォルダー以下をマルチスレッド並列走査（スレッドローカルスタック＋ワークシェアリング）で高速に探す。
 //! 非正規表現 grep は UTF-8 / Shift_JIS ともにデコード不要のゼロコピー生バイト検索を実行する。
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use regex::{Regex, RegexBuilder};
 use windows::core::PCWSTR;
 use crate::dir_reader::CompiledFilter;
 use crate::entry::{FileEntry, FILE_ATTRIBUTE_HIDDEN, NO_FOLDER_SIZE};
+use crate::wsl_search::Prefilter;
 use crate::winutil::{
     combine_path_into, contains_ascii_ci, contains_bytes, filetime_to_u64, from_wide_slice,
 };
@@ -254,6 +255,9 @@ pub fn run_best(
     cancel: &AtomicBool,
     mut on_batch: impl FnMut(Vec<FileEntry>, u64) + Send,
 ) -> Outcome {
+    if let Some((truncated, incomplete)) = run_wsl(root, matcher, query, opts, cancel, &mut on_batch) {
+        return Outcome { truncated, incomplete, scanned_dirs: 0, everything: false };
+    }
     if !opts.grep {
         if let Some(end) = run_everything(root, matcher, query, opts, show_hidden, cancel, &mut on_batch) {
             return Outcome {
@@ -445,6 +449,292 @@ fn run_everything(
     }
 }
 
+/// 見つかった項目をため、専用スレッドから on_batch に渡す。最初の 1 件はすぐ、以後は 100ms ごと。
+struct Sink {
+    pending: Mutex<(Vec<FileEntry>, bool)>,
+    done: Condvar,
+    total: AtomicUsize,
+    truncated: AtomicBool,
+}
+
+impl Sink {
+    fn new() -> Self {
+        Sink { pending: Mutex::new((Vec::new(), false)), done: Condvar::new(), total: AtomicUsize::new(0), truncated: AtomicBool::new(false) }
+    }
+
+    /// 上限を超えたら false（その項目は捨てる）。
+    fn push(&self, e: FileEntry) -> bool {
+        if self.total.fetch_add(1, Ordering::Relaxed) >= MAX_RESULTS {
+            self.truncated.store(true, Ordering::Relaxed);
+            return false;
+        }
+        self.pending.lock().unwrap().0.push(e);
+        true
+    }
+
+    fn is_full(&self) -> bool {
+        self.truncated.load(Ordering::Relaxed)
+    }
+
+    fn finish(&self) {
+        self.pending.lock().unwrap().1 = true;
+        self.done.notify_all();
+    }
+
+    fn deliver(&self, scanned: &AtomicU64, cancel: &AtomicBool, mut on_batch: impl FnMut(Vec<FileEntry>, u64)) {
+        let mut sent_any = false;
+        let mut last = Instant::now();
+        let mut g = self.pending.lock().unwrap();
+        while !g.1 {
+            let wait = Duration::from_millis(if sent_any { 100 } else { 10 });
+            g = self.done.wait_timeout(g, wait).unwrap().0;
+            // 見つからない間も、調べたフォルダー数が進むのを見せる
+            if cancel.load(Ordering::Relaxed) || (g.0.is_empty() && last.elapsed() < Duration::from_millis(250)) {
+                continue;
+            }
+            let batch = std::mem::take(&mut g.0);
+            drop(g);
+            sent_any |= !batch.is_empty();
+            on_batch(batch, scanned.load(Ordering::Relaxed));
+            last = Instant::now();
+            g = self.pending.lock().unwrap();
+        }
+        let rest = std::mem::take(&mut g.0);
+        drop(g);
+        if !cancel.load(Ordering::Relaxed) {
+            on_batch(rest, scanned.load(Ordering::Relaxed));
+        }
+    }
+}
+
+/// 中身を調べる待ち行列。走査と別のスレッド群で処理し、1 フォルダーに多数のファイルがあっても分散させる。
+struct GrepQueue {
+    files: Mutex<(VecDeque<FileEntry>, bool)>,
+    ready: Condvar,
+}
+
+impl GrepQueue {
+    /// これ以上たまったら、走査側が自分でも調べる（メモリーを使いすぎない）
+    const MAX: usize = 20_000;
+
+    fn new() -> Self {
+        GrepQueue { files: Mutex::new((VecDeque::new(), false)), ready: Condvar::new() }
+    }
+
+    fn push(&self, e: FileEntry) -> Option<FileEntry> {
+        let mut g = self.files.lock().unwrap();
+        if g.0.len() >= Self::MAX {
+            return Some(e);
+        }
+        g.0.push_back(e);
+        drop(g);
+        self.ready.notify_one();
+        None
+    }
+
+    fn close(&self) {
+        self.files.lock().unwrap().1 = true;
+        self.ready.notify_all();
+    }
+
+    fn work(&self, matcher: &Matcher, sink: &Sink, cancel: &AtomicBool) {
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+        let mut buf = Vec::new();
+        loop {
+            let e = {
+                let mut g = self.files.lock().unwrap();
+                loop {
+                    if cancel.load(Ordering::Relaxed) || sink.is_full() {
+                        g.0.clear();
+                        return;
+                    }
+                    if let Some(e) = g.0.pop_front() {
+                        break e;
+                    }
+                    if g.1 {
+                        return;
+                    }
+                    g = self.ready.wait_timeout(g, Duration::from_millis(100)).unwrap().0;
+                }
+            };
+            grep_entry(e, matcher, sink, &mut buf);
+        }
+    }
+}
+
+fn grep_entry(e: FileEntry, matcher: &Matcher, sink: &Sink, buf: &mut Vec<u8>) {
+    if grep_file(&e.full_path(), e.size, matcher, buf) {
+        sink.push(e);
+    }
+    // 大きなファイルの後に、スレッドの数だけ領域を抱え続けない
+    if buf.capacity() > 4 * 1024 * 1024 {
+        *buf = Vec::new();
+    }
+}
+
+/// 走査と中身検索それぞれのスレッド数。前面操作用にコアを残す。
+/// これ以上増やしてもフォルダーを開く処理が頭打ちで、名前検索は速くならない。
+fn io_threads() -> usize {
+    crate::parallel_walk::cores().saturating_sub(1).clamp(1, 16)
+}
+
+/// 同じフォルダーが続く間、親パスを共有する。
+#[derive(Default)]
+struct ParentCache(Option<Arc<str>>);
+
+impl ParentCache {
+    fn get(&mut self, dir: &str) -> Arc<str> {
+        match &self.0 {
+            Some(p) if &**p == dir => Arc::clone(p),
+            _ => Arc::clone(self.0.insert(Arc::from(dir))),
+        }
+    }
+}
+
+/// WSL の中は Linux 側の find / grep で候補を絞る。使えなければ None（通常の走査に任せる）。
+/// 戻り値は (打ち切ったか, 途中で切れたか)。
+fn run_wsl(
+    root: &str,
+    matcher: &Matcher,
+    query: &str,
+    opts: SearchOptions,
+    cancel: &AtomicBool,
+    on_batch: &mut (impl FnMut(Vec<FileEntry>, u64) + Send),
+) -> Option<(bool, bool)> {
+    crate::external_apps::try_parse_wsl_path(root)?;
+    let pre = if opts.grep {
+        let pattern = (!opts.regex).then(|| grep_pattern(query.trim(), opts.case_sensitive)).flatten();
+        Prefilter::Contents { pattern, max_bytes: GREP_MAX_BYTES }
+    } else if opts.regex {
+        Prefilter::Names(String::new())
+    } else {
+        let q = if opts.case_sensitive { query.to_string() } else { query.to_lowercase() };
+        Prefilter::Names(crate::wsl_search::name_expr(q.split_whitespace()))
+    };
+    let (sink, queue, scanned) = (Sink::new(), GrepQueue::new(), AtomicU64::new(0));
+    let root = root.trim_end_matches('\\');
+    std::thread::scope(|s| {
+        s.spawn(|| sink.deliver(&scanned, cancel, on_batch));
+        let greps: Vec<_> = (0..if opts.grep { io_threads() } else { 0 })
+            .map(|_| s.spawn(|| queue.work(matcher, &sink, cancel)))
+            .collect();
+        let mut parents = ParentCache::default();
+        let mut dir = String::new();
+        let end = crate::wsl_search::search(root, &pre, cancel, |it| {
+            if !opts.grep && !matcher.is_match(&it.name) {
+                return true;
+            }
+            combine_path_into(&mut dir, root, &it.rel_dir);
+            let mut e = FileEntry {
+                name: it.name,
+                parent_path: parents.get(if it.rel_dir.is_empty() { root } else { &dir }),
+                location_path: None,
+                zip_inner: None,
+                is_dir: it.is_dir,
+                size: if it.is_dir { NO_FOLDER_SIZE } else { it.size },
+                modified_ft: it.modified_ft,
+            };
+            if !opts.grep {
+                return sink.push(e);
+            }
+            while let Some(back) = queue.push(e) {
+                if cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                e = back;
+            }
+            !sink.is_full()
+        });
+        queue.close();
+        for g in greps {
+            let _ = g.join();
+        }
+        // 使えなかったときは何も渡さず、続けて行う通常の走査に任せる
+        let end = end.map(|e| (sink.is_full(), matches!(e, crate::wsl_search::End::Interrupted)));
+        sink.finish();
+        end
+    })
+}
+
+/// 大小文字と文字コードの違いを含めて、query を含み得る行に一致する PCRE（バイト単位）。
+/// 絞り込めない語なら None。
+fn grep_pattern(query: &str, case_sensitive: bool) -> Option<String> {
+    use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
+    use std::fmt::Write;
+    let variants: Vec<Vec<char>> = query
+        .chars()
+        .map(|c| {
+            let mut cls = ClassUnicode::new([ClassUnicodeRange::new(c, c)]);
+            if !case_sensitive {
+                cls.case_fold_simple();
+            }
+            cls.iter().flat_map(|r| r.start()..=r.end()).collect()
+        })
+        .collect();
+    let u16s = |c: char| c.encode_utf16(&mut [0; 2]).to_vec();
+    // 行単位で調べるので、UTF-16 で改行と同じバイトを含む文字は扱えない
+    if variants.iter().flatten().any(|&c| c == char::REPLACEMENT_CHARACTER || c < ' ' || u16s(c).iter().any(|u| u.to_le_bytes().contains(&b'\n'))) {
+        return None;
+    }
+    // Shift_JIS は同じ文字に複数の番号があるので、全部の 2 バイト文字から逆引きする
+    let mut sjis: HashMap<char, Vec<Vec<u8>>> = HashMap::new();
+    for &c in variants.iter().flatten() {
+        let s = c.to_string();
+        let (b, _, bad) = encoding_rs::SHIFT_JIS.encode(&s);
+        sjis.insert(c, if bad || b.len() != 1 { Vec::new() } else { vec![b.to_vec()] });
+    }
+    if !query.is_ascii() {
+        for hi in (0x81..=0x9Fu8).chain(0xE0..=0xFC) {
+            for lo in 0x40..=0xFCu8 {
+                let pair = [hi, lo];
+                let (s, bad) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(&pair);
+                let mut cs = s.chars();
+                if let (false, Some(c), None) = (bad, cs.next(), cs.next()) {
+                    if let Some(v) = sjis.get_mut(&c) {
+                        v.push(vec![hi, lo]);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    let encodings: [&dyn Fn(char) -> Vec<Vec<u8>>; 4] = [
+        &|c| vec![c.encode_utf8(&mut [0; 4]).as_bytes().to_vec()],
+        &|c| sjis[&c].clone(),
+        &|c| vec![u16s(c).iter().flat_map(|u| u.to_le_bytes()).collect()],
+        &|c| vec![u16s(c).iter().flat_map(|u| u.to_be_bytes()).collect()],
+    ];
+    for (i, enc) in encodings.iter().enumerate() {
+        if i == 1 && query.is_ascii() {
+            continue; // ASCII は UTF-8 と同じバイト
+        }
+        let chars: Vec<Vec<Vec<u8>>> = variants.iter().map(|v| v.iter().flat_map(|&c| enc(c)).collect()).collect();
+        if chars.iter().any(|c| c.is_empty()) {
+            continue; // この文字コードでは表せない
+        }
+        if !out.is_empty() {
+            out.push('|');
+        }
+        for alts in chars {
+            out.push_str("(?:");
+            for (k, bytes) in alts.iter().enumerate() {
+                if k > 0 {
+                    out.push('|');
+                }
+                for b in bytes {
+                    let _ = write!(out, r"\x{b:02x}");
+                }
+            }
+            out.push(')');
+        }
+    }
+    Some(out)
+}
+
 /// root 以下を共通並列走査エンジン（parallel_walk::walk_dirs）で探索する。
 /// 戻り値は (打ち切ったか, 調べたフォルダー数)。
 pub fn run(
@@ -453,122 +743,61 @@ pub fn run(
     opts: SearchOptions,
     show_hidden: bool,
     cancel: &AtomicBool,
-    mut on_batch: impl FnMut(Vec<FileEntry>, u64) + Send,
+    on_batch: impl FnMut(Vec<FileEntry>, u64) + Send,
 ) -> (bool, u64) {
     let skip_mask = if show_hidden { 0 } else { FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM };
-    let total_hits = AtomicUsize::new(0);
-    let scanned = AtomicU64::new(0);
-    let truncated = AtomicBool::new(false);
-    let (res_tx, res_rx) = std::sync::mpsc::channel::<Vec<FileEntry>>();
-
-    struct LocalState {
-        path_buf: String,
-        grep_buf: Vec<u8>,
-        hits: Vec<FileEntry>,
-        last_flush: Instant,
-        cached_dir: String,
-        cached_parent: Arc<str>,
-    }
-
-    let scanned_ref = &scanned;
+    let (sink, queue, scanned) = (Sink::new(), GrepQueue::new(), AtomicU64::new(0));
     std::thread::scope(|s| {
-        // 受信側スレッドで 250ms ごとに UI へバッチ転送
-        let receiver = s.spawn(move || {
-            let mut pending = Vec::new();
-            let mut last_send = Instant::now();
-            loop {
-                match res_rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(mut chunk) => {
-                        pending.append(&mut chunk);
-                        if last_send.elapsed() >= Duration::from_millis(250) {
-                            on_batch(std::mem::take(&mut pending), scanned_ref.load(Ordering::Relaxed));
-                            last_send = Instant::now();
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if !pending.is_empty() {
-                            on_batch(std::mem::take(&mut pending), scanned_ref.load(Ordering::Relaxed));
-                            last_send = Instant::now();
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-            if !pending.is_empty() || !cancel.load(Ordering::Relaxed) {
-                on_batch(pending, scanned_ref.load(Ordering::Relaxed));
-            }
-        });
-
+        s.spawn(|| sink.deliver(&scanned, cancel, on_batch));
+        let greps: Vec<_> = (0..if opts.grep { io_threads() } else { 0 })
+            .map(|_| s.spawn(|| queue.work(matcher, &sink, cancel)))
+            .collect();
         crate::parallel_walk::walk_dirs(
             root,
-            16,
+            io_threads(),
             skip_mask,
             cancel,
-            scanned_ref,
-            || LocalState {
-                path_buf: String::with_capacity(320),
-                grep_buf: Vec::new(),
-                hits: Vec::with_capacity(64),
-                last_flush: Instant::now(),
-                cached_dir: String::new(),
-                cached_parent: Arc::from(""),
-            },
-            |st, dir, data, is_dir| {
-                if truncated.load(Ordering::Relaxed) {
+            &scanned,
+            || (ParentCache::default(), Vec::new()),
+            |(parents, buf), dir, data, is_dir| {
+                if sink.is_full() {
                     return false;
                 }
+                if opts.grep && is_dir {
+                    return true;
+                }
                 let name = from_wide_slice(&data.cFileName);
-                let size = if is_dir {
-                    NO_FOLDER_SIZE
-                } else {
-                    ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
+                if !opts.grep && !matcher.is_match(&name) {
+                    return true;
+                }
+                let e = FileEntry {
+                    name,
+                    parent_path: parents.get(dir),
+                    location_path: None,
+                    zip_inner: None,
+                    is_dir,
+                    size: if is_dir { NO_FOLDER_SIZE } else { ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64) },
+                    modified_ft: filetime_to_u64(data.ftLastWriteTime),
                 };
-                let hit = if opts.grep {
-                    !is_dir && {
-                        combine_path_into(&mut st.path_buf, dir, &name);
-                        grep_file(&st.path_buf, size, matcher, &mut st.grep_buf)
-                    }
-                } else {
-                    matcher.is_match(&name)
-                };
-                if hit {
-                    let prev = total_hits.fetch_add(1, Ordering::Relaxed);
-                    if prev >= MAX_RESULTS {
-                        truncated.store(true, Ordering::Relaxed);
-                        return false;
-                    }
-                    if st.cached_dir != dir {
-                        st.cached_dir.clear();
-                        st.cached_dir.push_str(dir);
-                        st.cached_parent = Arc::from(dir);
-                    }
-                    st.hits.push(FileEntry {
-                        name,
-                        parent_path: Arc::clone(&st.cached_parent),
-                        location_path: None,
-                        zip_inner: None,
-                        is_dir,
-                        size,
-                        modified_ft: filetime_to_u64(data.ftLastWriteTime),
-                    });
-                    if st.hits.len() >= 128 || st.last_flush.elapsed() >= Duration::from_millis(200) {
-                        let _ = res_tx.send(std::mem::take(&mut st.hits));
-                        st.last_flush = Instant::now();
+                if !opts.grep {
+                    return sink.push(e);
+                }
+                if e.size > 0 && e.size <= GREP_MAX_BYTES {
+                    if let Some(e) = queue.push(e) {
+                        grep_entry(e, matcher, &sink, buf);
                     }
                 }
                 true
             },
-            |st| {
-                if !st.hits.is_empty() {
-                    let _ = res_tx.send(st.hits);
-                }
-            },
+            |_| {},
         );
-        drop(res_tx);
-        let _ = receiver.join();
+        queue.close();
+        for g in greps {
+            let _ = g.join();
+        }
+        sink.finish();
     });
-
-    (truncated.load(Ordering::Relaxed), scanned.load(Ordering::Relaxed))
+    (sink.is_full(), scanned.load(Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -676,5 +905,77 @@ mod tests {
         assert_eq!(grep_cs.len(), 2, "{:?}", grep_cs);
         assert!(grep_cs.iter().any(|p| p.ends_with("c.txt")));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 1 フォルダーに多数のファイルがあっても、全部調べて 1 件ずつだけ返す。
+    #[test]
+    fn grep_many_files_in_one_folder() {
+        let root = std::env::temp_dir().join(format!("myfiler_grep_many_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..500 {
+            std::fs::write(root.join(format!("{i}.txt")), if i % 5 == 0 { "xx Needle yy" } else { "nothing" }).unwrap();
+        }
+        let o = opts(false, false, true);
+        let mut got = Vec::new();
+        let (truncated, dirs) = run(&root.to_string_lossy(), &Matcher::new("needle", o).unwrap(), o, true, &AtomicBool::new(false), |b, _| {
+            got.extend(b.into_iter().map(|e| e.name))
+        });
+        got.sort();
+        got.dedup();
+        assert_eq!((got.len(), truncated, dirs), (100, false, 1));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn ascii_ci_search_matches_naive() {
+        for hay in ["", "a", "xxQz", "Hello qZ World", "zzzzzQ", "日本qz語"] {
+            for needle in ["q", "qz", "zq", "world", "h", "lo q", "zzzzzq", "zzzzzzq"] {
+                let naive = hay.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()));
+                assert_eq!(contains_ascii_ci(hay.as_bytes(), needle.as_bytes()), naive, "{hay} / {needle}");
+            }
+        }
+    }
+
+    /// WSL の中の検索が、Windows 側から 1 フォルダーずつ調べた結果と一致する。
+    /// 実行例: MYFILER_WSL_TEST=Ubuntu cargo test wsl_matches -- --ignored
+    #[test]
+    #[ignore = "WSL が必要"]
+    fn wsl_matches_walk() {
+        let distro = std::env::var("MYFILER_WSL_TEST").unwrap_or_else(|_| "Ubuntu".into());
+        let sh = |script: &str| {
+            let out = std::process::Command::new("wsl.exe").args(["-d", &distro, "--exec", "bash", "-c", script]).stdin(std::process::Stdio::null()).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let dir = sh(r##"d=$(mktemp -d "/tmp/myfiler it's-XXXXXX"); cd "$d"
+mkdir -p 'a b/c/d/e/f/g' .hid/x "q'q" 'br[1]'; echo Hello > 'a b/c/d/e/f/g/deep.txt'; echo hello > .hid/x/.dot.txt
+echo 'say HELLO' > "q'q/h:i?.txt"; echo x > 'br[1]/a[b].txt'; echo hello > $'nl\nname.txt'; : > empty.txt
+ln -s 'a b' ldir; ln -s 'a b/c/d/e/f/g/deep.txt' lfile.txt; ln -s nowhere lbad.txt; mkfifo ff.txt
+printf '予定表 Hello' | iconv -t SHIFT_JIS > sjis.txt; echo '予定表 ＡＢＣ' > utf8予定.txt
+printf '\xff\xfe' > u16.txt; printf '予定表 Hello' | iconv -t UTF-16LE >> u16.txt; echo 'gz Hello 予定表' | gzip > t.GZ
+printf 'hello\0bin' > bin.dat; echo $'\u212a' > kelvin.txt; echo "$d""##);
+        let root = format!(r"\\wsl.localhost\{}{}", distro, dir.replace('/', "\\"));
+        let list = |f: &dyn Fn(&mut Vec<String>)| { let mut v = Vec::new(); f(&mut v); v.sort(); v };
+        let row = |e: FileEntry| format!("{} {} {} {}", e.full_path(), e.is_dir, e.size, e.modified_ft);
+        let mut failures = Vec::new();
+        for (q, cs, re, grep) in [
+            ("txt", false, false, false), ("TXT", true, false, false), ("*.txt", false, false, false), ("d* ?eep.txt", false, false, false),
+            ("予定", false, false, false), ("a[b", false, false, false), ("b", false, false, false), ("'", false, false, false),
+            (r"^\.", false, true, false), ("nl", false, false, false), ("zzz", false, false, false),
+            ("hello", false, false, true), ("Hello", true, false, true), ("予定表", false, false, true), ("ａｂｃ", false, false, true),
+            ("k", false, false, true), (r"h.llo$", false, true, true), ("zzz", false, false, true),
+        ] {
+            let o = opts(cs, re, grep);
+            let m = Matcher::new(q, o).unwrap();
+            let c = AtomicBool::new(false);
+            let slow = list(&|v| { run(&root, &m, o, true, &c, |b, _| v.extend(b.into_iter().map(row))); });
+            let fast = list(&|v| assert_eq!(run_wsl(&root, &m, q, o, &c, &mut |b: Vec<FileEntry>, _| v.extend(b.into_iter().map(row))), Some((false, false)), "{q}"));
+            println!("{q} cs={cs} re={re} grep={grep}: {} 件", slow.len());
+            if slow != fast {
+                failures.push(format!("{q} grep={grep}\n  walk={slow:#?}\n  wsl={fast:#?}"));
+            }
+        }
+        sh(&format!("rm -r '{}'", dir.replace('\'', r"'\''")));
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

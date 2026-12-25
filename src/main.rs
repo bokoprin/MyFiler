@@ -35,6 +35,7 @@ mod tree_sticky;
 mod ui_helpers;
 mod undo_history;
 mod winutil;
+mod wsl_search;
 mod zip_support;
 
 use windows::Win32::Foundation::RECT;

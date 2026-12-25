@@ -1300,7 +1300,7 @@ fn folder_size_recursive(root: &str, cancel: &AtomicBool) -> u64 {
     let scanned = AtomicU64::new(0);
     crate::parallel_walk::walk_dirs(
         root,
-        12,
+        crate::parallel_walk::cores().saturating_sub(1).clamp(1, 12),
         0,
         cancel,
         &scanned,

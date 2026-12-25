@@ -9,12 +9,17 @@ use crate::entry::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
 use crate::find::{is_dot_entry, Find};
 use crate::winutil::{combine_path, combine_path_into, from_wide_slice, to_wide_into, trim_end_sep};
 
+pub fn cores() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+}
+
 struct DirQueue {
     dirs: VecDeque<String>,
     active: usize,
 }
 
 /// root 以下を並列走査する汎用エンジン。
+/// - `max_workers`: 作業スレッド数の上限。
 /// - `skip_attr_mask`: このマスクのいずれかの属性ビットが立っている項目をスキップ（例: HIDDEN | SYSTEM）。
 /// - `make_state`: 各ワーカースレッドごとのローカル状態を作るクロージャ。
 /// - `on_entry`: 各ファイル／ディレクトリごとに呼ばれるコールバック（false を返すとそのワーカーを早期終了）。
@@ -35,7 +40,7 @@ where
     FEntry: Fn(&mut S, &str, &WIN32_FIND_DATAW, bool) -> bool + Sync,
     FFinish: Fn(S) + Sync,
 {
-    // 前面操作用にコアを残し、共有フォルダーや同時走査では並列度を抑える。
+    // 共有フォルダーや同時走査では並列度を抑える。前面操作の邪魔をしないよう優先度は下げる。
     static ACTIVE: AtomicUsize = AtomicUsize::new(0);
     struct WalkGuard;
     impl Drop for WalkGuard {
@@ -43,9 +48,8 @@ where
     }
     let active = ACTIVE.fetch_add(1, Ordering::Relaxed) + 1;
     let _guard = WalkGuard;
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let limit = if root.starts_with(r"\\") { 3 } else { max_workers };
-    let workers = (cores.saturating_sub(1) / active).clamp(1, limit.max(1));
+    let workers = (max_workers / active).clamp(1, limit.max(1));
 
     let queue = Mutex::new(DirQueue {
         dirs: VecDeque::from([trim_end_sep(root).to_string()]),

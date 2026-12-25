@@ -15,6 +15,8 @@ zip = { version = "2", default-features = false, features = ["deflate", "time"] 
 encoding_rs = "0.8"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+memchr = "2"
+regex-syntax = { version = "0.8", default-features = false, features = ["std", "unicode-case"] }
 windows-core = "0.58"
 
 [dependencies.windows]

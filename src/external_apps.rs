@@ -147,7 +147,7 @@ pub fn can_open_in_wsl(folder: &str) -> bool {
         || (folder.len() >= 2 && folder.as_bytes()[0].is_ascii_alphabetic() && folder.as_bytes()[1] == b':')
 }
 
-fn wsl_exe_path() -> String {
+pub fn wsl_exe_path() -> String {
     let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
     combine_path(&sys, r"System32\wsl.exe")
 }

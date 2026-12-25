@@ -54,32 +54,14 @@ pub fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
     sl >= xl && s.is_char_boundary(sl - xl) && s[sl - xl..].eq_ignore_ascii_case(suffix)
 }
 
-/// ゼロアロケーションのバイト列部分一致検索（大文字小文字区別あり）。
+/// バイト列の部分一致検索（大文字小文字区別あり）。
 #[inline]
 pub fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    let nlen = needle.len();
-    if nlen == 0 {
-        return true;
-    }
-    if haystack.len() < nlen {
-        return false;
-    }
-    let first = needle[0];
-    let last = needle[nlen - 1];
-    let end = haystack.len() - nlen;
-    let mut i = 0;
-    while i <= end {
-        if haystack[i] == first && haystack[i + nlen - 1] == last {
-            if nlen <= 2 || &haystack[i + 1..i + nlen - 1] == &needle[1..nlen - 1] {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
+    memchr::memmem::find(haystack, needle).is_some()
 }
 
 /// ゼロアロケーションの ASCII 大文字小文字無視部分一致検索（needle_lower は小文字済み）。
+/// 文章に出にくい文字を目印にして、SIMD の memchr で候補まで飛ばす。
 #[inline]
 pub fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     let nlen = needle_lower.len();
@@ -89,26 +71,12 @@ pub fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     if haystack.len() < nlen {
         return false;
     }
-    let first = needle_lower[0];
-    let last = needle_lower[nlen - 1];
-    let end = haystack.len() - nlen;
-    let mut i = 0;
-    while i <= end {
-        if haystack[i].to_ascii_lowercase() == first
-            && haystack[i + nlen - 1].to_ascii_lowercase() == last
-        {
-            let mut j = 1;
-            let mid_end = nlen.saturating_sub(1);
-            while j < mid_end && haystack[i + j].to_ascii_lowercase() == needle_lower[j] {
-                j += 1;
-            }
-            if j >= mid_end {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
+    let common = |b: u8| b" etaoinsrlcdupm".iter().position(|&c| c == b).map_or(0, |i| 16 - i);
+    let at = (0..nlen).min_by_key(|&i| common(needle_lower[i])).unwrap_or(0);
+    let key = needle_lower[at];
+    let region = &haystack[at..=haystack.len() - nlen + at];
+    memchr::memchr2_iter(key, key.to_ascii_uppercase(), region)
+        .any(|i| haystack[i..i + nlen].eq_ignore_ascii_case(needle_lower))
 }
 
 pub fn trim_end_sep(s: &str) -> &str {
