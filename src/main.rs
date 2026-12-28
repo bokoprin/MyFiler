@@ -21,6 +21,7 @@ mod icon_cache;
 mod io_pool;
 mod menu;
 mod parallel_walk;
+mod remote;
 mod main_window;
 mod overlay_service;
 mod pane_group;

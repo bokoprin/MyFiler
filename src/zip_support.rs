@@ -543,8 +543,11 @@ fn extract_picked(archive_file: &str, picks: &Picks, dest_dir: &str) -> Result<(
     }
 }
 
-/// アーカイブ内の選択項目を dest_dir へ展開し、展開したトップレベルパスのリストを返す。
+/// アーカイブ内（SSH ならサーバー上）の選択項目を dest_dir へ展開し、展開したトップレベルパスのリストを返す。
 pub fn extract(archive_file: &str, inner_paths: &[String], dest_dir: &str) -> Result<Vec<String>, String> {
+    if crate::remote::is_remote(archive_file) {
+        return crate::remote::download(archive_file, inner_paths, dest_dir);
+    }
     extract_picked(archive_file, &Picks::new(inner_paths), dest_dir)?;
     let mut tops: Vec<String> = inner_paths
         .iter()

@@ -86,7 +86,12 @@ pub fn read_directory(path: &str, show_hidden: bool, cancel: &AtomicBool) -> Res
 
 /// フォルダー直下のフォルダーを名前順で返す（ツリーとパンくずのメニュー用）。
 pub fn read_subfolders(path: &str, show_hidden: bool) -> Result<Vec<FileEntry>, String> {
-    let mut dirs = read_directory(path, show_hidden, &AtomicBool::new(false))?;
+    let cancel = AtomicBool::new(false);
+    let mut dirs = if crate::remote::is_remote(path) {
+        crate::remote::read_folder(path, show_hidden, &cancel)?
+    } else {
+        read_directory(path, show_hidden, &cancel)?
+    };
     dirs.retain(|e| e.is_dir && e.location_path.is_none());
     dirs.sort_by(|a, b| cmp_logical(&a.name, &b.name));
     Ok(dirs)
@@ -215,7 +220,7 @@ fn key_of(path: &str) -> String {
 }
 
 pub fn prefetch(path: &str, show_hidden: bool) {
-    if path.is_empty() || { let l = path.to_lowercase(); l.contains(".zip") || l.contains(".7z") || l.contains(".rar") } {
+    if path.is_empty() || crate::remote::is_remote(path) || { let l = path.to_lowercase(); l.contains(".zip") || l.contains(".7z") || l.contains(".rar") } {
         return;
     }
     let key = key_of(path);

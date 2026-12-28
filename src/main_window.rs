@@ -445,6 +445,9 @@ impl AppWindow {
             return;
         }
         let mut path = self.active_pane().current_path.clone();
+        if crate::remote::is_remote(&path) {
+            return;
+        }
         if let Some(z) = &self.active_pane().zip_file {
             if let Some(dir) = parent_dir(z) {
                 path = dir;
@@ -1486,6 +1489,21 @@ fn on_crumb_action(crumb: HWND, act: crate::breadcrumb::CrumbAction) {
             let labels: Vec<String> = items.iter().rev().map(|(l, _)| l.clone()).collect();
             popup_list(main, &labels, pt).map(|i| items[items.len() - 1 - i].1.clone())
         }
+        CrumbAction::Children(path, pt) if crate::remote::is_remote(&path) => {
+            // 通信を待つ間も画面を止めないよう、別スレッドで読んでからメニューを出す
+            let Some(tx) = with_app(|a| a.tx.clone()) else { return };
+            let main_raw = main.0 as isize;
+            crate::io_pool::spawn(move || {
+                let dirs = dir_reader::read_subfolders(&path, show_hidden).unwrap_or_default();
+                post_ui_callback(main_raw, &tx, move || {
+                    let labels: Vec<String> = dirs.iter().map(|e| e.name.clone()).collect();
+                    if let Some(i) = popup_list(HWND(main_raw as *mut _), &labels, pt) {
+                        open_crumb(g, &dirs[i].full_path());
+                    }
+                });
+            });
+            None
+        }
         CrumbAction::Children(path, pt) => {
             let children: Vec<(String, String)> = if computer::is_computer_path(Some(&path)) {
                 computer::read_drives().into_iter().map(|d| (d.name, d.root)).collect()
@@ -1498,10 +1516,14 @@ fn on_crumb_action(crumb: HWND, act: crate::breadcrumb::CrumbAction) {
         }
     };
     if let Some(p) = target {
-        with_app(|a| {
-            a.set_active_group(g);
-            a.navigate_pane(g, &p, true, None, false);
-            a.groups[g].pane.focus_list();
-        });
+        open_crumb(g, &p);
     }
+}
+
+fn open_crumb(g: usize, path: &str) {
+    with_app(|a| {
+        a.set_active_group(g);
+        a.navigate_pane(g, path, true, None, false);
+        a.groups[g].pane.focus_list();
+    });
 }

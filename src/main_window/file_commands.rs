@@ -57,7 +57,8 @@ impl AppWindow {
         let inners = pane.selected_inner_paths();
         let main_hwnd = self.hwnd.0 as isize;
         let tx = self.tx.clone();
-        set_window_text(pane.lbl_status, "アーカイブを展開中...");
+        let remote = pane.in_remote();
+        set_window_text(pane.lbl_status, if remote { "サーバーからコピー中..." } else { "アーカイブを展開中..." });
         std::thread::spawn(move || {
             let res = zip_support::extract(&archive, &inners, &zip_support::new_temp_dir());
             post_ui_callback(main_hwnd, &tx, move || {
@@ -65,7 +66,7 @@ impl AppWindow {
                 with_app(|a| a.groups[pane_idx].pane.update_status());
                 match res {
                     Ok(paths) => ready(hwnd, paths),
-                    Err(e) => msg_box(hwnd, &format!("展開できませんでした:\n{}", e), "MyFiler", MB_OK | MB_ICONWARNING),
+                    Err(e) => msg_box(hwnd, &format!("{}できませんでした:\n{}", if remote { "コピー" } else { "展開" }, e), "MyFiler", MB_OK | MB_ICONWARNING),
                 }
             });
         });
@@ -74,7 +75,7 @@ impl AppWindow {
     pub(super) fn open_external_app(&self, kind: &'static str) {
         let pane = self.active_pane();
         if pane.in_zip() {
-            self.post_msg_box("ZIP内のフォルダーは開けません。通常のフォルダーに移動してください。".into(), kind, MB_OK | MB_ICONWARNING);
+            self.post_msg_box("ZIP内や SSH 接続先のフォルダーは開けません。通常のフォルダーに移動してください。".into(), kind, MB_OK | MB_ICONWARNING);
             return;
         }
         // フォルダーを1つだけ選んでいれば、そのフォルダーを開く。それ以外は表示中のフォルダーを開く。
@@ -286,6 +287,9 @@ impl AppWindow {
     }
 
     pub(super) fn show_selected_properties(&self, idx: usize) {
+        if self.groups[idx].pane.in_remote() {
+            return;
+        }
         let target = self.groups[idx]
             .pane
             .selected_entries()

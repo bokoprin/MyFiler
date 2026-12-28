@@ -45,6 +45,15 @@ pub fn segments(path: &str) -> Vec<(String, String)> {
         out.push((COMPUTER_NAME.to_string(), COMPUTER_PATH.to_string()));
         return out;
     }
+    if let Some((host, inner)) = crate::remote::split(path) {
+        let mut cur = format!("{}/", host);
+        out.push((host.to_string(), cur.clone()));
+        for part in inner.split('/').filter(|s| !s.is_empty()) {
+            cur = crate::winutil::combine_path(&cur, part);
+            out.push((part.to_string(), cur.clone()));
+        }
+        return out;
+    }
     let p = path.replace('/', "\\");
     let b = p.as_bytes();
     let (root_label, root_path, rest) = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
@@ -487,6 +496,13 @@ pub fn popup_list(owner: HWND, items: &[String], pt: POINT) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_segments() {
+        let paths: Vec<String> = segments("ssh://dev/home/a b").into_iter().map(|(_, p)| p).collect();
+        assert_eq!(paths, ["ssh://dev/", "ssh://dev/home", "ssh://dev/home/a b"]);
+        assert_eq!(segments("ssh://dev/")[0].0, "ssh://dev");
+    }
 
     #[test]
     fn drive_path() {

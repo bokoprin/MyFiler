@@ -89,9 +89,34 @@ impl AppWindow {
         let main_hwnd = self.hwnd.0 as isize;
         let tx = self.tx.clone();
         crate::io_pool::spawn(move || {
+            let mut target = target;
+            let mut opened = None;
+            if crate::remote::is_remote(&target) {
+                match crate::remote::open(&target, show_hidden, &cancel) {
+                    Ok(crate::remote::Opened::File(dir, fname)) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        post_ui_callback(main_hwnd, &tx, move || {
+                            with_app(|app| {
+                                if app.groups[pane_idx].pane.nav_version == ver {
+                                    app.load_pane(pane_idx, &dir, mode, Some(fname), quiet);
+                                }
+                            });
+                        });
+                        return;
+                    }
+                    Ok(crate::remote::Opened::Folder(path, entries)) => {
+                        let host = crate::remote::split(&path).map(|(h, _)| h.to_string());
+                        target = path;
+                        opened = Some(Ok((entries, host, None)));
+                    }
+                    Err(e) => opened = Some(Err(e)),
+                }
+            }
             let is_computer = computer::is_computer_path(Some(&target));
-            let exists = !is_computer && Path::new(&target).exists();
-            if !is_computer && !exists && zip_support::try_split(&target).is_none() {
+            let exists = opened.is_none() && !is_computer && Path::new(&target).exists();
+            if opened.is_none() && !is_computer && !exists && zip_support::try_split(&target).is_none() {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
@@ -118,7 +143,7 @@ impl AppWindow {
                     return;
                 }
             }
-            let mut res = load_entries_sync_or_zip(&target, show_hidden, &cancel);
+            let mut res = opened.unwrap_or_else(|| load_entries_sync_or_zip(&target, show_hidden, &cancel));
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
@@ -284,6 +309,9 @@ impl AppWindow {
                         "MyFiler",
                         MB_OK | MB_ICONWARNING,
                     );
+                } else if crate::remote::is_remote(&target) {
+                    // 更新やタブの復元では確認画面を出さず、古い一覧だと分かるようにする
+                    set_window_text(pane.lbl_status, "サーバーから読み込めませんでした（F5 で再試行）");
                 }
             }
         }

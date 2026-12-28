@@ -564,8 +564,14 @@ impl FilePane {
         }
     }
 
+    /// アーカイブの中か、SSH 接続先のフォルダーを表示している（どちらも読み取り専用で、
+    /// 項目は一時フォルダーへ取り出してから使う）。
     pub fn in_zip(&self) -> bool {
         self.zip_file.is_some()
+    }
+
+    pub fn in_remote(&self) -> bool {
+        self.zip_file.as_deref().is_some_and(crate::remote::is_remote)
     }
 
     /// 名前の変更の編集を取り消し、延ばしていた更新も捨てる（一覧の中身を入れ替える前に呼ぶ）。
@@ -1195,7 +1201,13 @@ impl FilePane {
     }
 
     pub fn normalize_input_path(raw: &str) -> String {
-        let s = expand_env_vars(raw.trim().trim_matches('"').trim());
+        let typed = raw.trim().trim_matches('"').trim();
+        if let Some(rest) = typed.get(crate::remote::SCHEME.len()..)
+            && typed[..crate::remote::SCHEME.len()].eq_ignore_ascii_case(crate::remote::SCHEME)
+        {
+            return format!("{}{}", crate::remote::SCHEME, rest);
+        }
+        let s = expand_env_vars(typed);
         if s.eq_ignore_ascii_case("PC") || computer::is_computer_path(Some(&s)) {
             return COMPUTER_PATH.to_string();
         }

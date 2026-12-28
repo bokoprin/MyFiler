@@ -31,6 +31,11 @@ powershell -ExecutionPolicy Bypass -File uninstall-default.ps1
 - **アーカイブの閲覧・展開（読み取り専用）**
   - `.zip`（`zip` クレート・UTF-8 / Shift_JIS 対応）および `.7z` / `.rar`（Windows 標準 `archiveint.dll`）をフォルダーのように開けます
   - 中のファイルを開く・コピー・ドラッグ・右クリック「フォルダーに展開」に対応（非同期展開・Zip Slip / 展開上限ガード付き）
+- **SSH 接続先の閲覧（読み取り専用）**
+  - アドレスバーに `ssh://接続先/home/ubuntu` と入力（パスを省くとホーム、`ユーザー@接続先:ポート` も可）。`~/.ssh/config` の接続先名と鍵を使用
+  - ファイルを開く・コピー・ドラッグに対応（一時フォルダーへ取得してから使うので、編集してもサーバーには反映されない。1 回 4 GiB まで）
+  - `.` で始まる項目は隠しファイル扱い。自動更新はしないので `F5` で更新。フォルダーを指すリンクは、フォルダーごとコピーするときは省く
+  - パスワードの入力には非対応。初めての接続先は、先にターミナルで `ssh 接続先` を実行して接続を確認しておく
 - **アドレスバーのパンくず表示**
   - 区切りクリックで移動、`›` クリックで子フォルダー一覧メニュー、空き領域クリックで直接入力（`%USERPROFILE%` などの環境変数対応）
 - **絞り込み & 検索（`Ctrl+F`）**
@@ -86,6 +91,7 @@ powershell -ExecutionPolicy Bypass -File uninstall-default.ps1
 | `src/tree_sticky.rs` | フォルダーツリーのスティッキースクロール固定表示 |
 | `src/breadcrumb.rs` | パンくずアドレスバー |
 | `src/dir_reader.rs` | `FindFirstFileExW` による高速ディレクトリ列挙と先読み |
+| `src/remote.rs` | SSH 接続先の一覧取得とコピー（`ssh.exe` 経由の SFTP） |
 | `src/entry.rs` | `FileEntry` モデルと比較ロジック |
 | `src/computer.rs` | ドライブ一覧取得と先読み |
 | `src/drive_space.rs` | ドライブ空き容量取得・キャッシュ |

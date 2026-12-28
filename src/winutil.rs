@@ -92,6 +92,10 @@ pub fn trim_end_sep(s: &str) -> &str {
 
 #[inline]
 pub fn path_equals(a: &str, b: &str) -> bool {
+    if crate::remote::is_remote(a) {
+        // Linux のファイル名は大文字と小文字を区別する
+        return a.trim_end_matches('/') == b.trim_end_matches('/');
+    }
     let a = trim_end_sep(a);
     let b = trim_end_sep(b);
     a.eq_ignore_ascii_case(b) || (!(a.is_ascii() && b.is_ascii()) && a.to_lowercase() == b.to_lowercase())
@@ -113,6 +117,9 @@ pub fn path_root(path: &str) -> Option<String> {
 }
 
 pub fn parent_dir(path: &str) -> Option<String> {
+    if crate::remote::is_remote(path) {
+        return crate::remote::parent(path);
+    }
     let trimmed = path.trim_end_matches(['\\', '/']);
     if trimmed.len() <= 2 {
         return None;
@@ -160,7 +167,11 @@ pub fn combine_path(base: &str, name: &str) -> String {
     }
     let mut out = String::with_capacity(base.len() + 1 + name.len());
     out.push_str(base);
-    if !base.ends_with('\\') && !base.ends_with('/') {
+    if crate::remote::is_remote(base) {
+        if !base.ends_with('/') {
+            out.push('/');
+        }
+    } else if !base.ends_with('\\') && !base.ends_with('/') {
         out.push('\\');
     }
     out.push_str(name);
@@ -392,6 +403,16 @@ pub fn expand_env_vars(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_paths() {
+        assert_eq!(combine_path("ssh://dev/", "home"), "ssh://dev/home");
+        assert_eq!(combine_path("ssh://dev/home", "a"), "ssh://dev/home/a");
+        assert_eq!(parent_dir("ssh://dev/home").as_deref(), Some("ssh://dev/"));
+        assert_eq!(file_name("ssh://dev/home/a.txt"), "a.txt");
+        assert!(path_equals("ssh://dev/a/", "ssh://dev/a"));
+        assert!(!path_equals("ssh://dev/App", "ssh://dev/app"));
+    }
 
     #[test]
     fn natural_ordering() {
