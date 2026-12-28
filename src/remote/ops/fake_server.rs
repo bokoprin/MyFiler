@@ -36,14 +36,35 @@ pub fn chown(host: &str, path: &str, uid: u32) {
     disk(host).lock().unwrap().get_mut(path).unwrap().uid = uid;
 }
 
+/// ほかの人が書き換えたことにする。
+pub fn write(host: &str, path: &str, data: &[u8], mtime: u32) {
+    let d = disk(host);
+    let mut t = d.lock().unwrap();
+    let n = t.entry(path.into()).or_insert_with(|| Node { mode: S_IFREG | 0o644, uid: 1000, ..Default::default() });
+    (n.data, n.mtime) = (data.to_vec(), mtime);
+}
+
+fn broken() -> &'static Mutex<HashSet<(String, String)>> {
+    static B: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+    B.get_or_init(Default::default)
+}
+
+/// このファイルへの書き込みを、容量不足のように失敗させる。
+pub fn set_full(host: &str, path: &str, full: bool) {
+    let key = (host.to_string(), path.to_string());
+    let mut b = broken().lock().unwrap();
+    if full { b.insert(key); } else { b.remove(&key); }
+}
+
 pub fn connect(host: &str) -> (Box<dyn Write + Send>, Box<dyn Read + Send>) {
     let (in_r, in_w) = io::pipe().unwrap();
     let (out_r, out_w) = io::pipe().unwrap();
     let tree = disk(host);
     // 名前に old を含む接続先は、拡張機能の無い古いサーバー
     let old = host.contains("old");
+    let host = host.to_string();
     std::thread::spawn(move || {
-        let _ = serve(in_r, out_w, tree, old);
+        let _ = serve(in_r, out_w, tree, old, &host);
     });
     (Box::new(in_w), Box::new(out_r))
 }
@@ -123,24 +144,31 @@ enum Handle {
 }
 
 struct NewAttrs {
+    owner: Option<u32>,
     mode: Option<u32>,
     mtime: Option<u32>,
 }
 
 fn read_attrs(b: &mut Body) -> NewAttrs {
     let flags = b.u32().unwrap();
-    assert_eq!(flags & !12, 0, "想定外の属性");
+    assert_eq!(flags & !14, 0, "想定外の属性");
+    let owner = (flags & 2 != 0).then(|| {
+        let uid = b.u32().unwrap();
+        b.u32().unwrap();
+        uid
+    });
     let mode = (flags & 4 != 0).then(|| b.u32().unwrap());
     let mtime = (flags & 8 != 0).then(|| {
         b.u32().unwrap();
         b.u32().unwrap()
     });
-    NewAttrs { mode, mtime }
+    NewAttrs { owner, mode, mtime }
 }
 
 fn apply(t: &mut Tree, path: &str, a: NewAttrs) -> Result<(), Fail> {
     let n = t.get_mut(path).ok_or(NOENT)?;
-    if n.uid != 1000 {
+    // 持ち主を変えられるのは管理者だけ
+    if n.uid != 1000 || a.owner.is_some_and(|u| u != n.uid) {
         return Err(DENIED);
     }
     if let Some(m) = a.mode {
@@ -165,7 +193,7 @@ enum Reply {
     Is(u8, Vec<u8>),
 }
 
-fn serve(mut rx: io::PipeReader, mut tx: io::PipeWriter, tree: Arc<Mutex<Tree>>, old: bool) -> io::Result<()> {
+fn serve(mut rx: io::PipeReader, mut tx: io::PipeWriter, tree: Arc<Mutex<Tree>>, old: bool, host: &str) -> io::Result<()> {
     let mut handles: HashMap<Vec<u8>, Handle> = HashMap::new();
     let mut next = 0u32;
     let mut clock = 1_700_000_000u32;
@@ -188,7 +216,7 @@ fn serve(mut rx: io::PipeReader, mut tx: io::PipeWriter, tree: Arc<Mutex<Tree>>,
             next += 1;
             let mut b = Body(&p[5..]);
             let mut t = tree.lock().unwrap();
-            let res = handle(p[0], &mut b, &mut t, &mut handles, next, clock, old);
+            let res = handle(p[0], &mut b, &mut t, &mut handles, next, clock, old, host);
             assert!(b.0.is_empty(), "要求 {} に余分なデータがあります", p[0]);
             let (kind, body) = match res {
                 Ok(Reply::Is(k, body)) => (k, body),
@@ -209,7 +237,8 @@ fn serve(mut rx: io::PipeReader, mut tx: io::PipeWriter, tree: Arc<Mutex<Tree>>,
     }
 }
 
-fn handle(kind: u8, b: &mut Body, t: &mut Tree, handles: &mut HashMap<Vec<u8>, Handle>, next: u32, clock: u32, old: bool) -> Result<Reply, Fail> {
+#[allow(clippy::too_many_arguments)]
+fn handle(kind: u8, b: &mut Body, t: &mut Tree, handles: &mut HashMap<Vec<u8>, Handle>, next: u32, clock: u32, old: bool, host: &str) -> Result<Reply, Fail> {
     let file = |handles: &HashMap<Vec<u8>, Handle>, h: &[u8]| match handles.get(h) {
         Some(Handle::File(p)) => Ok(p.clone()),
         _ => Err(FAILURE),
@@ -264,7 +293,8 @@ fn handle(kind: u8, b: &mut Body, t: &mut Tree, handles: &mut HashMap<Vec<u8>, H
             let mut out = (items.len() as u32 + 1).to_be_bytes().to_vec();
             for (name, n) in items.iter().chain([&(".".to_string(), Node::default())]) {
                 put_bytes(&mut out, name.as_bytes());
-                put_bytes(&mut out, b"long");
+                // 名前に hard を含むものは、ハードリンクが 2 つあることにする
+                put_bytes(&mut out, format!("-rw-r--r--    {} me me 1 Dec 28 10:00 {}", if name.contains("hard") { 2 } else { 1 }, name).as_bytes());
                 put_node(&mut out, n);
             }
             Ok(Reply::Is(NAME, out))
@@ -285,6 +315,9 @@ fn handle(kind: u8, b: &mut Body, t: &mut Tree, handles: &mut HashMap<Vec<u8>, H
             let path = file(handles, b.bytes().unwrap())?;
             let at = b.u64().unwrap() as usize;
             let data = b.bytes().unwrap();
+            if broken().lock().unwrap().contains(&(host.into(), path.clone())) {
+                return Err(FAILURE);
+            }
             let n = t.get_mut(&path).ok_or(FAILURE)?;
             if n.data.len() < at + data.len() {
                 n.data.resize(at + data.len(), 0);
@@ -367,6 +400,9 @@ fn handle(kind: u8, b: &mut Body, t: &mut Tree, handles: &mut HashMap<Vec<u8>, H
                 let (at, len) = (b.u64().unwrap() as usize, b.u64().unwrap() as usize);
                 let to = file(handles, b.bytes().unwrap())?;
                 let out_at = b.u64().unwrap() as usize;
+                if broken().lock().unwrap().contains(&(host.into(), to.clone())) {
+                    return Err(FAILURE);
+                }
                 let src = t.get(&from).ok_or(FAILURE)?.data.clone();
                 let end = if len == 0 { src.len() } else { src.len().min(at + len) };
                 let n = t.get_mut(&to).ok_or(FAILURE)?;

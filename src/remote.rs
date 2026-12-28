@@ -49,9 +49,13 @@ const IDLE_LIMIT: Duration = Duration::from_secs(300);
 /// 返事を待たずに続けて送る要求の数と、1 回に読む大きさ。
 const WINDOW: usize = 64;
 const CHUNK: u32 = 32 * 1024;
+/// Linux で使えるパスの長さの上限。
+const MAX_PATH_LEN: usize = 4096;
 const MAX_PACKET: usize = 16 * 1024 * 1024;
+/// 合計が上限を超えたときのエラー文。
+pub const TOO_LARGE: &str = "コピーする合計サイズが大きすぎます";
 /// 1 回のコピーで取得する合計の上限。
-const DOWNLOAD_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const DOWNLOAD_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
@@ -105,7 +109,7 @@ impl Error {
 
 type Res<T> = Result<T, Error>;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 struct Attrs {
     size: u64,
     uid: u32,
@@ -224,6 +228,10 @@ struct Conn {
     posix_rename: bool,
     copy_data: bool,
     progress: Option<Arc<Progress>>,
+    /// 既にあるファイルへ直接書いている間は、途中でやめると壊れるので中止を受け付けない
+    no_cancel: bool,
+    /// 最後に調べたフォルダーの中の、ハードリンクの数が 2 以上のファイル
+    links: Option<(String, HashSet<String>)>,
 }
 
 impl Drop for Conn {
@@ -315,7 +323,7 @@ impl Conn {
 
     /// SFTP のあいさつを交わす。
     fn start(child: Option<Child>, tx: Box<dyn Write + Send>, rx: Box<dyn Read + Send>, stderr: Arc<Mutex<String>>, dest: &str) -> Res<Self> {
-        let mut conn = Conn { child, tx: Some(tx), rx: BufReader::with_capacity(64 * 1024, rx), stderr, next_id: 0, posix_rename: false, copy_data: false, progress: None };
+        let mut conn = Conn { child, tx: Some(tx), rx: BufReader::with_capacity(64 * 1024, rx), stderr, next_id: 0, posix_rename: false, copy_data: false, progress: None, no_cancel: false, links: None };
         let hello = conn.send_raw(&[0, 0, 0, 5, INIT, 0, 0, 0, 3]).and_then(|_| conn.recv_raw());
         match hello {
             Ok(p) if p.first() == Some(&VERSION) => {
@@ -364,20 +372,22 @@ impl Conn {
 
     fn check_cancel(&self) -> Res<()> {
         match &self.progress {
-            Some(p) if p.cancel.load(Ordering::Relaxed) => Err(Error::Local(CANCELLED.into())),
+            Some(p) if !self.no_cancel && p.cancel.load(Ordering::Relaxed) => Err(Error::Local(CANCELLED.into())),
             _ => Ok(()),
         }
     }
 
     fn advance(&self, bytes: u64) {
-        if let Some(p) = &self.progress {
+        if let Some(p) = &self.progress
+            && !self.no_cancel
+        {
             p.done.fetch_add(bytes, Ordering::Relaxed);
         }
     }
 
     fn show_item(&self, path: &str) {
         if let Some(p) = &self.progress {
-            p.set_item(crate::winutil::file_name(path));
+            p.set_item(base_name(path));
         }
     }
 
@@ -439,17 +449,17 @@ impl Conn {
         body.text()
     }
 
-    /// リンクをたどった先の情報。見つからない・読めないものは None。
-    fn stat_many(&mut self, paths: &[String]) -> Res<Vec<Option<Attrs>>> {
+    /// まとめて調べる（STAT ならリンクをたどった先、LSTAT ならリンク自体）。見つからない・読めないものは None。
+    fn stat_many(&mut self, kind: u8, paths: &[String]) -> Res<Vec<Option<Attrs>>> {
         let mut out = vec![None; paths.len()];
         for (n, group) in paths.chunks(WINDOW).enumerate() {
             let mut ids = HashMap::new();
             for (i, path) in group.iter().enumerate() {
-                ids.insert(self.send(STAT, |b| put_bytes(b, path.as_bytes()))?, n * WINDOW + i);
+                ids.insert(self.send(kind, |b| put_bytes(b, path.as_bytes()))?, n * WINDOW + i);
             }
             for _ in group {
-                let (kind, id, p) = self.recv()?;
-                if kind == ATTRS
+                let (got, id, p) = self.recv()?;
+                if got == ATTRS
                     && let Some(&i) = ids.get(&id)
                 {
                     out[i] = Some(Body(&p[5..]).attrs()?);
@@ -469,7 +479,7 @@ impl Conn {
         let mut out = self.list_raw(dir, cancel)?;
         let links: Vec<usize> = (0..out.len()).filter(|&i| out[i].2).collect();
         let paths: Vec<String> = links.iter().map(|&i| join(dir, &out[i].0)).collect();
-        for (i, a) in links.into_iter().zip(self.stat_many(&paths)?) {
+        for (i, a) in links.into_iter().zip(self.stat_many(STAT, &paths)?) {
             if let Some(a) = a {
                 out[i].1 = a;
             }
@@ -479,8 +489,18 @@ impl Conn {
 
     /// フォルダー直下の項目。リンクはリンク自体の情報のまま返す。
     fn list_raw(&mut self, dir: &str, cancel: &AtomicBool) -> Res<Vec<(String, Attrs, bool)>> {
+        let mut out = Vec::new();
+        self.read_dir(dir, cancel, &mut |name, _, attrs| out.push((name, attrs, attrs.is(S_IFLNK))))?;
+        Ok(out)
+    }
+
+    /// フォルダー直下の項目ごとに、名前・`ls -l` 形式の説明・情報を渡す。
+    fn read_dir(&mut self, dir: &str, cancel: &AtomicBool, each: &mut dyn FnMut(String, &[u8], Attrs)) -> Res<()> {
+        if dir.len() > MAX_PATH_LEN {
+            // 際限なく深いフォルダーを返すサーバーで、処理が終わらなくなるのを防ぐ
+            return Err(Error::Local("フォルダーが深すぎます".into()));
+        }
         let handle = self.open_handle(OPENDIR, dir)?;
-        let mut out: Vec<(String, Attrs, bool)> = Vec::new();
         let read = loop {
             if cancel.load(Ordering::Relaxed) {
                 break Err(Error::Local("cancelled".into()));
@@ -493,22 +513,21 @@ impl Conn {
             let mut body = Body(&p[5..]);
             for _ in 0..body.u32()? {
                 let name = body.text()?;
-                body.bytes()?;
+                let long = body.bytes()?;
                 let attrs = body.attrs()?;
                 if name != "." && name != ".." && !name.contains('/') {
-                    out.push((name, attrs, attrs.is(S_IFLNK)));
+                    each(name, long, attrs);
                 }
             }
         };
         if !matches!(read, Err(Error::Lost(_))) {
             self.close_handle(&handle)?;
         }
-        read?;
-        Ok(out)
+        read
     }
 
     /// ファイルを target へ書く。途中で失敗しても、送った要求の応答は受け取り切る。
-    fn read_file(&mut self, path: &str, target: &File, total: &mut u64) -> Res<()> {
+    fn read_file(&mut self, path: &str, target: &File, left: &mut u64) -> Res<()> {
         let handle = self.open_handle(OPEN, path)?;
         let mut pending: HashMap<u32, (u64, u32)> = HashMap::new();
         let mut again: VecDeque<(u64, u32)> = VecDeque::new();
@@ -549,15 +568,16 @@ impl Conn {
                 continue;
             }
             let data = Body(&p[5..]).bytes()?;
-            *total += data.len() as u64;
+            let over = data.len() as u64 > *left;
+            *left = left.saturating_sub(data.len() as u64);
             self.advance(data.len() as u64);
             if failed.is_none()
                 && let Err(e) = self.check_cancel()
             {
                 failed = Some(e);
             }
-            if *total > DOWNLOAD_MAX_BYTES {
-                failed.get_or_insert(Error::Local("コピーする合計サイズが上限（4 GiB）を超えています".into()));
+            if over {
+                failed.get_or_insert(Error::Local(TOO_LARGE.into()));
             } else if failed.is_none()
                 && let Err(e) = write_at(target, data, at)
             {
@@ -617,6 +637,11 @@ fn write_at(f: &File, mut data: &[u8], mut at: u64) -> io::Result<()> {
         at += n as u64;
     }
     Ok(())
+}
+
+/// サーバー上のパスの最後の名前。`\` は名前の一部として扱う。
+pub fn base_name(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or_default()
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -684,6 +709,8 @@ fn with_conn_once<T>(host: &str, progress: &Arc<Progress>, f: impl FnOnce(&mut C
 
 fn keep(host: &str, mut conn: Conn) {
     conn.progress = None;
+    conn.no_cancel = false;
+    conn.links = None;
     let mut map = idle().lock().unwrap_or_else(|e| e.into_inner());
     let list = map.entry(host.to_string()).or_default();
     if list.len() < MAX_IDLE {
@@ -712,7 +739,7 @@ pub fn open(path: &str, show_hidden: bool, cancel: &AtomicBool) -> Result<Opened
                     return Err(e);
                 }
                 let dir = parent(&full).unwrap_or_else(|| format!("{}/", host));
-                return Ok(Opened::File(dir, crate::winutil::file_name(&full).to_string()));
+                return Ok(Opened::File(dir, base_name(&full).to_string()));
             }
             r => r?,
         };
@@ -791,33 +818,40 @@ fn unique_name(name: &str, used: &mut HashSet<String>) -> String {
     out
 }
 
-/// サーバー上の項目を dest_dir へコピーし、作ったファイル・フォルダーのパスを返す。
-/// フォルダーの中のリンクは、ファイルを指すものだけコピーする（循環を避けるため）。
-pub fn download(host: &str, inners: &[String], dest_dir: &str) -> Result<Vec<String>, String> {
-    download_with(host, inners, dest_dir, &Arc::new(Progress::default()))
+/// PC に取り出した結果。
+#[derive(Default)]
+pub struct Downloaded {
+    /// 指定された項目を置いた、PC のパス
+    pub tops: Vec<String>,
+    /// 取り出せずに省いたもの（サーバー上のパス）
+    pub omitted: Vec<String>,
+    /// PC のパスごとの、サーバー上での名前と権限
+    pub origin: HashMap<String, (String, u32)>,
 }
 
-/// 進み具合を伝えながら download を行う。
-pub fn download_with(host: &str, inners: &[String], dest_dir: &str, progress: &Arc<Progress>) -> Result<Vec<String>, String> {
+/// サーバー上の項目を dest_dir へコピーする。合計が max バイトを超えたらやめる。
+/// フォルダーの中のリンクは、ファイルを指すものだけコピーする（循環を避けるため）。
+pub fn download(host: &str, inners: &[String], dest_dir: &str, max: u64, progress: &Arc<Progress>) -> Result<Downloaded, String> {
     let res = with_conn_once(host, progress, |c| {
-        let mut total = 0u64;
+        let mut left = max;
         let mut used = HashSet::new();
-        let mut tops = Vec::new();
+        let mut out = Downloaded::default();
         fs::create_dir_all(dest_dir).map_err(local)?;
         for inner in inners {
-            let name = inner.rsplit('/').next().unwrap_or_default();
+            let name = base_name(inner);
             let to = combine_path(dest_dir, &unique_name(name, &mut used));
             let attrs = c.stat(inner).map_err(|e| at(inner, e))?;
             if attrs.is(S_IFDIR) {
-                copy_folder(c, inner, &to, &mut total)?;
+                copy_folder(c, inner, &attrs, &to, &mut left, &mut out)?;
             } else if attrs.is(S_IFREG) {
-                copy_file(c, inner, &attrs, &to, &mut total)?;
+                copy_file(c, inner, &attrs, &to, &mut left)?;
+                out.origin.insert(to.clone(), (name.into(), attrs.mode));
             } else {
                 return Err(at(inner, Error::Local("通常のファイルではないためコピーできません".into())));
             }
-            tops.push(to);
+            out.tops.push(to);
         }
-        Ok(tops)
+        Ok(out)
     });
     if res.is_err() {
         let _ = fs::remove_dir_all(dest_dir);
@@ -838,26 +872,32 @@ fn at(inner: &str, e: Error) -> Error {
     }
 }
 
-fn copy_file(c: &mut Conn, inner: &str, attrs: &Attrs, to: &str, total: &mut u64) -> Res<()> {
+fn copy_file(c: &mut Conn, inner: &str, attrs: &Attrs, to: &str, left: &mut u64) -> Res<()> {
     c.check_cancel()?;
     c.show_item(inner);
     let f = File::create(to).map_err(local)?;
-    c.read_file(inner, &f, total).map_err(|e| at(inner, e))?;
+    c.read_file(inner, &f, left).map_err(|e| at(inner, e))?;
     let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(attrs.mtime as u64));
     Ok(())
 }
 
-fn copy_folder(c: &mut Conn, inner: &str, to: &str, total: &mut u64) -> Res<()> {
-    let mut queue = vec![(inner.to_string(), to.to_string())];
-    while let Some((dir, to)) = queue.pop() {
+fn copy_folder(c: &mut Conn, inner: &str, attrs: &Attrs, to: &str, left: &mut u64, out: &mut Downloaded) -> Res<()> {
+    let mut queue = vec![(inner.to_string(), attrs.mode, to.to_string())];
+    while let Some((dir, mode, to)) = queue.pop() {
+        c.check_cancel()?;
         fs::create_dir_all(&to).map_err(local)?;
+        out.origin.insert(to.clone(), (base_name(&dir).into(), mode));
         let mut used = HashSet::new();
         for (name, attrs, link) in c.list(&dir, &AtomicBool::new(false)).map_err(|e| at(&dir, e))? {
             let from = join(&dir, &name);
             if attrs.is(S_IFREG) {
-                copy_file(c, &from, &attrs, &combine_path(&to, &unique_name(&name, &mut used)), total)?;
+                let to = combine_path(&to, &unique_name(&name, &mut used));
+                copy_file(c, &from, &attrs, &to, left)?;
+                out.origin.insert(to, (name, attrs.mode));
             } else if attrs.is(S_IFDIR) && !link {
-                queue.push((from, combine_path(&to, &unique_name(&name, &mut used))));
+                queue.push((from, attrs.mode, combine_path(&to, &unique_name(&name, &mut used))));
+            } else {
+                out.omitted.push(from);
             }
         }
     }
@@ -933,7 +973,7 @@ mod tests {
         assert!(matches!(open(&format!("{}/etc/hostname", host), false, &cancel), Ok(Opened::File(d, n)) if d == format!("{}/etc", host) && n == "hostname"));
         let dest = std::env::temp_dir().join(format!("myfiler-ssh-test-{}", std::process::id()));
         let t = Instant::now();
-        let tops = download(host, &[inner.to_string()], &dest.to_string_lossy()).unwrap();
+        let tops = download(host, &[inner.to_string()], &dest.to_string_lossy(), DOWNLOAD_MAX_BYTES, &Default::default()).unwrap().tops;
         println!("コピー {:?} {}", t.elapsed(), tops[0]);
     }
 }

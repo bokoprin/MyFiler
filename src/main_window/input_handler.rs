@@ -298,7 +298,7 @@ pub(super) fn handle_pre_translate_message(msg: &MSG) -> bool {
                         if vk == VK_RETURN {
                             let txt = get_window_text(a.groups[g].pane.txt_address);
                             a.set_active_group(g);
-                            a.navigate_pane(g, &txt, true, None, false);
+                            a.navigate_pane(g, txt.trim(), true, None, false);
                             a.groups[g].pane.focus_list();
                             return true;
                         }

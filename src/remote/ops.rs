@@ -7,6 +7,11 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 const TRASH: &str = ".local/share/Trash";
 /// 送信中・コピー中の一時ファイルの目印。
 const PART: &str = ".myfiler-part";
+/// 既にあるファイルへの書き込みが途中で失敗したことを示す文。
+pub const INCOMPLETE: &str = "サーバー上のファイルへの書き込みが途中で失敗し、内容が不完全になっています";
+/// 送り返しを途中でやめた理由（画面には出さない）。
+const STALE: &str = "stale";
+const EDITING: &str = "editing";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Choice {
@@ -26,10 +31,39 @@ pub struct Conflict {
 /// 元に戻すときに使う、行ったことの記録（パスはサーバー上のもの）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
-    Created(String),
-    Moved { from: String, to: String },
+    Created { path: String, mark: Option<Mark> },
+    Moved { from: String, to: String, mark: Option<Mark> },
     /// ごみ箱の中のパス
     Trashed(String),
+}
+
+/// 操作直後の項目の状態。元に戻す前に、後から変わっていないか比べる。
+#[derive(Clone, Copy, Debug)]
+pub struct Mark(Attrs);
+
+impl PartialEq for Mark {
+    fn eq(&self, o: &Self) -> bool {
+        let (a, b) = (&self.0, &o.0);
+        // フォルダーの日時は中身を元に戻すだけでも変わるので、種類だけを比べる
+        a.mode & S_IFMT == b.mode & S_IFMT && (a.is(S_IFDIR) || (a.size, a.mtime) == (b.size, b.mtime))
+    }
+}
+
+impl Step {
+    fn created(path: &str) -> Self {
+        Step::Created { path: path.into(), mark: None }
+    }
+}
+
+/// 元に戻すと、後から加わったものまで一緒にごみ箱へ移るおそれがある項目（フォルダーなど）。
+pub fn undo_risks(steps: &[Step]) -> Vec<String> {
+    steps
+        .iter()
+        .filter_map(|s| match s {
+            Step::Created { path, mark } if mark.is_none_or(|m| m.0.is(S_IFDIR)) => Some(path.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 type Ask<'a> = dyn FnMut(&Conflict) -> (Choice, bool) + 'a;
@@ -45,11 +79,15 @@ pub struct Ctx<'a> {
     pub skipped: usize,
     /// 扱えずに省いた項目
     pub omitted: Vec<String>,
+    /// 権限や所有者を引き継げなかった項目
+    pub attrs_lost: Vec<String>,
+    /// PC に取り出したものを別のサーバーへ送るときの、元の名前と権限（キーは PC のパス）
+    pub origin: HashMap<String, (String, u32)>,
 }
 
 impl<'a> Ctx<'a> {
     pub fn new(progress: Arc<Progress>, ask: &'a mut Ask<'a>) -> Self {
-        Self { progress, ask, always: None, steps: Vec::new(), irreversible: false, skipped: 0, omitted: Vec::new() }
+        Self { progress, ask, always: None, steps: Vec::new(), irreversible: false, skipped: 0, omitted: Vec::new(), attrs_lost: Vec::new(), origin: HashMap::new() }
     }
 
     /// 上書きしてよいか尋ねる。
@@ -183,6 +221,60 @@ impl Conn {
             put_bytes(b, from.as_bytes());
             put_bytes(b, to.as_bytes());
         })
+    }
+
+    /// 一時ファイル temp を、既にある target と入れ替える。
+    fn swap_in(&mut self, temp: &str, target: &str) -> Res<()> {
+        if self.posix_rename {
+            return self.rename_over(temp, target);
+        }
+        // 古いサーバーは上書きできないので、元のファイルをよけてから置く
+        let aside = part_name(target);
+        self.rename_new(target, &aside)?;
+        match self.rename_new(temp, target) {
+            Ok(()) => self.path_op(REMOVE, &aside),
+            Err(Error::Lost(m)) => Err(Error::Lost(format!("{}\n\n元のファイルは、サーバーの次の場所に残っている可能性があります:\n{}", m, aside))),
+            Err(e) => match self.rename_new(&aside, target) {
+                Ok(()) => Err(e),
+                Err(_) => Err(Error::Local(format!("{}\n\n元のファイルは、サーバーの次の場所にあります:\n{}", e.message(), aside))),
+            },
+        }
+    }
+
+    /// 別の名前（ハードリンク）でも使われているファイルか。SFTP の情報には無いので、一覧の説明文から読み取る。
+    fn is_hard_linked(&mut self, path: &str) -> Res<bool> {
+        let (dir, name) = split_last(path);
+        if self.links.as_ref().is_none_or(|(d, _)| d != dir) {
+            let mut found = HashSet::new();
+            let res = self.read_dir(dir, &AtomicBool::new(false), &mut |name, long, a| {
+                if a.is(S_IFREG) && link_count(long) > 1 {
+                    found.insert(name);
+                }
+            });
+            if let Err(e @ Error::Lost(_)) = res {
+                return Err(e);
+            }
+            self.links = Some((dir.to_string(), found));
+        }
+        Ok(self.links.as_ref().is_some_and(|(_, found)| found.contains(name)))
+    }
+
+    /// リンクをたどると同じファイルになるか。たどれなければ別のものとみなす。
+    fn same_file(&mut self, a: &str, b: &str) -> Res<bool> {
+        let mut real = [None, None];
+        for (out, p) in real.iter_mut().zip([a, b]) {
+            *out = match self.realpath(p) {
+                Err(e @ Error::Lost(_)) => return Err(e),
+                r => r.ok(),
+            };
+        }
+        Ok(real[0].is_some() && real[0] == real[1])
+    }
+
+    /// src の中身を dst のフォルダーに合わせてよいか。リンクを通って自分の中へ写すと終わらなくなる。
+    fn check_merge(&mut self, src: &str, dst: &str) -> Res<()> {
+        let (s, d) = (self.realpath(src)?, self.realpath(dst)?);
+        if is_within(&d, &s) { err(src, INTO_ITSELF) } else { Ok(()) }
     }
 
     /// まとめて消す。最初の失敗を返すが、残りも試す。
@@ -332,8 +424,16 @@ impl Conn {
 }
 
 fn put_attrs(b: &mut Vec<u8>, mode: Option<u32>, mtime: Option<u32>) {
-    let flags = if mode.is_some() { 4u32 } else { 0 } | if mtime.is_some() { 8 } else { 0 };
+    put_all_attrs(b, None, mode, mtime);
+}
+
+fn put_all_attrs(b: &mut Vec<u8>, owner: Option<(u32, u32)>, mode: Option<u32>, mtime: Option<u32>) {
+    let flags = if owner.is_some() { 2u32 } else { 0 } | if mode.is_some() { 4 } else { 0 } | if mtime.is_some() { 8 } else { 0 };
     b.extend_from_slice(&flags.to_be_bytes());
+    if let Some((uid, gid)) = owner {
+        b.extend_from_slice(&uid.to_be_bytes());
+        b.extend_from_slice(&gid.to_be_bytes());
+    }
     if let Some(m) = mode {
         b.extend_from_slice(&(m & 0o7777).to_be_bytes());
     }
@@ -362,78 +462,149 @@ fn cut(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-/// ファイルを一時名で書き終えてから dst に置く。途中で失敗しても、既にあるファイルは変わらない。
-/// 所有者が変わってしまう場合と、フォルダーに書けない場合だけ、既にあるファイルへ直接書く。
-fn put_file(
-    c: &mut Conn,
-    dst: &str,
+/// put_file での置き方。
+#[derive(Default)]
+struct Put {
     overwrite: bool,
+    /// dst がリンクなら、リンクを残して指す先の中身を書き換える（移動のときは、リンクそのものを置き換える）
+    follow: bool,
+    /// 新しく置くファイルの権限・日時・所有者
     mode: Option<u32>,
     mtime: Option<u32>,
-    fill: &mut dyn FnMut(&mut Conn, &[u8]) -> Res<()>,
-) -> Res<()> {
+    owner: Option<(u32, u32)>,
+    /// 置き換える直前に、まだこの状態であることを確かめる
+    expect: Option<Stamp>,
+}
+
+#[derive(Default)]
+struct Placed {
+    /// 置いた直後の情報
+    attrs: Attrs,
+    /// 権限か所有者を引き継げなかった
+    attrs_lost: bool,
+}
+
+/// ファイルを一時名で書き終えてから dst に置く。途中で失敗しても、既にあるファイルは変わらない。
+/// 置き換えると所有者やハードリンクが変わってしまう場合と、フォルダーに書けない場合は、
+/// 一時ファイルに全部そろえてから、既にあるファイルへ書き写す。
+fn put_file(c: &mut Conn, dst: &str, opt: &Put, fill: &mut dyn FnMut(&mut Conn, &[u8]) -> Res<()>) -> Res<Placed> {
     c.check_cancel()?;
     c.show_item(dst);
-    // リンクなら、リンクではなく中身のファイルを書き換える
-    let target = if overwrite { c.realpath(dst)? } else { dst.to_string() };
-    let old = if overwrite { Some(c.stat(&target)?) } else { None };
-    let temp = part_name(&target);
-    let handle = match c.open_write(&temp, O_CREAT | O_EXCL, old.map(|_| 0o600)) {
-        Ok(h) => h,
-        Err(Error::Server(3, _)) if overwrite => return write_in_place(c, &target, mtime, fill),
-        Err(e) => return Err(e),
-    };
-    if let Some(old) = &old {
-        let same_owner = match c.stat(&temp) {
-            Ok(a) => (a.uid, a.gid) == (old.uid, old.gid),
-            Err(e @ Error::Lost(_)) => return Err(e),
-            Err(_) => false,
-        };
-        if !same_owner || !c.posix_rename {
-            c.close_handle(&handle)?;
-            c.path_op(REMOVE, &temp)?;
-            return write_in_place(c, &target, mtime, fill);
+    let target = if opt.overwrite && opt.follow { c.realpath(dst)? } else { dst.to_string() };
+    let old = if opt.overwrite && opt.follow { Some(c.stat(&target)?) } else { None };
+    // 権限を合わせ終わるまで、ほかのユーザーに読ませない
+    let mode = (opt.overwrite || opt.mode.is_some()).then_some(0o600);
+    let mut temp = part_name(&target);
+    let mut in_place = false;
+    let handle = match c.open_write(&temp, O_CREAT | O_EXCL, mode) {
+        Err(Error::Server(3, _)) if old.is_some() => {
+            in_place = true;
+            temp = part_name(&join(&c.realpath(".")?, split_last(&target).1));
+            c.open_write(&temp, O_CREAT | O_EXCL, mode).map_err(|e| match e {
+                Error::Lost(m) => Error::Lost(m),
+                e => Error::Local(format!("一時ファイルを置ける場所がないため、書き込めません: {}", e.message())),
+            })?
         }
-    }
-    let written = fill(c, &handle);
-    if matches!(written, Err(Error::Lost(_))) {
-        return written;
-    }
-    let mode = old.map(|o| o.mode).or(mode);
-    let finish = |c: &mut Conn| -> Res<()> {
-        written?;
-        if mode.is_some() || mtime.is_some() {
-            let set = c.status(FSETSTAT, |b| {
-                put_bytes(b, &handle);
-                put_attrs(b, mode, mtime);
-            });
-            // 日時や権限を設定できないファイルシステムもある。上書きのときは権限を変えたくないので中止する
-            if overwrite || matches!(set, Err(Error::Lost(_))) {
-                set?;
-            }
-        }
-        Ok(())
+        r => r?,
     };
-    let res = finish(c);
-    if matches!(res, Err(Error::Lost(_))) {
-        return res;
+    let mut open = true;
+    let res = fill_and_place(c, &target, old, &temp, &handle, &mut open, in_place, opt, fill);
+    let keep = match &res {
+        Ok(_) | Err(Error::Lost(_)) => true,
+        // 送った内容は、一時ファイルにしか残っていない
+        Err(e) => matches!(e, Error::Local(m) if m.contains(INCOMPLETE)),
+    };
+    if open && !matches!(res, Err(Error::Lost(_))) {
+        c.close_handle(&handle)?;
     }
-    let closed = c.close_written(&handle);
-    let res = res.and(closed).and_then(|_| if overwrite { c.rename_over(&temp, &target) } else { c.rename_new(&temp, &target) });
-    if matches!(res, Err(Error::Server(..) | Error::Local(_))) {
+    if !keep {
         let _ = c.path_op(REMOVE, &temp);
     }
     res
 }
 
-fn write_in_place(c: &mut Conn, target: &str, mtime: Option<u32>, fill: &mut dyn FnMut(&mut Conn, &[u8]) -> Res<()>) -> Res<()> {
+#[allow(clippy::too_many_arguments)]
+fn fill_and_place(
+    c: &mut Conn,
+    target: &str,
+    old: Option<Attrs>,
+    temp: &str,
+    handle: &[u8],
+    open: &mut bool,
+    mut in_place: bool,
+    opt: &Put,
+    fill: &mut dyn FnMut(&mut Conn, &[u8]) -> Res<()>,
+) -> Res<Placed> {
+    let mut placed = Placed::default();
+    if let Some(old) = &old
+        && !in_place
+    {
+        let a = c.stat(temp)?;
+        in_place = (a.uid, a.gid) != (old.uid, old.gid) || c.is_hard_linked(target)?;
+    }
+    fill(c, handle)?;
+    if !in_place {
+        if let Some(owner) = opt.owner {
+            let a = c.stat(temp)?;
+            placed.attrs_lost |= !set_owner(c, temp, &a, owner)?;
+        }
+        let mode = old.map(|o| o.mode).or(opt.mode);
+        if mode.is_some() || opt.mtime.is_some() {
+            let set = c.status(FSETSTAT, |b| {
+                put_bytes(b, handle);
+                put_attrs(b, mode, opt.mtime);
+            });
+            match set {
+                // 上書きのときは権限を変えたくないので中止する
+                Err(e) if old.is_some() => return Err(e),
+                r => placed.attrs_lost |= !settle_mode(c, temp, mode, r)?,
+            }
+        }
+    }
+    *open = false;
+    c.close_written(handle)?;
+    let staged = c.stat(temp)?;
+    if let Some(want) = opt.expect {
+        let now = match c.stat(target) {
+            Err(Error::Server(2, _)) => None,
+            r => Some(r?.stamp()),
+        };
+        if now != Some(want) {
+            return Err(Error::Local(STALE.into()));
+        }
+    }
+    if in_place {
+        // 書き始めたら、中止すると壊れるので最後まで進める
+        c.no_cancel = true;
+        let res = write_in_place(c, target, temp, staged.size, opt.mtime);
+        c.no_cancel = false;
+        res?;
+        placed.attrs = c.stat(target)?;
+        c.path_op(REMOVE, temp)?;
+    } else {
+        placed.attrs = staged;
+        if opt.overwrite { c.swap_in(temp, target)? } else { c.rename_new(temp, target)? }
+    }
+    Ok(placed)
+}
+
+/// 送り終えた一時ファイル temp の内容を、既にある target へ書き写す。
+fn write_in_place(c: &mut Conn, target: &str, temp: &str, size: u64, mtime: Option<u32>) -> Res<()> {
+    // ここで断られたときは、target は変わっていない
     let handle = c.open_write(target, O_TRUNC, None)?;
-    let res = fill(c, &handle);
+    let broken = |e: Error| {
+        let text = |m: String| format!("{}。\n{}\n\n送った内容は、サーバーの次の場所に残っています:\n{}\n\n原因: {}", INCOMPLETE, target, temp, m);
+        match e {
+            Error::Lost(m) => Error::Lost(text(m)),
+            e => Error::Local(text(e.message())),
+        }
+    };
+    let res = c.copy_contents(temp, size, &handle);
     if matches!(res, Err(Error::Lost(_))) {
-        return res;
+        return res.map_err(broken);
     }
     let closed = c.close_written(&handle);
-    res.and(closed)?;
+    res.and(closed).map_err(broken)?;
     if mtime.is_some() {
         let set = c.status(SETSTAT, |b| {
             put_bytes(b, target.as_bytes());
@@ -446,6 +617,43 @@ fn write_in_place(c: &mut Conn, target: &str, mtime: Option<u32>, fill: &mut dyn
     Ok(())
 }
 
+/// 所有者を合わせる。できなければ false。
+fn set_owner(c: &mut Conn, path: &str, now: &Attrs, owner: (u32, u32)) -> Res<bool> {
+    if (now.uid, now.gid) == owner {
+        return Ok(true);
+    }
+    match c.status(SETSTAT, |b| {
+        put_bytes(b, path.as_bytes());
+        put_all_attrs(b, Some(owner), None, None);
+    }) {
+        Err(Error::Server(..)) => Ok(false),
+        r => r.map(|_| true),
+    }
+}
+
+/// 権限の設定結果を確かめる。設定できないファイルシステムもあるので、読める人が増えていなければ続ける。
+fn settle_mode(c: &mut Conn, path: &str, mode: Option<u32>, set: Res<()>) -> Res<bool> {
+    match (set, mode) {
+        (Err(Error::Server(..)), Some(mode)) => {
+            if c.stat(path)?.mode & !mode & 0o077 != 0 {
+                return err(path, "権限を設定できず、ほかのユーザーにも読めてしまうため中止しました");
+            }
+            Ok(false)
+        }
+        // 日時だけなら、設定できなくても困らない
+        (Err(Error::Server(..)), None) => Ok(true),
+        (r, _) => r.map(|_| true),
+    }
+}
+
+/// `ls -l` 形式の説明文の 2 番目にある、ハードリンクの数。読み取れなければ 1。
+fn link_count(long: &[u8]) -> u32 {
+    std::str::from_utf8(long.get(..40.min(long.len())).unwrap_or_default().split(|b| !b.is_ascii()).next().unwrap_or_default())
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1)?.parse().ok())
+        .unwrap_or(1)
+}
+
 fn unix_secs(md: &fs::Metadata) -> Option<u32> {
     md.modified().ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs().min(u32::MAX as u64) as u32)
 }
@@ -454,20 +662,29 @@ fn filetime(secs: Option<u32>) -> u64 {
     Attrs { mtime: secs.unwrap_or(0), ..Default::default() }.modified_ft()
 }
 
+const INTO_ITSELF: &str = "フォルダーを、それ自身の中へは移動・コピーできません";
+
+fn check_depth(path: &str) -> Res<()> {
+    if path.len() > MAX_PATH_LEN { err(cut(path, 200), "パスが長すぎます") } else { Ok(()) }
+}
+
 /// PC の項目を dst として送る。fresh なら、今作ったフォルダーの中なので同名の確認は要らない。
 fn upload_item(c: &mut Conn, src: &Path, dst: &str, fresh: bool, ctx: &mut Ctx) -> Res<()> {
     c.check_cancel()?;
+    check_depth(dst)?;
     let read_err = |e: io::Error| Error::Local(format!("{}\nPC のファイルを読めません: {}", src.display(), e));
     let md = fs::metadata(src).map_err(read_err)?;
+    // 別のサーバーから取り出したものなら、元の権限に合わせる
+    let mode = src.to_str().and_then(|s| ctx.origin.get(s)).map(|o| o.1);
     let there = if fresh { None } else { c.lstat(dst).map_err(|e| at(dst, e))? };
     if md.is_dir() {
-        let fresh = match there {
+        let made = match there {
             Some(_) if c.stat(dst).map_err(|e| at(dst, e))?.is(S_IFDIR) => false,
             Some(_) => return err(dst, "同じ名前のファイルがあるため、フォルダーを作れません"),
             None => {
-                c.mkdir(dst, None).map_err(|e| at(dst, e))?;
+                c.mkdir(dst, mode.map(|_| 0o700)).map_err(|e| at(dst, e))?;
                 if !fresh {
-                    ctx.steps.push(Step::Created(dst.into()));
+                    ctx.steps.push(Step::created(dst));
                 }
                 true
             }
@@ -475,13 +692,17 @@ fn upload_item(c: &mut Conn, src: &Path, dst: &str, fresh: bool, ctx: &mut Ctx) 
         for entry in fs::read_dir(src).map_err(read_err)? {
             let entry = entry.map_err(read_err)?;
             let path = entry.path();
-            let name = entry.file_name();
+            let file_name = entry.file_name();
             let is_link = entry.file_type().map_err(read_err)?.is_symlink();
-            match name.to_str() {
+            let name = path.to_str().and_then(|p| ctx.origin.get(p)).map(|o| o.0.clone()).or_else(|| file_name.to_str().map(str::to_string));
+            match name {
                 // フォルダーを指すリンクは、循環することがあるので送らない
-                Some(n) if !(is_link && path.is_dir()) => upload_item(c, &path, &join(dst, n), fresh, ctx)?,
+                Some(n) if !(is_link && path.is_dir()) => upload_item(c, &path, &join(dst, &n), made, ctx)?,
                 _ => ctx.omitted.push(path.display().to_string()),
             }
+        }
+        if made && mode.is_some() {
+            finish_folder(c, dst, None, mode, None, ctx)?;
         }
         return Ok(());
     }
@@ -497,39 +718,67 @@ fn upload_item(c: &mut Conn, src: &Path, dst: &str, fresh: bool, ctx: &mut Ctx) 
         }
     }
     let mut file = File::open(src).map_err(read_err)?;
-    put_file(c, dst, there.is_some(), None, mtime, &mut |c, h| c.write_from(h, &mut file)).map_err(|e| at(dst, e))?;
+    let opt = Put { overwrite: there.is_some(), follow: true, mode: mode.map(|m| m & !0o6000), mtime, ..Default::default() };
+    let placed = put_file(c, dst, &opt, &mut |c, h| c.write_from(h, &mut file)).map_err(|e| at(dst, e))?;
+    if placed.attrs_lost {
+        ctx.attrs_lost.push(dst.into());
+    }
     if there.is_none() && !fresh {
-        ctx.steps.push(Step::Created(dst.into()));
+        ctx.steps.push(Step::created(dst));
     }
     Ok(())
 }
 
+/// 作ったフォルダーの所有者・権限・日時を合わせる。書き込めない権限のこともあるので、中身を写し終えてから呼ぶ。
+fn finish_folder(c: &mut Conn, dst: &str, owner: Option<(u32, u32)>, mode: Option<u32>, mtime: Option<u32>, ctx: &mut Ctx) -> Res<()> {
+    let mut run = || -> Res<bool> {
+        let mut ok = true;
+        if let Some(owner) = owner {
+            let a = c.stat(dst)?;
+            ok &= set_owner(c, dst, &a, owner)?;
+        }
+        let set = c.status(SETSTAT, |b| {
+            put_bytes(b, dst.as_bytes());
+            put_attrs(b, mode, mtime);
+        });
+        Ok(ok & settle_mode(c, dst, mode, set)?)
+    };
+    if !run().map_err(|e| at(dst, e))? {
+        ctx.attrs_lost.push(dst.into());
+    }
+    Ok(())
+}
+
+/// 別のディスクへの移動で写し終えた項目。中身を写してから元を消すまでの間に、変わっていないか比べる。
+type Copied = Vec<(String, Attrs)>;
+
 /// サーバー上の項目 src（情報は a）を dst へ写す。リンクはリンクのまま写す。
-fn copy_item(c: &mut Conn, src: &str, a: &Attrs, dst: &str, fresh: bool, ctx: &mut Ctx) -> Res<()> {
+/// 移動のために写すときは moved に記録し、所有者も引き継ぐ。
+fn copy_item(c: &mut Conn, src: &str, a: &Attrs, dst: &str, fresh: bool, mut moved: Option<&mut Copied>, ctx: &mut Ctx) -> Res<()> {
     c.check_cancel()?;
+    check_depth(dst)?;
     let there = if fresh { None } else { c.lstat(dst).map_err(|e| at(dst, e))? };
+    let owner = moved.is_some().then_some((a.uid, a.gid));
     if a.is(S_IFDIR) {
         let made = there.is_none();
         match there {
-            Some(_) if c.stat(dst).map_err(|e| at(dst, e))?.is(S_IFDIR) => {}
+            Some(_) if c.stat(dst).map_err(|e| at(dst, e))?.is(S_IFDIR) => c.check_merge(src, dst)?,
             Some(_) => return err(dst, "同じ名前のファイルがあるため、フォルダーを作れません"),
             None => {
-                c.mkdir(dst, None).map_err(|e| at(dst, e))?;
+                c.mkdir(dst, Some(0o700)).map_err(|e| at(dst, e))?;
                 if !fresh {
-                    ctx.steps.push(Step::Created(dst.into()));
+                    ctx.steps.push(Step::created(dst));
                 }
             }
         }
         for (name, a, _) in c.list_raw(src, &AtomicBool::new(false)).map_err(|e| at(src, e))? {
-            copy_item(c, &join(src, &name), &a, &join(dst, &name), made, ctx)?;
+            copy_item(c, &join(src, &name), &a, &join(dst, &name), made, moved.as_deref_mut(), ctx)?;
         }
         if made {
-            // 書き込めない権限のこともあるので、中身を写し終えてから合わせる
-            c.status(SETSTAT, |b| {
-                put_bytes(b, dst.as_bytes());
-                put_attrs(b, Some(a.mode), Some(a.mtime));
-            })
-            .map_err(|e| at(dst, e))?;
+            finish_folder(c, dst, owner, Some(a.mode), Some(a.mtime), ctx)?;
+        }
+        if let Some(m) = moved {
+            m.push((src.into(), *a));
         }
         return Ok(());
     }
@@ -540,30 +789,59 @@ fn copy_item(c: &mut Conn, src: &str, a: &Attrs, dst: &str, fresh: bool, ctx: &m
         if old.is(S_IFDIR) {
             return err(dst, "同じ名前のフォルダーがあるため、ファイルを置けません");
         }
+        check_replace(c, src, a, dst, old, moved.is_some())?;
         if !ctx.may_overwrite(dst, (a.size, a.modified_ft()), old)? {
             return Ok(());
         }
     }
     if a.is(S_IFLNK) {
-        let p = c.call(READLINK, NAME, |b| put_bytes(b, src.as_bytes())).map_err(|e| at(src, e))?;
-        let mut body = Body(&p[5..]);
-        body.u32()?;
-        let to = body.bytes()?.to_vec();
-        if there.is_some() {
-            c.path_op(REMOVE, dst).map_err(|e| at(dst, e))?;
-        }
-        // OpenSSH は規格と逆に、指す先・リンクの順で受け取る
-        c.status(SYMLINK, |b| {
-            put_bytes(b, &to);
-            put_bytes(b, dst.as_bytes());
-        })
-        .map_err(|e| at(dst, e))?;
+        copy_link(c, src, dst, there.is_some()).map_err(|e| at(dst, e))?;
     } else {
-        let size = a.size;
-        put_file(c, dst, there.is_some(), Some(a.mode), Some(a.mtime), &mut |c, h| c.copy_contents(src, size, h)).map_err(|e| at(src, e))?;
+        let (size, moving) = (a.size, moved.is_some());
+        // 持ち主が変わるコピーで、特別な権限（setuid など）まで広げない
+        let mode = if moving { a.mode } else { a.mode & !0o6000 };
+        let opt = Put { overwrite: there.is_some(), follow: !moving, mode: Some(mode), mtime: Some(a.mtime), owner, expect: None };
+        let placed = put_file(c, dst, &opt, &mut |c, h| c.copy_contents(src, size, h)).map_err(|e| at(src, e))?;
+        if placed.attrs_lost {
+            ctx.attrs_lost.push(dst.into());
+        }
+    }
+    if let Some(m) = moved {
+        m.push((src.into(), *a));
     }
     if there.is_none() && !fresh {
-        ctx.steps.push(Step::Created(dst.into()));
+        ctx.steps.push(Step::created(dst));
+    }
+    Ok(())
+}
+
+/// リンクを写す。既にあるものは、新しいリンクを作り終えてから入れ替える。
+fn copy_link(c: &mut Conn, src: &str, dst: &str, overwrite: bool) -> Res<()> {
+    let p = c.call(READLINK, NAME, |b| put_bytes(b, src.as_bytes()))?;
+    let mut body = Body(&p[5..]);
+    body.u32()?;
+    let to = body.bytes()?.to_vec();
+    let made = if overwrite { part_name(dst) } else { dst.to_string() };
+    // OpenSSH は規格と逆に、指す先・リンクの順で受け取る
+    c.status(SYMLINK, |b| {
+        put_bytes(b, &to);
+        put_bytes(b, made.as_bytes());
+    })?;
+    if overwrite && let Err(e) = c.swap_in(&made, dst) {
+        if !matches!(e, Error::Lost(_)) {
+            let _ = c.path_op(REMOVE, &made);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// 上書きすると唯一の中身を失う組み合わせ（一方が他方を指すリンク）を断る。
+fn check_replace(c: &mut Conn, src: &str, a: &Attrs, dst: &str, old: &Attrs, moving: bool) -> Res<()> {
+    // 移動でリンクそのものを置き換えるだけなら、中身は残る
+    let harmless = moving && a.is(S_IFREG) && old.is(S_IFLNK);
+    if !harmless && c.same_file(src, dst)? {
+        return err(dst, "コピー元と同じファイルを指しているため、上書きできません");
     }
     Ok(())
 }
@@ -571,53 +849,85 @@ fn copy_item(c: &mut Conn, src: &str, a: &Attrs, dst: &str, fresh: bool, ctx: &m
 /// サーバーの中で移動する。同名のフォルダーがあれば中身を合わせる。
 fn move_item(c: &mut Conn, src: &str, a: &Attrs, dst: &str, ctx: &mut Ctx) -> Res<()> {
     c.check_cancel()?;
+    check_depth(dst)?;
     c.show_item(src);
-    let moved = match c.lstat(dst).map_err(|e| at(dst, e))? {
-        None => match c.rename_new(src, dst) {
+    let Some(old) = c.lstat(dst).map_err(|e| at(dst, e))? else {
+        return match c.rename_new(src, dst) {
             Ok(()) => {
-                ctx.steps.push(Step::Moved { from: src.into(), to: dst.into() });
-                return Ok(());
+                ctx.steps.push(Step::Moved { from: src.into(), to: dst.into(), mark: None });
+                Ok(())
             }
-            r => r,
-        },
-        Some(old) => {
-            let both = a.is(S_IFDIR) && c.stat(dst).map_err(|e| at(dst, e))?.is(S_IFDIR);
-            if both {
-                ctx.irreversible = true;
-                for (name, a, _) in c.list_raw(src, &AtomicBool::new(false)).map_err(|e| at(src, e))? {
-                    move_item(c, &join(src, &name), &a, &join(dst, &name), ctx)?;
-                }
-                // スキップした項目が残っていれば消えない
-                return match c.path_op(RMDIR, src) {
-                    Err(e @ Error::Lost(_)) => Err(e),
-                    _ => Ok(()),
-                };
-            }
-            if a.is(S_IFDIR) || old.is(S_IFDIR) {
-                return err(dst, "ファイルとフォルダーの名前が重なっているため、移動できません");
-            }
-            if !ctx.may_overwrite(dst, (a.size, a.modified_ft()), &old)? {
-                return Ok(());
-            }
-            let prev = ctx.always.replace(Choice::Overwrite);
-            let res = if c.posix_rename { c.rename_over(src, dst) } else { Err(Error::Server(4, String::new())) };
-            let res = match res {
-                Err(Error::Server(4, _)) => copy_item(c, src, a, dst, false, ctx).and_then(|_| delete_item(c, src, false)),
-                r => r.map_err(|e| at(src, e)),
-            };
-            ctx.always = prev;
-            return res;
-        }
+            // 別のディスクへは名前の変更では移せない
+            Err(Error::Server(4, _)) => move_by_copy(c, src, a, dst, ctx),
+            r => r.map_err(|e| at(src, e)),
+        };
     };
-    match moved {
-        // 別のディスクへは名前の変更では移せないので、写し終えてから元を消す
+    if a.is(S_IFDIR) && c.stat(dst).map_err(|e| at(dst, e))?.is(S_IFDIR) {
+        c.check_merge(src, dst)?;
+        ctx.irreversible = true;
+        for (name, a, _) in c.list_raw(src, &AtomicBool::new(false)).map_err(|e| at(src, e))? {
+            move_item(c, &join(src, &name), &a, &join(dst, &name), ctx)?;
+        }
+        // スキップした項目が残っていれば消えない
+        return match c.path_op(RMDIR, src) {
+            Err(e @ Error::Lost(_)) => Err(e),
+            _ => Ok(()),
+        };
+    }
+    if a.is(S_IFDIR) || old.is(S_IFDIR) {
+        return err(dst, "ファイルとフォルダーの名前が重なっているため、移動できません");
+    }
+    check_replace(c, src, a, dst, &old, true)?;
+    if !ctx.may_overwrite(dst, (a.size, a.modified_ft()), &old)? {
+        return Ok(());
+    }
+    match c.swap_in(src, dst) {
         Err(Error::Server(4, _)) => {
-            ctx.irreversible = true;
-            copy_item(c, src, a, dst, false, ctx)?;
-            delete_item(c, src, a.is(S_IFDIR))
+            let prev = ctx.always.replace(Choice::Overwrite);
+            let res = move_by_copy(c, src, a, dst, ctx);
+            ctx.always = prev;
+            res
         }
         r => r.map_err(|e| at(src, e)),
     }
+}
+
+/// 写し終えてから元を消す。写せていないもの・途中で変わったものは消さない。
+fn move_by_copy(c: &mut Conn, src: &str, a: &Attrs, dst: &str, ctx: &mut Ctx) -> Res<()> {
+    ctx.irreversible = true;
+    let lost_before = ctx.attrs_lost.len();
+    let mut copied = Copied::new();
+    copy_item(c, src, a, dst, false, Some(&mut copied), ctx)?;
+    if ctx.attrs_lost.len() > lost_before {
+        return err(src, "写しましたが、所有者か権限を引き継げなかったため、元の項目を残しました");
+    }
+    match remove_copied(c, copied)?.first() {
+        Some(first) => err(first, "移動している間に中身が変わったため、元の項目を残しました"),
+        None => Ok(()),
+    }
+}
+
+/// 写し終えた項目を消す。写した後に変わったものは消さずに返す。
+fn remove_copied(c: &mut Conn, copied: Copied) -> Res<Vec<String>> {
+    let mut kept = Vec::new();
+    let (dirs, files): (Copied, Copied) = copied.into_iter().partition(|(_, a)| a.is(S_IFDIR));
+    for group in files.chunks(WINDOW) {
+        c.check_cancel()?;
+        let paths: Vec<String> = group.iter().map(|(p, _)| p.clone()).collect();
+        let now = c.stat_many(LSTAT, &paths)?;
+        let (same, changed): (Vec<_>, Vec<_>) = group.iter().zip(now).partition(|((_, a), now)| now.is_some_and(|n| Mark(n) == Mark(*a)));
+        c.remove_many(&same.into_iter().map(|((p, _), _)| p.clone()).collect::<Vec<_>>())?;
+        kept.extend(changed.into_iter().map(|((p, _), _)| p.clone()));
+    }
+    // 中のフォルダーが先に並んでいる。後から増えたものがあれば、消えずに残る
+    for (p, _) in dirs {
+        match c.path_op(RMDIR, &p) {
+            Ok(()) => {}
+            Err(e @ Error::Lost(_)) => return Err(e),
+            Err(_) => kept.push(p),
+        }
+    }
+    Ok(kept)
 }
 
 /// 中身ごと消す。リンクはたどらず、リンクだけを消す。
@@ -644,7 +954,31 @@ fn delete_item(c: &mut Conn, path: &str, is_dir: bool) -> Res<()> {
 
 fn run<T>(host: &str, ctx: &mut Ctx, f: impl FnOnce(&mut Conn, &mut Ctx) -> Res<T>) -> Result<T, String> {
     let progress = Arc::clone(&ctx.progress);
-    with_conn_once(host, &progress, |c| f(c, ctx)).map_err(Error::message)
+    with_conn_once(host, &progress, |c| {
+        let res = f(c, ctx);
+        if !matches!(res, Err(Error::Lost(_))) {
+            // 失敗しても元に戻すときに確認するだけなので、結果は変えない
+            let _ = mark_steps(c, &mut ctx.steps);
+        }
+        res
+    })
+    .map_err(Error::message)
+}
+
+/// 行ったことの記録に、終わった時点の状態を書き加える。
+fn mark_steps(c: &mut Conn, steps: &mut [Step]) -> Res<()> {
+    let mut todo: Vec<(&mut Option<Mark>, String)> = steps
+        .iter_mut()
+        .filter_map(|s| match s {
+            Step::Created { path, mark } | Step::Moved { to: path, mark, .. } if mark.is_none() => Some((mark, path.clone())),
+            _ => None,
+        })
+        .collect();
+    let paths: Vec<String> = todo.iter().map(|(_, p)| p.clone()).collect();
+    for ((mark, _), a) in todo.iter_mut().zip(c.stat_many(LSTAT, &paths)?) {
+        **mark = a.map(Mark);
+    }
+    Ok(())
 }
 
 /// 送る合計サイズ。読めない項目は、送るときに知らせる。
@@ -672,11 +1006,14 @@ pub fn upload(host: &str, files: &[String], dest: &str, ctx: &mut Ctx) -> Result
     run(host, ctx, |c, ctx| {
         let dest = resolve(c, dest)?;
         for f in files {
-            let name = crate::winutil::file_name(f);
-            if name.is_empty() || name.contains(':') {
+            let name = match ctx.origin.get(f) {
+                Some((name, _)) => name.clone(),
+                None => crate::winutil::file_name(f).to_string(),
+            };
+            if name.is_empty() || (name.contains(':') && !ctx.origin.contains_key(f)) {
                 return Err(Error::Local(format!("{}\nドライブそのものは送れません", f)));
             }
-            upload_item(c, Path::new(f), &join(&dest, name), false, ctx)?;
+            upload_item(c, Path::new(f), &join(&dest, &name), false, ctx)?;
         }
         Ok(())
     })
@@ -702,7 +1039,7 @@ pub fn transfer(host: &str, sources: &[String], dest: &str, is_move: bool, ctx: 
                 return Err(at(&src, Error::Server(2, String::new())));
             };
             if a.is(S_IFDIR) && is_within(&dest, &src) {
-                return err(&src, "フォルダーを、それ自身の中へは移動・コピーできません");
+                return err(&src, INTO_ITSELF);
             }
             let mut dst = join(&dest, name);
             if dst == src {
@@ -725,7 +1062,7 @@ pub fn transfer(host: &str, sources: &[String], dest: &str, is_move: bool, ctx: 
                     remove_if_exists(c, &info)?;
                 }
             } else {
-                copy_item(c, &src, &a, &dst, false, ctx)?;
+                copy_item(c, &src, &a, &dst, false, None, ctx)?;
             }
         }
         Ok(())
@@ -739,7 +1076,7 @@ pub fn rename(host: &str, path: &str, new_name: &str, ctx: &mut Ctx) -> Result<(
             return err(&to, "同じ名前の項目が既にあります");
         }
         c.rename_new(path, &to).map_err(|e| at(path, e))?;
-        ctx.steps.push(Step::Moved { from: path.into(), to });
+        ctx.steps.push(Step::Moved { from: path.into(), to, mark: None });
         Ok(())
     })
 }
@@ -756,7 +1093,7 @@ pub fn create(host: &str, path: &str, folder: bool, ctx: &mut Ctx) -> Result<(),
             let h = c.open_write(path, O_CREAT | O_EXCL, None).map_err(|e| at(path, e))?;
             c.close_written(&h)?;
         }
-        ctx.steps.push(Step::Created(path.into()));
+        ctx.steps.push(Step::created(path));
         Ok(())
     })
 }
@@ -778,10 +1115,14 @@ pub fn delete_permanently(host: &str, paths: &[String], ctx: &mut Ctx) -> Result
     run(host, ctx, |c, _| {
         let home = c.realpath(".")?;
         for path in paths {
+            // リンクを通ると同じ場所が別のパスに見えるので、実際の場所で確かめてから消す
             check_deletable(&home, path)?;
-            let Some(a) = c.lstat(path).map_err(|e| at(path, e))? else { continue };
-            delete_item(c, path, a.is(S_IFDIR))?;
-            if let Some(info) = info_path(path) {
+            let (dir, name) = split_last(path);
+            let real = join(&c.realpath(dir).map_err(|e| at(dir, e))?, name);
+            check_deletable(&home, &real)?;
+            let Some(a) = c.lstat(&real).map_err(|e| at(path, e))? else { continue };
+            delete_item(c, &real, a.is(S_IFDIR))?;
+            if let Some(info) = info_path(&real) {
                 remove_if_exists(c, &info)?;
             }
         }
@@ -993,14 +1334,16 @@ pub fn undo(host: &str, mut steps: Vec<Step>, ctx: &mut Ctx) -> Result<(), (Vec<
     let res = run(host, ctx, |c, _| {
         while let Some(step) = steps.last() {
             match step {
-                Step::Created(path) => {
+                Step::Created { path, mark } => {
+                    check_unchanged(c, path, mark)?;
                     let root = trash_root(c)?;
                     match trash_one(c, &root, path) {
                         Err(Error::Server(4, _)) => return err(path, "ごみ箱へ移せないため、元に戻せません"),
                         r => r.map_err(|e| at(path, e))?,
                     };
                 }
-                Step::Moved { from, to } => {
+                Step::Moved { from, to, mark } => {
+                    check_unchanged(c, to, mark)?;
                     if c.lstat(from)?.is_some() {
                         return err(from, "元の場所に同じ名前の項目があるため、戻しませんでした");
                     }
@@ -1015,6 +1358,14 @@ pub fn undo(host: &str, mut steps: Vec<Step>, ctx: &mut Ctx) -> Result<(), (Vec<
         Ok(())
     });
     res.map_err(|m| (steps, m))
+}
+
+fn check_unchanged(c: &mut Conn, path: &str, mark: &Option<Mark>) -> Res<()> {
+    let Some(mark) = mark else { return Ok(()) };
+    match c.lstat(path)? {
+        Some(now) if Mark(now) != *mark => err(path, "後から変更されているため、元に戻しませんでした"),
+        _ => Ok(()),
+    }
 }
 
 pub fn percent_encode(s: &str) -> String {
@@ -1052,10 +1403,18 @@ fn percent_decode(s: &str) -> Option<String> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Stamp(u64, u32);
 
+impl Attrs {
+    fn stamp(&self) -> Stamp {
+        Stamp(self.size, self.mtime)
+    }
+}
+
 pub enum SendBack {
     Done(Stamp),
-    /// サーバー側が、開いた後に変わっている（消えていれば日時は 0）
-    Changed(u64),
+    /// サーバー側が、開いた後に変わっている（今の状態と日時。消えていれば None と 0）
+    Changed(Option<Stamp>, u64),
+    /// 送っている間に PC のファイルが保存されたので、サーバー側は変えずにやめた
+    Editing,
 }
 
 /// 1 ファイルを dest_dir へ取り出す。
@@ -1068,29 +1427,50 @@ pub fn fetch(host: &str, inner: &str, dest_dir: &str, progress: &Arc<Progress>) 
         progress.total.store(a.size, Ordering::Relaxed);
         fs::create_dir_all(dest_dir).map_err(local)?;
         let to = combine_path(dest_dir, &local_name(split_last(inner).1));
-        copy_file(c, inner, &a, &to, &mut 0)?;
-        Ok((to, Stamp(a.size, a.mtime)))
+        copy_file(c, inner, &a, &to, &mut DOWNLOAD_MAX_BYTES.clone())?;
+        Ok((to, a.stamp()))
     })
     .map_err(Error::message)
 }
 
-/// 編集したファイルをサーバーへ書き戻す。base と違っていれば、force でない限り書かない。
-pub fn send_back(host: &str, inner: &str, local: &str, base: Stamp, force: bool, progress: &Arc<Progress>) -> Result<SendBack, String> {
+/// 編集したファイルをサーバーへ書き戻す。サーバー側が base（None なら無いこと）と違っていれば書かない。
+pub fn send_back(host: &str, inner: &str, local: &str, base: Option<Stamp>, progress: &Arc<Progress>) -> Result<SendBack, String> {
+    let changed = |now: Option<Attrs>| Ok(SendBack::Changed(now.map(|a| a.stamp()), now.map_or(0, |a| a.modified_ft())));
     with_conn_once(host, progress, |c| {
-        let now = match c.stat(inner) {
-            Ok(a) => Some(a),
-            Err(Error::Server(2, _)) => None,
-            Err(e) => return Err(at(inner, e)),
-        };
-        if !force && now.map(|a| Stamp(a.size, a.mtime)) != Some(base) {
-            return Ok(SendBack::Changed(now.map_or(0, |a| a.modified_ft())));
+        let now = stat_opt(c, inner)?;
+        if now.map(|a| a.stamp()) != base {
+            return changed(now);
         }
-        let mut file = File::open(local).map_err(|e| Error::Local(format!("PC のファイルを読めません: {}", e)))?;
-        put_file(c, inner, now.is_some(), None, None, &mut |c, h| c.write_from(h, &mut file)).map_err(|e| at(inner, e))?;
-        let a = c.stat(inner)?;
-        Ok(SendBack::Done(Stamp(a.size, a.mtime)))
+        let read_err = |e: io::Error| Error::Local(format!("PC のファイルを読めません: {}", e));
+        let look = || fs::metadata(local).and_then(|m| Ok((m.modified()?, m.len())));
+        let before = look().map_err(read_err)?;
+        let mut file = File::open(local).map_err(read_err)?;
+        let opt = Put { overwrite: now.is_some(), follow: true, expect: base, ..Default::default() };
+        let sent = put_file(c, inner, &opt, &mut |c, h| {
+            c.write_from(h, &mut file)?;
+            // 保存の途中の内容で置き換えない
+            if look().ok() == Some(before) { Ok(()) } else { Err(Error::Local(EDITING.into())) }
+        });
+        match sent {
+            Ok(p) => Ok(SendBack::Done(p.attrs.stamp())),
+            Err(Error::Local(m)) if m == EDITING => Ok(SendBack::Editing),
+            Err(Error::Local(m)) if m == STALE => changed(stat_opt(c, inner)?),
+            // 作り直そうとしたら、送っている間に誰かが作っていた
+            Err(Error::Server(code, m)) if now.is_none() => match stat_opt(c, inner)? {
+                Some(a) => changed(Some(a)),
+                None => Err(at(inner, Error::Server(code, m))),
+            },
+            Err(e) => Err(at(inner, e)),
+        }
     })
     .map_err(Error::message)
+}
+
+fn stat_opt(c: &mut Conn, path: &str) -> Res<Option<Attrs>> {
+    match c.stat(path) {
+        Err(Error::Server(2, _)) => Ok(None),
+        r => r.map(Some).map_err(|e| at(path, e)),
+    }
 }
 
 #[cfg(test)]

@@ -61,6 +61,7 @@ struct Out {
     irreversible: bool,
     skipped: usize,
     asked: usize,
+    attrs_lost: Vec<String>,
 }
 
 fn with_ctx<T>(answer: Choice, all: bool, f: impl FnOnce(&mut Ctx) -> T) -> (T, Out) {
@@ -71,8 +72,8 @@ fn with_ctx<T>(answer: Choice, all: bool, f: impl FnOnce(&mut Ctx) -> T) -> (T, 
     };
     let mut ctx = Ctx::new(Default::default(), &mut ask);
     let r = f(&mut ctx);
-    let (steps, irreversible, skipped) = (std::mem::take(&mut ctx.steps), ctx.irreversible, ctx.skipped);
-    (r, Out { steps, irreversible, skipped, asked })
+    let (steps, irreversible, skipped, attrs_lost) = (std::mem::take(&mut ctx.steps), ctx.irreversible, ctx.skipped, std::mem::take(&mut ctx.attrs_lost));
+    (r, Out { steps, irreversible, skipped, asked, attrs_lost })
 }
 
 /// 同名のものは無いはずの操作。
@@ -150,6 +151,10 @@ impl Drop for Env {
     }
 }
 
+fn get(e: &Env, p: &str) -> Result<Downloaded, String> {
+    download(&e.host, &[e.at(p)], &e.local_dir("back"), DOWNLOAD_MAX_BYTES, &Default::default())
+}
+
 fn upload_and_conflicts(name: &str) {
     let e = Env::new(name);
     let big: Vec<u8> = (0..5_000_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
@@ -158,10 +163,10 @@ fn upload_and_conflicts(name: &str) {
     e.local("d/sub/a.txt", b"one");
     let d = [e.local_dir("d")];
     let (_, o) = plain(|c| upload(&e.host, &d, &e.root, c));
-    assert_eq!(o.steps, [Step::Created(e.at("d"))]);
+    assert!(matches!(&o.steps[..], [Step::Created { path, mark: Some(_) }] if *path == e.at("d")));
     assert_eq!(e.names("d"), ["sub", "大きい.bin"]);
     // 往復して同じ内容か
-    let tops = download(&e.host, &[e.at("d/大きい.bin")], &e.local_dir("back")).unwrap();
+    let tops = get(&e, "d/大きい.bin").unwrap().tops;
     assert!(fs::read(&tops[0]).unwrap() == big);
     // 更新日時も保つ
     let secs = unix_secs(&fs::metadata(Path::new(&d[0]).join("sub/a.txt")).unwrap());
@@ -239,7 +244,7 @@ fn server_cancel_midway() {
                 c.iter().copied()
             });
             let mut reader = FromIter(&mut src);
-            put_file(c, &e.at(name), name == "big.bin", None, None, &mut |c, h| c.write_from(h, &mut reader))
+            put_file(c, &e.at(name), &Put { overwrite: name == "big.bin", follow: true, ..Default::default() }, &mut |c, h| c.write_from(h, &mut reader)).map(|_| ())
         });
         assert_eq!(res.unwrap_err().message(), CANCELLED);
     }
@@ -409,18 +414,248 @@ fn server_send_back() {
     let p = Arc::new(Progress::default());
     let (local, stamp) = fetch(&e.host, &e.at("n.txt"), &e.local_dir("edit"), &p).unwrap();
     fs::write(&local, b"v2!").unwrap();
-    let SendBack::Done(stamp) = send_back(&e.host, &e.at("n.txt"), &local, stamp, false, &p).unwrap() else { panic!() };
+    let SendBack::Done(stamp) = send_back(&e.host, &e.at("n.txt"), &local, Some(stamp), &p).unwrap() else { panic!() };
     assert_eq!(e.read("n.txt"), "v2!");
     // 誰かがサーバー側を変えた
     with_ctx(Choice::Overwrite, false, |c| upload(&e.host, &[e.local("o/n.txt", b"other person")], &e.root, c)).0.unwrap();
     fs::write(&local, b"v3").unwrap();
-    assert!(matches!(send_back(&e.host, &e.at("n.txt"), &local, stamp, false, &p), Ok(SendBack::Changed(t)) if t > 0));
+    let again = |base| send_back(&e.host, &e.at("n.txt"), &local, base, &p).unwrap();
+    let SendBack::Changed(Some(seen), t) = again(Some(stamp)) else { panic!() };
+    assert!(t > 0);
     assert_eq!(e.read("n.txt"), "other person");
-    assert!(matches!(send_back(&e.host, &e.at("n.txt"), &local, stamp, true, &p), Ok(SendBack::Done(_))));
+    // 上書きを承知した後にまた変わっていれば、もう一度確認する
+    fake_server::write(e.name(), "/work/n.txt", b"one more", 1_800_000_000);
+    let SendBack::Changed(seen2, _) = again(Some(seen)) else { panic!() };
+    assert_eq!(e.read("n.txt"), "one more");
+    assert!(matches!(again(seen2), SendBack::Done(_)));
     assert_eq!(e.read("n.txt"), "v3");
     // 消えていれば知らせ、承知のうえなら作り直す
     plain(|c| delete_permanently(&e.host, &[e.at("n.txt")], c));
-    assert!(matches!(send_back(&e.host, &e.at("n.txt"), &local, stamp, false, &p), Ok(SendBack::Changed(0))));
-    assert!(matches!(send_back(&e.host, &e.at("n.txt"), &local, stamp, true, &p), Ok(SendBack::Done(_))));
+    assert!(matches!(again(Some(stamp)), SendBack::Changed(None, 0)));
+    let SendBack::Done(stamp) = again(None) else { panic!() };
     assert_eq!(e.read("n.txt"), "v3");
+
+    // 送っている間に誰かが保存したら、置き換えずにやめる
+    let opt = Put { overwrite: true, follow: true, expect: Some(stamp), ..Default::default() };
+    let res = with_conn_once(&e.host, &p, |c| {
+        put_file(c, "/work/n.txt", &opt, &mut |c, h| {
+            fake_server::write(e.name(), "/work/n.txt", b"saved meanwhile", 1_800_000_001);
+            c.write_from(h, &mut &b"mine"[..])
+        })
+    });
+    assert_eq!(res.err().unwrap().message(), STALE);
+    assert_eq!((e.read("n.txt").as_str(), e.names("").len()), ("saved meanwhile", 1));
+}
+
+impl Env {
+    fn name(&self) -> &str {
+        self.host.strip_prefix(SCHEME).unwrap()
+    }
+    fn owned_by_other(&self, p: &str) {
+        fake_server::chown(self.name(), &self.at(p), 0);
+    }
+}
+
+/// コピー元と同じファイルを指すリンクへの上書きで、唯一の中身を失わない。
+fn links_to_source(name: &str) {
+    let e = Env::new(name);
+    e.put(&[e.local("a/x", b"only"), e.local("a/y", b"only y")], &e.root);
+    plain(|c| create(&e.host, &e.at("b"), true, c));
+    e.link("/work/x", "b/x");
+    e.owned_by_other("x");
+    let copy = |src: &str, dest: &str, mv| with_ctx(Choice::Overwrite, true, |c| transfer(&e.host, &[e.at(src)], dest, mv, c)).0;
+    // リンクへ、指す先のファイルをコピー
+    assert!(copy("x", "/work/b", false).unwrap_err().contains("同じファイル"));
+    // リンクを、指す先のファイルの場所へコピー・移動
+    assert!(copy("b/x", "/work", false).unwrap_err().contains("同じファイル"));
+    assert!(copy("b/x", "/work", true).unwrap_err().contains("同じファイル"));
+    assert_eq!((e.read("x").as_str(), e.is_link("b/x")), ("only", true));
+    // 別のディスクにあるリンクへの移動は、リンクを実体で置き換える
+    e.go(|c| c.status(SYMLINK, |b| { put_bytes(b, b"/work/y"); put_bytes(b, b"/far/y"); }));
+    copy("y", "/far", true).unwrap();
+    assert!(!e.exists("y"));
+    assert_eq!(e.go(|c| read_small(c, "/far/y")), "only y");
+    assert!(e.go(|c| c.lstat("/far/y")).unwrap().is(S_IFREG));
+
+    // 行き先のフォルダーが、コピー元の中を指すリンク
+    e.local("t/dir/in/f.txt", b"f");
+    e.put(&[e.local_dir("t/dir")], &e.root);
+    e.link("/work/dir/in", "b/dir");
+    for mv in [false, true] {
+        assert!(copy("dir", "/work/b", mv).unwrap_err().contains("それ自身"));
+    }
+    assert_eq!(e.names("dir/in"), ["f.txt"]);
+}
+
+#[test]
+fn server_links_to_source() {
+    links_to_source("same");
+}
+
+#[test]
+fn server_links_to_source_without_extensions() {
+    links_to_source("same-old");
+}
+
+/// 直接書き込むしかないファイルで失敗したら、不完全なことと、送った内容の場所を伝える。
+#[test]
+fn server_failed_write_in_place() {
+    let e = Env::new("place");
+    e.put(&[e.local("a.txt", b"old text")], &e.root);
+    e.owned_by_other("a.txt");
+    let new = [e.local("n/a.txt", b"new")];
+    let send = || with_ctx(Choice::Overwrite, false, |c| upload(&e.host, &new, &e.root, c)).0;
+
+    // 中止しても、書き始める前なら元のまま
+    let progress = Arc::new(Progress::default());
+    let opt = Put { overwrite: true, follow: true, ..Default::default() };
+    let res = with_conn_once(&e.host, &progress, |c| {
+        put_file(c, "/work/a.txt", &opt, &mut |c, _| {
+            progress.cancel.store(true, Ordering::Relaxed);
+            c.check_cancel()
+        })
+    });
+    assert_eq!(res.err().unwrap().message(), CANCELLED);
+    assert_eq!((e.read("a.txt").as_str(), e.names("").len()), ("old text", 1));
+
+    // 送り終えた後の中止では、壊さないよう最後まで書く
+    progress.cancel.store(false, Ordering::Relaxed);
+    with_conn_once(&e.host, &progress, |c| {
+        put_file(c, "/work/a.txt", &opt, &mut |c, h| {
+            c.write_from(h, &mut &b"whole"[..])?;
+            progress.cancel.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+    })
+    .map_err(Error::message)
+    .unwrap();
+    assert_eq!((e.read("a.txt").as_str(), e.names("").len()), ("whole", 1));
+
+    fake_server::set_full(e.name(), "/work/a.txt", true);
+    let m = send().unwrap_err();
+    assert!(m.contains(INCOMPLETE), "{m}");
+    let kept: Vec<String> = e.names("").into_iter().filter(|n| n.ends_with(PART)).collect();
+    assert!(kept.len() == 1 && m.contains(&kept[0]) && e.read(&kept[0]) == "new", "{m}");
+    fake_server::set_full(e.name(), "/work/a.txt", false);
+    send().unwrap();
+    assert_eq!(e.read("a.txt"), "new");
+}
+
+/// ハードリンクのあるファイルは、置き換えずに中身を書き換える。
+#[test]
+fn hard_link_count() {
+    assert_eq!(link_count(b"-rw-r--r--    2 me       me              1 Dec 28 10:00 a"), 2);
+    assert_eq!(link_count("-rw-r--r--    1 日本 me 1 Dec 28 10:00 a".as_bytes()), 1);
+    for odd in [&b""[..], b"long", b"-rw-r--r-- ? me me"] {
+        assert_eq!(link_count(odd), 1);
+    }
+    let e = Env::new("hl");
+    e.put(&[e.local("hard.txt", b"a"), e.local("soft.txt", b"a")], &e.root);
+    let linked = |n: &str| e.go(|c| c.is_hard_linked(&e.at(n)));
+    assert!(linked("hard.txt") && !linked("soft.txt"));
+}
+
+/// 別のディスクへの移動で、写した後に変わったもの・持ち主を保てないものは、元を消さない。
+#[test]
+fn server_move_across_disks_keeps_changes() {
+    let e = Env::new("across");
+    e.local("d/a.txt", b"a");
+    e.local("d/sub/b.txt", b"b");
+    e.put(&[e.local_dir("d")], &e.root);
+    e.owned_by_other("d/a.txt");
+    let mv = |src: &str| with_ctx(Choice::Cancel, false, |c| transfer(&e.host, &[e.at(src)], "/far", true, c));
+    let (r, o) = mv("d");
+    assert!(r.unwrap_err().contains("所有者"));
+    assert_eq!((o.attrs_lost, e.names("d").len()), (vec!["/far/d/a.txt".to_string()], 2));
+
+    e.put(&[e.local("c/one.txt", b"1"), e.local("c/two.txt", b"2")], &e.root);
+    plain(|c| create(&e.host, &e.at("c"), true, c));
+    plain(|c| transfer(&e.host, &[e.at("one.txt"), e.at("two.txt")], &e.at("c"), true, c));
+    // 1 つ目を写した後に、誰かが書き足して、別のファイルも作る
+    let mut copied = Copied::new();
+    let mut ask = |_: &Conflict| (Choice::Cancel, false);
+    let mut ctx = Ctx::new(Default::default(), &mut ask);
+    e.go(|c| {
+        let a = c.lstat("/work/c")?.unwrap();
+        copy_item(c, "/work/c", &a, "/far/c", false, Some(&mut copied), &mut ctx)
+    });
+    fake_server::write(e.name(), "/work/c/one.txt", b"1 and more", 1_800_000_000);
+    fake_server::write(e.name(), "/work/c/three.txt", b"3", 1_800_000_000);
+    let left = e.go(|c| remove_copied(c, std::mem::take(&mut copied)));
+    assert_eq!(left, ["/work/c/one.txt", "/work/c"]);
+    assert_eq!(e.names("c"), ["one.txt", "three.txt"]);
+}
+
+/// 秘密のファイルは、書いている間もほかのユーザーに読ませない。
+#[test]
+fn server_private_while_copying() {
+    let e = Env::new("priv");
+    let mut modes = Vec::new();
+    let opt = Put { mode: Some(0o640), ..Default::default() };
+    e.go(|c| {
+        put_file(c, "/work/key", &opt, &mut |c, h| {
+            for (n, a, _) in c.list_raw("/work", &AtomicBool::new(false))? {
+                modes.push((n.ends_with(PART), a.mode & 0o777));
+            }
+            c.write_from(h, &mut &b"secret"[..])
+        })
+    });
+    assert_eq!(modes, [(true, 0o600)]);
+    assert_eq!(e.mode("key"), 0o640);
+}
+
+/// リンクを通ったパスでも、ホームフォルダーは消させない。
+#[test]
+fn server_home_through_link() {
+    let e = Env::new("home");
+    e.link("/home", "alias");
+    for p in ["/work/alias/me", "/home/me"] {
+        assert!(with_ctx(Choice::Cancel, false, |c| delete_permanently(&e.host, &[p.into()], c)).0.unwrap_err().contains("ホームフォルダー"));
+    }
+    assert!(e.go(|c| c.lstat(fake_server::HOME)).is_some());
+    // リンクそのものは消せる
+    plain(|c| delete_permanently(&e.host, &[e.at("alias")], c));
+    assert!(!e.exists("alias"));
+}
+
+/// 後から変わったものは、元に戻さない。
+#[test]
+fn server_undo_checks_changes() {
+    let e = Env::new("undo");
+    e.local("d/a.txt", b"a");
+    let (_, o) = plain(|c| upload(&e.host, &[e.local("f.txt", b"f"), e.local_dir("d")], &e.root, c));
+    assert_eq!(undo_risks(&o.steps), ["/work/d"]);
+    fake_server::write(e.name(), "/work/f.txt", b"edited", 1_800_000_000);
+    let (left, m) = e.undo(o.steps).unwrap_err();
+    assert!(m.contains("後から変更") && left.len() == 1 && e.read("f.txt") == "edited" && !e.exists("d"));
+}
+
+/// サーバーから取り出して別のサーバーへ送っても、Windows で使えない名前と権限を保つ。省いたものは伝える。
+#[test]
+fn server_to_server() {
+    let e = Env::new("from");
+    e.put(&[e.local("n.txt", b"x")], &e.root);
+    plain(|c| create(&e.host, &e.at("d"), true, c));
+    for (n, m) in [("a:b.sh", 0o755), ("App.py", 0o644), ("app.py", 0o600)] {
+        fake_server::write(e.name(), &e.at(&format!("d/{}", n)), n.as_bytes(), 1_700_000_000);
+        e.chmod(&format!("d/{}", n), m);
+    }
+    e.chmod("d", 0o700);
+    e.link("/home", "d/dirlink");
+    e.link("/no/such", "d/broken");
+    let got = get(&e, "d").unwrap();
+    let mut omitted = got.omitted.clone();
+    omitted.sort();
+    assert_eq!(omitted, ["/work/d/broken", "/work/d/dirlink"]);
+    let to = Env::new("dest");
+    plain(|c| {
+        c.origin = got.origin;
+        upload(&to.host, &got.tops, &to.root, c)
+    });
+    assert_eq!(to.names("d"), ["App.py", "a:b.sh", "app.py"]);
+    assert_eq!((to.read("d/app.py").as_str(), to.mode("d/a:b.sh"), to.mode("d/app.py"), to.mode("d")), ("app.py", 0o755, 0o600, 0o700));
+    // 上限を超えたらやめる
+    let small = download(&e.host, &[e.at("d")], &e.local_dir("small"), 5, &Default::default());
+    assert_eq!(small.err().unwrap().lines().last(), Some(TOO_LARGE));
+    assert_eq!(base_name(r"/a/foo\bar/"), r"foo\bar");
 }

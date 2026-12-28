@@ -385,7 +385,7 @@ impl IDataObject_Impl for HdropDataObject_Impl {
 #[implement(IDropSource)]
 struct RemoteDropSource {
     poll: Box<dyn Fn() -> bool>,
-    restart: std::rc::Rc<std::cell::Cell<bool>>,
+    end: std::rc::Rc<std::cell::Cell<DragEnd>>,
 }
 
 impl IDropSource_Impl for RemoteDropSource_Impl {
@@ -394,10 +394,11 @@ impl IDropSource_Impl for RemoteDropSource_Impl {
             return HRESULT(0x0004_0101); // DRAGDROP_S_CANCEL
         }
         if (grfkeystate.0 & 3) == 0 {
+            self.end.set(DragEnd::Released);
             return HRESULT(0x0004_0100); // DRAGDROP_S_DROP
         }
         if (self.poll)() {
-            self.restart.set(true);
+            self.end.set(DragEnd::Restart);
             return HRESULT(0x0004_0101);
         }
         S_OK
@@ -408,17 +409,28 @@ impl IDropSource_Impl for RemoteDropSource_Impl {
     }
 }
 
+/// SSH 接続先の項目のドラッグの終わり方。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DragEnd {
+    /// Esc などで取り消した
+    Cancelled,
+    /// ボタンを離した
+    Released,
+    /// 取り出し終えたので、ファイルとしてドラッグし直す
+    Restart,
+}
+
 /// SSH 接続先の項目をドラッグする。local は取り出し済みのファイル（なければ空）。
-/// poll の指示で打ち切ったら true。
-pub fn start_remote_drag(remote: &[String], local: &[String], poll: impl Fn() -> bool + 'static) -> bool {
-    let restart = std::rc::Rc::new(std::cell::Cell::new(false));
+/// poll が true を返したら打ち切る。
+pub fn start_remote_drag(remote: &[String], local: &[String], poll: impl Fn() -> bool + 'static) -> DragEnd {
+    let end = std::rc::Rc::new(std::cell::Cell::new(DragEnd::Cancelled));
     let data: IDataObject = HdropDataObject { paths: local.to_vec(), remote: remote.to_vec() }.into();
-    let source: IDropSource = RemoteDropSource { poll: Box::new(poll), restart: std::rc::Rc::clone(&restart) }.into();
+    let source: IDropSource = RemoteDropSource { poll: Box::new(poll), end: std::rc::Rc::clone(&end) }.into();
     let mut effect = DROPEFFECT_NONE;
     unsafe {
         let _ = DoDragDrop(&data, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE, &mut effect);
     }
-    restart.get()
+    end.get()
 }
 
 /// 選択ファイル群の OLE ドラッグを開始する（エクスプローラー・他ペイン・ツリー・タブへドロップ可能）。

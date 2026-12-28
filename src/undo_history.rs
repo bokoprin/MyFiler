@@ -73,8 +73,8 @@ fn estimate(entry: &Entry) -> usize {
             r.steps
                 .iter()
                 .map(|s| match s {
-                    ops::Step::Created(p) | ops::Step::Trashed(p) => 80 + p.len(),
-                    ops::Step::Moved { from, to } => 80 + from.len() + to.len(),
+                    ops::Step::Created { path: p, .. } | ops::Step::Trashed(p) => 120 + p.len(),
+                    ops::Step::Moved { from, to, .. } => 120 + from.len() + to.len(),
                 })
                 .sum()
         })

@@ -1203,6 +1203,10 @@ impl FilePane {
     }
 
     pub fn normalize_input_path(raw: &str) -> String {
+        // 一覧などから来た SSH のパスは、名前の前後の空白も名前の一部なので変えない（入力欄の空白は呼び出し側で除く）
+        if crate::remote::is_remote(raw) {
+            return raw.to_string();
+        }
         let typed = raw.trim().trim_matches('"').trim();
         if let Some(rest) = typed.get(crate::remote::SCHEME.len()..)
             && typed[..crate::remote::SCHEME.len()].eq_ignore_ascii_case(crate::remote::SCHEME)

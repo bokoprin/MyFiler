@@ -14,10 +14,10 @@ fn host_name(host: &str) -> &str {
     host.strip_prefix(remote::SCHEME).unwrap_or(host)
 }
 
-/// 名前を数件だけ並べた文章。
+/// 名前を数件だけ並べた文章。サーバー上のパスでは `\` も名前の一部。
 fn name_list(paths: &[String]) -> String {
     const SHOWN: usize = 8;
-    let mut out: Vec<String> = paths.iter().take(SHOWN).map(|p| format!("・{}", file_name(p))).collect();
+    let mut out: Vec<String> = paths.iter().take(SHOWN).map(|p| format!("・{}", if p.starts_with('/') { remote::base_name(p) } else { file_name(p) })).collect();
     if paths.len() > SHOWN {
         out.push(format!("ほか {} 件", paths.len() - SHOWN));
     }
@@ -32,6 +32,9 @@ fn confirm_in(ctx: &Ctx, owner: HWND, text: &str, title: &str) -> bool {
     yes
 }
 
+/// Ctrl+C だけで裏で取り出す量の上限。大きなものは、ドラッグか MyFiler の中での貼り付けを使ってもらう。
+const CLIPBOARD_MAX_BYTES: u64 = 200 * 1024 * 1024;
+
 impl AppWindow {
     /// SSH 接続先への操作を別スレッドで行う。元に戻す記録・エラー表示・一覧の更新もここでまとめて行い、
     /// 終わったら UI スレッドで `after`（失敗・中止なら None）を呼ぶ。
@@ -45,7 +48,8 @@ impl AppWindow {
         self.active_file_ops += 1;
         let main_hwnd = self.hwnd.0 as isize;
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        // 深いフォルダーを再帰でたどるので、スタックを大きめに取る（実際に使った分しか消費しない）
+        let run = move || {
             unsafe { let _ = windows::Win32::System::Ole::OleInitialize(None); }
             let hwnd = HWND(main_hwnd as *mut _);
             let progress = Arc::new(Progress::default());
@@ -60,6 +64,7 @@ impl AppWindow {
                 undo_history::record_remote(RemoteSteps { label: format!("{}（{}）", label, host_name(&host)), host, steps: std::mem::take(&mut ctx.steps) });
             }
             let omitted = std::mem::take(&mut ctx.omitted);
+            let attrs_lost = std::mem::take(&mut ctx.attrs_lost);
             post_ui_callback(main_hwnd, &tx, move || {
                 let hwnd = HWND(main_hwnd as *mut _);
                 // 表示中も一覧の描画や通知を処理できるよう、APP の借用の外で出す
@@ -74,7 +79,11 @@ impl AppWindow {
                     }
                 };
                 if !omitted.is_empty() {
-                    msg_box(hwnd, &format!("次の項目は扱えないため省きました（フォルダーを指すリンクなど）:\n{}", name_list(&omitted)), "MyFiler", MB_OK | MB_ICONWARNING);
+                    let kept = if label == "移動" { "\n\n移動元の項目は、すべて残してあります。" } else { "" };
+                    msg_box(hwnd, &format!("次の項目は扱えないため省きました（フォルダーを指すリンクなど）:\n{}{}", name_list(&omitted), kept), "MyFiler", MB_OK | MB_ICONWARNING);
+                }
+                if !attrs_lost.is_empty() {
+                    msg_box(hwnd, &format!("次の項目は、元の権限や所有者を引き継げませんでした:\n{}", name_list(&attrs_lost)), "MyFiler", MB_OK | MB_ICONWARNING);
                 }
                 with_app(|a| {
                     if !a.close_when_ops_done {
@@ -85,7 +94,11 @@ impl AppWindow {
                 });
             });
             unsafe { windows::Win32::System::Ole::OleUninitialize(); }
-        });
+        };
+        if let Err(e) = std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(run) {
+            self.active_file_ops -= 1;
+            self.post_msg_box(format!("処理を始められませんでした:\n{}", e), "MyFiler", MB_OK | MB_ICONWARNING);
+        }
     }
 
     fn remote_toast(&self, title: &str, detail: &str) {
@@ -118,13 +131,15 @@ impl AppWindow {
                     }
                     // 別のサーバーへは PC を経由する。移動なら、元はごみ箱に残す
                     let temp = zip_support::new_temp_dir();
-                    let res = remote::download_with(&from, &inners, &temp, &ctx.progress).and_then(|tops| {
+                    let res = remote::download(&from, &inners, &temp, remote::DOWNLOAD_MAX_BYTES, &ctx.progress).and_then(|got| {
                         ctx.progress.done.store(0, Ordering::Relaxed);
-                        ops::upload(host, &tops, inner, ctx)
+                        ctx.omitted = got.omitted;
+                        ctx.origin = got.origin;
+                        ops::upload(host, &got.tops, inner, ctx)
                     });
                     let _ = std::fs::remove_dir_all(&temp);
                     res?;
-                    if is_move && ctx.skipped == 0 {
+                    if is_move && ctx.skipped == 0 && ctx.omitted.is_empty() && ctx.attrs_lost.is_empty() {
                         trash_sources(ctx, &from, &inners)?;
                     }
                     Ok(())
@@ -155,7 +170,7 @@ impl AppWindow {
         let tx = self.tx.clone();
         set_window_text(self.groups[idx].pane.lbl_status, "ほかのアプリにも貼り付けられるよう、サーバーから取り出しています...");
         std::thread::spawn(move || {
-            let res = remote::download_with(&host, &inners, &zip_support::new_temp_dir(), &progress);
+            let res = remote::download(&host, &inners, &zip_support::new_temp_dir(), CLIPBOARD_MAX_BYTES, &progress);
             post_ui_callback(main_hwnd, &tx, move || {
                 with_app(|a| {
                     a.groups[idx].pane.update_status();
@@ -164,8 +179,11 @@ impl AppWindow {
                     }
                     match res {
                         // 取り出す間に別のものがコピーされていたら、そちらを残す
-                        Ok(local) if file_ops::clipboard_sequence() == seq => {
-                            file_ops::set_clipboard_remote(a.hwnd, &paths, &local, false);
+                        Ok(got) if file_ops::clipboard_sequence() == seq => {
+                            file_ops::set_clipboard_remote(a.hwnd, &paths, &got.tops, false);
+                            if !got.omitted.is_empty() {
+                                a.remote_toast("ほかのアプリへの貼り付けでは、一部の項目が省かれます", &format!("フォルダーを指すリンクなど {} 件", got.omitted.len()));
+                            }
                         }
                         Err(e) if e != remote::CANCELLED => {
                             a.remote_toast("ほかのアプリへは貼り付けられません（MyFiler の中では貼り付けられます）", e.lines().last().unwrap_or_default());
@@ -271,7 +289,18 @@ impl AppWindow {
         self.start_remote_op(
             "元に戻す",
             host.clone(),
-            move |ctx, _| {
+            move |ctx, hwnd| {
+                let risks = ops::undo_risks(&steps);
+                if !risks.is_empty() {
+                    let text = format!(
+                        "{} の次の項目を、今の中身ごとごみ箱へ移して元に戻します。\n後から加えられたファイルがあれば、それも一緒に移ります。よろしいですか？\n\n{}",
+                        host_name(&host), name_list(&risks)
+                    );
+                    if !confirm_in(ctx, hwnd, &text, "元に戻す") {
+                        undo_history::record_remote(RemoteSteps { label, host, steps });
+                        return Err(remote::CANCELLED.into());
+                    }
+                }
                 ops::undo(&host, steps, ctx).map_err(|(steps, e)| {
                     undo_history::record_remote(RemoteSteps { label, host: host.clone(), steps });
                     e
@@ -378,9 +407,9 @@ impl AppWindow {
         });
     }
 
-    /// 送り返しが残っていれば、終わるまで（最長 1 分）閉じるのを待つ。
+    /// 送り返しが残っていれば、終わるまで閉じるのを待つ。1 分で終わらなければ、窓を戻して尋ねる。
     pub(super) fn wait_for_unsent_edits(&mut self) {
-        if !edit::has_unsent() {
+        if !edit::is_sending() {
             return;
         }
         self.active_file_ops += 1;
@@ -388,11 +417,29 @@ impl AppWindow {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let begun = std::time::Instant::now();
-            while edit::has_unsent() && begun.elapsed().as_secs() < 60 {
+            while edit::is_sending() && begun.elapsed().as_secs() < 60 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            post_ui_callback(main_hwnd, &tx, || {
-                with_app(|a| a.end_background_op());
+            post_ui_callback(main_hwnd, &tx, move || {
+                // 待つ間に「送らない」と決めたものや、まだ送れていないもの
+                let left = edit::unsent();
+                if left.is_empty() {
+                    with_app(|a| a.end_background_op());
+                    return;
+                }
+                let hwnd = HWND(main_hwnd as *mut _);
+                with_app(|a| {
+                    a.close_when_ops_done = false;
+                    unsafe { let _ = ShowWindow(a.hwnd, SW_SHOW); }
+                });
+                let quit = file_ops::confirm(hwnd, &format!("{}\n\nこのまま MyFiler を閉じてよいですか？", unsent_text(&left)), "MyFiler を閉じる");
+                with_app(|a| {
+                    a.close_when_ops_done = quit;
+                    if quit {
+                        unsafe { let _ = ShowWindow(a.hwnd, SW_HIDE); }
+                    }
+                    a.end_background_op();
+                });
             });
         });
     }
@@ -453,7 +500,9 @@ fn trash_sources(ctx: &mut Ctx, host: &str, inners: &[String]) -> Result<(), Str
 fn download_into(ctx: &mut Ctx, hwnd: HWND, files: &[String], dest: &str, is_move: bool) -> Result<(), String> {
     let (host, inners) = split_all(files)?;
     let temp = zip_support::new_temp_dir();
-    let tops = remote::download_with(&host, &inners, &temp, &ctx.progress)?;
+    let got = remote::download(&host, &inners, &temp, remote::DOWNLOAD_MAX_BYTES, &ctx.progress)?;
+    let tops = got.tops;
+    ctx.omitted = got.omitted;
     let Some(op) = file_ops::plan_move(&tops, dest) else { return Ok(()) };
     ctx.progress.asking.store(true, Ordering::Relaxed);
     let mut out = file_ops::execute(hwnd, &op);
@@ -467,7 +516,7 @@ fn download_into(ctx: &mut Ctx, hwnd: HWND, files: &[String], dest: &str, is_mov
     if let Some(e) = out.err {
         return Err(e);
     }
-    if is_move && all_moved { trash_sources(ctx, &host, &inners) } else { Ok(()) }
+    if is_move && all_moved && ctx.omitted.is_empty() { trash_sources(ctx, &host, &inners) } else { Ok(()) }
 }
 
 fn edit_hooks(main_hwnd: isize, tx: mpsc::Sender<Box<dyn FnOnce() + Send>>) -> edit::Hooks {
@@ -483,8 +532,10 @@ fn edit_hooks(main_hwnd: isize, tx: mpsc::Sender<Box<dyn FnOnce() + Send>>) -> e
                 });
             });
         }),
-        overwrite: Box::new(move |inner, at| {
-            let what = if at == 0 {
+        overwrite: Box::new(move |inner, at, broken| {
+            let what = if broken {
+                "前回の送信が途中で失敗したため、サーバー上のこのファイルは不完全になっています。\n編集した内容で上書きしますか？（その後に誰かが直していた場合、その変更は失われます）".to_string()
+            } else if at == 0 {
                 "開いている間に、サーバー上のこのファイルは削除されたか、名前が変わっています。\n編集した内容で作り直しますか？".to_string()
             } else {
                 let mut when = String::new();
@@ -503,6 +554,10 @@ fn edit_hooks(main_hwnd: isize, tx: mpsc::Sender<Box<dyn FnOnce() + Send>>) -> e
 
 /// 閉じてよいか。サーバーから開いたファイルがあると、閉じた後の保存は送られないため確認する。
 pub(super) fn confirm_close_edits(hwnd: HWND) -> bool {
+    let left = edit::unsent();
+    if !left.is_empty() && !edit::is_sending() {
+        return file_ops::confirm(hwnd, &format!("{}\n\nこのまま MyFiler を閉じてよいですか？", unsent_text(&left)), "MyFiler を閉じる");
+    }
     let open = edit::open_files();
     open.is_empty()
         || file_ops::confirm(
@@ -510,6 +565,18 @@ pub(super) fn confirm_close_edits(hwnd: HWND) -> bool {
             &format!("サーバーから開いたファイルがあります。MyFiler を閉じると、この後の保存はサーバーに送られません。\n閉じてよいですか？\n\n{}", name_list(&open)),
             "MyFiler を閉じる",
         )
+}
+
+fn unsent_text(left: &[edit::Unsent]) -> String {
+    const SHOWN: usize = 5;
+    let mut out = String::from("次のファイルの変更は、サーバーに送られていません。閉じると送られませんが、編集した内容は PC に残っています。\n");
+    for u in left.iter().take(SHOWN) {
+        out.push_str(&format!("\n・{}\n　{}", u.inner, u.local));
+    }
+    if left.len() > SHOWN {
+        out.push_str(&format!("\nほか {} 件", left.len() - SHOWN));
+    }
+    out
 }
 
 // ---------- ドラッグ ----------
@@ -544,47 +611,78 @@ pub(super) fn drag_from_remote(drag: RemoteDrag) {
         return;
     }
     let slot: Fetched = Default::default();
-    let started = std::rc::Rc::new(std::cell::Cell::new(false));
     let dragging = Arc::new(AtomicBool::new(true));
-    let poll = {
-        let (slot, started, paths, dragging) = (Arc::clone(&slot), started, paths.clone(), Arc::clone(&dragging));
-        move || {
-            if !started.get() && over_other_app() {
-                started.set(true);
-                let (slot, host, inners, tx, paths, dragging) =
-                    (Arc::clone(&slot), host.clone(), inners.clone(), tx.clone(), paths.clone(), Arc::clone(&dragging));
-                post_ui_callback(main_hwnd, &tx.clone(), move || {
-                    with_app(|a| set_window_text(a.groups[pane_idx].pane.lbl_status, "サーバーから取り出しています..."));
-                });
-                std::thread::spawn(move || {
-                    let res = remote::download(&host, &inners, &zip_support::new_temp_dir());
-                    let local = res.as_ref().ok().cloned();
-                    let error = res.as_ref().err().cloned();
-                    *slot.lock().unwrap() = Some(res);
-                    post_ui_callback(main_hwnd, &tx, move || {
-                        with_app(|a| a.groups[pane_idx].pane.update_status());
-                        let released = !dragging.load(Ordering::Relaxed);
-                        if let Some(e) = error {
-                            msg_box(HWND(main_hwnd as *mut _), &format!("コピーできませんでした:\n{}", e), "MyFiler", MB_OK | MB_ICONWARNING);
-                        } else if let Some(local) = local.filter(|_| released) {
-                            LAST_DRAG.set(Some((paths, std::time::Instant::now(), local)));
-                            with_app(|a| a.remote_toast("コピーの準備ができました", "もう一度ドラッグしてください"));
+    let progress = Arc::new(Progress::default());
+    let started = std::rc::Rc::new(std::cell::Cell::new(false));
+    let fetch = {
+        let (slot, dragging, progress, paths, started) = (Arc::clone(&slot), Arc::clone(&dragging), Arc::clone(&progress), paths.clone(), std::rc::Rc::clone(&started));
+        std::rc::Rc::new(move || {
+            if started.replace(true) {
+                return;
+            }
+            let (slot, dragging, progress, paths, host, inners, tx) =
+                (Arc::clone(&slot), Arc::clone(&dragging), Arc::clone(&progress), paths.clone(), host.clone(), inners.clone(), tx.clone());
+            post_ui_callback(main_hwnd, &tx.clone(), move || {
+                with_app(|a| set_window_text(a.groups[pane_idx].pane.lbl_status, "サーバーから取り出しています..."));
+            });
+            std::thread::spawn(move || {
+                let res = remote::download(&host, &inners, &zip_support::new_temp_dir(), remote::DOWNLOAD_MAX_BYTES, &progress);
+                let omitted = res.as_ref().map_or(0, |g| g.omitted.len());
+                let res = res.map(|g| g.tops);
+                *slot.lock().unwrap() = Some(res.clone());
+                post_ui_callback(main_hwnd, &tx, move || {
+                    with_app(|a| a.groups[pane_idx].pane.update_status());
+                    let released = !dragging.load(Ordering::Relaxed);
+                    match res {
+                        Err(e) if e == remote::CANCELLED => {}
+                        Err(e) => msg_box(HWND(main_hwnd as *mut _), &format!("コピーできませんでした:\n{}", e), "MyFiler", MB_OK | MB_ICONWARNING),
+                        Ok(local) => {
+                            if released {
+                                LAST_DRAG.set(Some((paths, std::time::Instant::now(), local)));
+                                with_app(|a| a.remote_toast("コピーの準備ができました", "もう一度ドラッグしてください"));
+                            }
+                            if omitted > 0 {
+                                with_app(|a| a.remote_toast("一部の項目は省かれます", &format!("フォルダーを指すリンクなど {} 件", omitted)));
+                            }
                         }
-                    });
+                    }
                 });
+            });
+        })
+    };
+    let poll = {
+        let (slot, fetch) = (Arc::clone(&slot), std::rc::Rc::clone(&fetch));
+        let since = std::cell::Cell::new(None::<std::time::Instant>);
+        move || {
+            // 通り過ぎただけでは取り出さない
+            if !over_other_app() {
+                since.set(None);
+            } else if since.get().is_none() {
+                since.set(Some(std::time::Instant::now()));
+            } else if since.get().is_some_and(|t| t.elapsed() >= HOVER) {
+                fetch();
             }
             slot.lock().is_ok_and(|s| matches!(*s, Some(Ok(_))))
         }
     };
-    let restart = crate::ui_helpers::start_remote_drag(&paths, &[], poll);
+    use crate::ui_helpers::DragEnd;
+    let end = crate::ui_helpers::start_remote_drag(&paths, &[], poll);
     dragging.store(false, Ordering::Relaxed);
-    if restart {
-        let local = slot.lock().unwrap().take();
-        if let Some(Ok(local)) = local {
-            crate::ui_helpers::start_remote_drag(&paths, &local, || false);
+    match end {
+        DragEnd::Restart => {
+            let local = slot.lock().unwrap().take();
+            if let Some(Ok(local)) = local {
+                crate::ui_helpers::start_remote_drag(&paths, &local, || false);
+            }
         }
+        // 取り出す前に他のアプリの上で離したら、もう一度ドラッグすれば渡せるように用意する
+        DragEnd::Released if over_other_app() => fetch(),
+        _ => progress.cancel.store(true, Ordering::Relaxed),
     }
 }
+
+/// 他のアプリの上にこれだけ留まったら、取り出し始める。
+const HOVER: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// マウスが MyFiler 以外のウィンドウの上にあるか。
 fn over_other_app() -> bool {
