@@ -262,6 +262,78 @@ pub fn open_wsl(folder: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// サーバーで cmd を実行する ssh の画面を開く。
+fn open_ssh(host: &str, cmd: &str, title: Option<&str>) -> Result<(), String> {
+    let wt = find_windows_terminal();
+    let (exe, args) = ssh_terminal_command(host, cmd, title, wt.as_deref())?;
+    Command::new(&exe).args(&args).spawn().map_err(|e| format!("ターミナルを起動できませんでした。\n{}", e))?;
+    Ok(())
+}
+
+fn ssh_terminal_command(host: &str, cmd: &str, title: Option<&str>, windows_terminal: Option<&str>) -> Result<(String, Vec<String>), String> {
+    let (ssh, args) = crate::remote::terminal_command(host, cmd)?;
+    let Some(wt) = windows_terminal else { return Ok((ssh, args)) };
+    let mut out: Vec<String> = ["-w", "-1", "new-tab"].iter().map(|s| s.to_string()).collect();
+    if let Some(t) = title {
+        out.extend(["-p", t, "--title", t, "--suppressApplicationTitle"].iter().map(|s| s.to_string()));
+    }
+    out.push(ssh);
+    out.extend(args.iter().map(|a| a.replace(';', r"\;")));
+    Ok((wt.to_string(), out))
+}
+
+/// SSH 接続先のフォルダーをサーバー上の Neovim（なければ Vim）で開く。
+pub fn open_remote_neovim(host: &str, folder: &str) -> Result<(), String> {
+    open_ssh(host, &remote_neovim(folder), Some(NEOVIM_TITLE))
+}
+
+fn remote_neovim(folder: &str) -> String {
+    // nvim をホームに入れている場合もあるので、ログインシェルとして PATH を読み込んでから探す
+    let script = "command -v nvim >/dev/null && exec nvim .; command -v vim >/dev/null && exec vim .; echo nvim: not found; exec bash";
+    format!("cd {} && exec bash -lic '{}'", quote_sh(folder), script)
+}
+
+pub fn open_remote_terminal(host: &str, folder: &str) -> Result<(), String> {
+    open_ssh(host, &format!("cd {} && exec bash -l", quote_sh(folder)), None)
+}
+
+fn quote_sh(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+fn find_vscode() -> Option<String> {
+    for (key, rel) in [("LOCALAPPDATA", r"Programs\Microsoft VS Code\Code.exe"), ("ProgramFiles", r"Microsoft VS Code\Code.exe")] {
+        if let Ok(root) = std::env::var(key) {
+            let cand = combine_path(&root, rel);
+            if Path::new(&cand).is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    // PATH にあるのは …\bin\code.cmd で、その 1 つ上に Code.exe がある
+    let cmd = find_in_path("code.cmd")?;
+    let exe = Path::new(&cmd).parent()?.parent()?.join("Code.exe");
+    exe.is_file().then(|| exe.to_string_lossy().into_owned())
+}
+
+/// SSH 接続先の項目（パス、フォルダーか）を、VS Code の Remote-SSH 拡張機能で開く。
+pub fn open_remote_vscode(host: &str, items: &[(String, bool)]) -> Result<(), String> {
+    let exe = find_vscode().ok_or("VS Code が見つかりません。")?;
+    Command::new(&exe).args(vscode_args(host, items)).spawn().map_err(|e| format!("VS Codeを起動できませんでした。\n{}", e))?;
+    Ok(())
+}
+
+fn vscode_args(host: &str, items: &[(String, bool)]) -> Vec<String> {
+    let dest = host.strip_prefix(crate::remote::SCHEME).unwrap_or(host);
+    items
+        .iter()
+        .flat_map(|(path, dir)| {
+            let kind = if *dir { "--folder-uri" } else { "--file-uri" };
+            [kind.to_string(), format!("vscode-remote://ssh-remote+{}{}", dest, crate::remote::ops::percent_encode(path))]
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +371,22 @@ mod tests {
                 r"C:\Windows\System32\wsl.exe", "--cd", r"C:\work\a\;b", "--exec", "bash", "-lic",
                 r"exec tmux new-session nvim . '\;' set-option destroy-unattached on",
             ]
+        );
+    }
+
+    #[test]
+    fn ssh_commands() {
+        let (exe, args) = ssh_terminal_command("ssh://me@dev:2222", &remote_neovim("/srv/it's a;b"), Some("Neovim"), Some("wt.exe")).unwrap();
+        assert_eq!(exe, "wt.exe");
+        assert_eq!(args[..8], ["-w", "-1", "new-tab", "-p", "Neovim", "--title", "Neovim", "--suppressApplicationTitle"]);
+        assert!(args[8].ends_with("ssh.exe"));
+        assert_eq!(args[9..14], ["-t", "-p", "2222", "--", "me@dev"]);
+        assert!(args[14].starts_with(r"cd '/srv/it'\''s a\;b' && exec bash -lic '"), "{}", args[14]);
+        assert!(!args[14].replace(r"\;", "").contains(';'));
+        assert!(ssh_terminal_command("ssh://-oProxyCommand=calc", "x", None, None).is_err());
+        assert_eq!(
+            vscode_args("ssh://dev", &[("/srv/a b".into(), true), ("/srv/日.txt".into(), false)]),
+            ["--folder-uri", "vscode-remote://ssh-remote+dev/srv/a%20b", "--file-uri", "vscode-remote://ssh-remote+dev/srv/%E6%97%A5.txt"]
         );
     }
 

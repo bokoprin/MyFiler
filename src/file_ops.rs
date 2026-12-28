@@ -10,7 +10,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::UI::Shell::{
     DragQueryFileW, FileOperation, IFileOperation, IFileOperationProgressSink,
@@ -19,7 +19,7 @@ use windows::Win32::UI::Shell::{
     FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, SEE_MASK_INVOKEIDLIST,
     SHELLEXECUTEINFOW, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SLGP_RAWPATH,
 };
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO, SW_SHOWNORMAL};
 use crate::undo_history;
 use crate::winutil::{combine_path, expand_env_vars, file_name, from_pwstr, from_wide_slice, log_error, parent_dir, path_equals, to_wide};
 
@@ -193,6 +193,12 @@ pub fn record(out: &OpOutcome) {
     }
 }
 
+/// 「はい」「いいえ」を尋ねる。既定は「いいえ」。
+pub fn confirm(owner: HWND, text: &str, title: &str) -> bool {
+    let (wt, wc) = (to_wide(text), to_wide(title));
+    unsafe { MessageBoxW(owner, PCWSTR(wt.as_ptr()), PCWSTR(wc.as_ptr()), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES }
+}
+
 /// 失敗していればメッセージを出す（APP を借用していない状態で呼ぶ）。
 pub fn show_error(owner: HWND, out: &OpOutcome) {
     if let Some(msg) = &out.err {
@@ -339,58 +345,120 @@ fn preferred_drop_effect_fmt() -> u32 {
     unsafe { RegisterClipboardFormatW(PCWSTR(w.as_ptr())) }
 }
 
-pub fn set_clipboard_files(owner: HWND, paths: &[String], cut: bool) {
-    if paths.is_empty() {
-        return;
-    }
-    let mut wide_list: Vec<u16> = Vec::new();
+/// SSH 接続先の項目を MyFiler どうしでやり取りするための形式。中身は `ssh://…` を NUL で区切った UTF-8。
+pub fn remote_files_fmt() -> u32 {
+    static FMT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FMT.get_or_init(|| {
+        let w = to_wide("MyFiler Remote Files");
+        unsafe { RegisterClipboardFormatW(PCWSTR(w.as_ptr())) }
+    })
+}
+
+pub fn remote_files_bytes(paths: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
     for p in paths {
-        wide_list.extend(p.encode_utf16());
-        wide_list.push(0);
+        out.extend_from_slice(p.as_bytes());
+        out.push(0);
     }
-    wide_list.push(0);
+    out.push(0);
+    out
+}
 
-    let header_size = std::mem::size_of::<DROPFILES>();
-    let total_bytes = header_size + wide_list.len() * 2;
+pub fn parse_remote_files(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|&b| b == 0)
+        .take_while(|p| !p.is_empty())
+        .filter_map(|p| std::str::from_utf8(p).ok())
+        .filter(|p| crate::remote::is_remote(p))
+        .map(str::to_string)
+        .collect()
+}
+
+/// CF_HDROP の中身。
+pub fn hdrop_bytes(paths: &[String]) -> Vec<u8> {
+    let header = std::mem::size_of::<DROPFILES>();
+    let df = DROPFILES { pFiles: header as u32, fWide: true.into(), ..Default::default() };
+    let mut out = unsafe { std::slice::from_raw_parts(&df as *const _ as *const u8, header) }.to_vec();
+    for p in paths {
+        out.extend(p.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    }
+    out.extend([0, 0]);
+    out
+}
+
+pub fn global_from(bytes: &[u8]) -> windows::core::Result<HGLOBAL> {
     unsafe {
-        if !open_clipboard_retry(owner) {
-            return;
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
+            return Err(windows::core::Error::from_win32());
         }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        let _ = GlobalUnlock(hmem);
+        Ok(hmem)
+    }
+}
+
+/// メモリーの中身を写し取る。
+pub fn global_bytes(h: HGLOBAL) -> Vec<u8> {
+    unsafe {
+        let ptr = GlobalLock(h) as *const u8;
+        if ptr.is_null() {
+            return Vec::new();
+        }
+        let out = std::slice::from_raw_parts(ptr, GlobalSize(h)).to_vec();
+        let _ = GlobalUnlock(h);
+        out
+    }
+}
+
+/// クリップボードの中身を入れ替える。
+fn set_clipboard(owner: HWND, items: &[(u32, Vec<u8>)]) -> bool {
+    if !open_clipboard_retry(owner) {
+        return false;
+    }
+    let mut ok = true;
+    unsafe {
         let _ = EmptyClipboard();
-
-        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes) {
-            let ptr = GlobalLock(hmem) as *mut u8;
-            if !ptr.is_null() {
-                let df = ptr as *mut DROPFILES;
-                (*df).pFiles = header_size as u32;
-                (*df).fWide = true.into();
-                std::ptr::copy_nonoverlapping(wide_list.as_ptr() as *const u8, ptr.add(header_size), wide_list.len() * 2);
-                let _ = GlobalUnlock(hmem);
-                if SetClipboardData(CF_HDROP.0 as u32, HANDLE(hmem.0)).is_err() {
-                    let _ = GlobalFree(hmem);
+        for (fmt, bytes) in items {
+            let set = global_from(bytes).is_ok_and(|h| {
+                let set = SetClipboardData(*fmt, HANDLE(h.0)).is_ok();
+                if !set {
+                    let _ = GlobalFree(h);
                 }
-            } else {
-                let _ = GlobalFree(hmem);
-            }
-        }
-
-        let fmt = preferred_drop_effect_fmt();
-        if fmt != 0 {
-            if let Ok(heff) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4) {
-                let ptr = GlobalLock(heff) as *mut u32;
-                if !ptr.is_null() {
-                    *ptr = if cut { 2 } else { 5 }; // DROPEFFECT_MOVE or COPY|LINK
-                    let _ = GlobalUnlock(heff);
-                    if SetClipboardData(fmt, HANDLE(heff.0)).is_err() {
-                        let _ = GlobalFree(heff);
-                    }
-                } else {
-                    let _ = GlobalFree(heff);
-                }
-            }
+                set
+            });
+            ok &= set;
         }
         let _ = CloseClipboard();
     }
+    ok
+}
+
+fn effect_bytes(cut: bool) -> Vec<u8> {
+    // DROPEFFECT_MOVE または COPY|LINK
+    (if cut { 2u32 } else { 5 }).to_le_bytes().to_vec()
+}
+
+pub fn set_clipboard_files(owner: HWND, paths: &[String], cut: bool) {
+    if !paths.is_empty() {
+        set_clipboard(owner, &[(CF_HDROP.0 as u32, hdrop_bytes(paths)), (preferred_drop_effect_fmt(), effect_bytes(cut))]);
+    }
+}
+
+/// SSH 接続先の項目を入れる。local は、エクスプローラーなどに貼り付けるために取り出したファイル。
+pub fn set_clipboard_remote(owner: HWND, remote: &[String], local: &[String], cut: bool) -> bool {
+    let mut items = vec![(remote_files_fmt(), remote_files_bytes(remote)), (preferred_drop_effect_fmt(), effect_bytes(cut))];
+    if !local.is_empty() {
+        items.push((CF_HDROP.0 as u32, hdrop_bytes(local)));
+    }
+    set_clipboard(owner, &items)
+}
+
+/// SSH 接続先の項目がクリップボードにあるか。
+pub fn clipboard_has_remote() -> bool {
+    unsafe { IsClipboardFormatAvailable(remote_files_fmt()) }.is_ok()
 }
 
 /// クリップボードの内容が変わるたびに変わる番号。
@@ -425,18 +493,23 @@ fn open_clipboard_retry(owner: HWND) -> bool {
     false
 }
 
+/// 切り取り中の表示に使う鍵。サーバー上の名前は大文字と小文字を区別する。
+pub fn cut_key(path: &str) -> String {
+    if crate::remote::is_remote(path) { path.to_string() } else { crate::winutil::trim_end_sep(path).to_lowercase() }
+}
+
 /// クリップボード上のファイルが「切り取り」なら、そのパス（末尾の区切りを除き小文字化）を返す。
 /// コピー元がデータを後から作る（遅延レンダリング）場合、コピー元の応答を待って止まることがあるため、
 /// UI スレッドからは呼ばず、別スレッドで呼ぶこと。
 pub fn read_cut_paths() -> HashSet<String> {
     let mut out = HashSet::new();
     // ファイルが無ければクリップボードを開かずに済ませる
-    if unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_err() {
+    if unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_err() && !clipboard_has_remote() {
         return out;
     }
     if let Some((files, true)) = get_clipboard_files(HWND::default()) {
         for f in files {
-            out.insert(crate::winutil::trim_end_sep(&f).to_lowercase());
+            out.insert(cut_key(&f));
         }
     }
     out
@@ -448,8 +521,12 @@ pub fn get_clipboard_files(owner: HWND) -> Option<(Vec<String>, bool)> {
             return None;
         }
         let mut files = Vec::new();
-        let mut cut = false;
-        if let Ok(hdrop_handle) = GetClipboardData(CF_HDROP.0 as u32) {
+        if let Ok(h) = GetClipboardData(remote_files_fmt()) {
+            files = parse_remote_files(&global_bytes(HGLOBAL(h.0)));
+        }
+        if files.is_empty()
+            && let Ok(hdrop_handle) = GetClipboardData(CF_HDROP.0 as u32)
+        {
             let hdrop = windows::Win32::UI::Shell::HDROP(hdrop_handle.0);
             let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
             for i in 0..count {
@@ -460,16 +537,12 @@ pub fn get_clipboard_files(owner: HWND) -> Option<(Vec<String>, bool)> {
                     files.push(from_wide_slice(&buf));
                 }
             }
-            let fmt = preferred_drop_effect_fmt();
-            if fmt != 0 {
-                if let Ok(heff) = GetClipboardData(fmt) {
-                    let ptr = GlobalLock(HGLOBAL(heff.0)) as *const u32;
-                    if !ptr.is_null() {
-                        cut = (*ptr & 2) != 0;
-                        let _ = GlobalUnlock(HGLOBAL(heff.0));
-                    }
-                }
-            }
+        }
+        let mut cut = false;
+        if !files.is_empty()
+            && let Ok(heff) = GetClipboardData(preferred_drop_effect_fmt())
+        {
+            cut = global_bytes(HGLOBAL(heff.0)).first().is_some_and(|b| b & 2 != 0);
         }
         let _ = CloseClipboard();
         Some((files, cut))

@@ -33,7 +33,9 @@ impl AppWindow {
         }
         // ファイルを開く（アーカイブの中なら一時展開してから開く）。
         // 開くアプリの確認画面などが出ることがあるので、APP の借用を外してから行う。
-        if self.groups[pane_idx].pane.in_zip() {
+        if self.groups[pane_idx].pane.in_remote() {
+            self.open_remote_files(pane_idx);
+        } else if self.groups[pane_idx].pane.in_zip() {
             self.extract_selection(pane_idx, |hwnd, paths| {
                 for p in paths {
                     file_ops::open(hwnd, &p);
@@ -57,8 +59,7 @@ impl AppWindow {
         let inners = pane.selected_inner_paths();
         let main_hwnd = self.hwnd.0 as isize;
         let tx = self.tx.clone();
-        let remote = pane.in_remote();
-        set_window_text(pane.lbl_status, if remote { "サーバーからコピー中..." } else { "アーカイブを展開中..." });
+        set_window_text(pane.lbl_status, "アーカイブを展開中...");
         std::thread::spawn(move || {
             let res = zip_support::extract(&archive, &inners, &zip_support::new_temp_dir());
             post_ui_callback(main_hwnd, &tx, move || {
@@ -66,7 +67,7 @@ impl AppWindow {
                 with_app(|a| a.groups[pane_idx].pane.update_status());
                 match res {
                     Ok(paths) => ready(hwnd, paths),
-                    Err(e) => msg_box(hwnd, &format!("{}できませんでした:\n{}", if remote { "コピー" } else { "展開" }, e), "MyFiler", MB_OK | MB_ICONWARNING),
+                    Err(e) => msg_box(hwnd, &format!("展開できませんでした:\n{}", e), "MyFiler", MB_OK | MB_ICONWARNING),
                 }
             });
         });
@@ -74,8 +75,12 @@ impl AppWindow {
 
     pub(super) fn open_external_app(&self, kind: &'static str) {
         let pane = self.active_pane();
+        if pane.in_remote() {
+            self.open_remote_app(kind);
+            return;
+        }
         if pane.in_zip() {
-            self.post_msg_box("ZIP内や SSH 接続先のフォルダーは開けません。通常のフォルダーに移動してください。".into(), kind, MB_OK | MB_ICONWARNING);
+            self.post_msg_box("ZIP内のフォルダーは開けません。通常のフォルダーに移動してください。".into(), kind, MB_OK | MB_ICONWARNING);
             return;
         }
         // フォルダーを1つだけ選んでいれば、そのフォルダーを開く。それ以外は表示中のフォルダーを開く。
@@ -101,7 +106,7 @@ impl AppWindow {
     }
 
     pub(super) fn do_undo(&mut self) {
-        if !undo_history::can_undo() {
+        if !undo_history::can_undo() || self.undo_remote() {
             return;
         }
         let main_hwnd = self.hwnd.0 as isize;
@@ -130,26 +135,40 @@ impl AppWindow {
                 // 表示中も一覧の描画や通知を処理できるよう、APP の借用の外で出す
                 file_ops::show_error(HWND(main_hwnd as *mut _), &out);
                 with_app(|a| {
-                    a.active_file_ops = a.active_file_ops.saturating_sub(1);
                     if !a.close_when_ops_done {
                         after(a, out.ok);
-                    } else if a.active_file_ops == 0 {
-                        // 閉じる予約中なら、最後の操作が終わったところで閉じる
-                        unsafe { let _ = DestroyWindow(a.hwnd); }
                     }
+                    a.end_background_op();
                 });
             });
             unsafe { windows::Win32::System::Ole::OleUninitialize(); }
         });
     }
 
+    /// 裏の処理が 1 つ終わった。閉じる予約中なら、最後の処理が終わったところで閉じる。
+    pub(super) fn end_background_op(&mut self) {
+        self.active_file_ops = self.active_file_ops.saturating_sub(1);
+        if self.close_when_ops_done && self.active_file_ops == 0 {
+            unsafe { let _ = DestroyWindow(self.hwnd); }
+        }
+    }
+
     /// ファイルを dest へコピーまたは移動し、終わったら一覧を更新する。
     pub(super) fn start_transfer(&mut self, files: &[String], dest: &str, is_move: bool) {
+        if crate::remote::is_remote(dest) || files.iter().any(|f| crate::remote::is_remote(f)) {
+            self.start_remote_transfer(files.to_vec(), dest.to_string(), is_move, |_, _| {});
+            return;
+        }
         let op = if is_move { file_ops::plan_move(files, dest) } else { file_ops::plan_copy(files, dest) };
         self.start_file_op(op, |a, ok| if ok { a.reload_visible_panes(); });
     }
 
     pub(super) fn copy_or_cut(&mut self, idx: usize, cut: bool) {
+        if self.groups[idx].pane.in_remote() {
+            self.copy_or_cut_remote(idx, cut);
+            return;
+        }
+        self.stop_clipboard_fetch();
         let pane = &self.groups[idx].pane;
         if pane.in_zip() {
             if cut || pane.selected_entries().is_empty() {
@@ -178,17 +197,30 @@ impl AppWindow {
         if files.is_empty() {
             return;
         }
-        let op = if cut { file_ops::plan_move(&files, &dest) } else { file_ops::plan_copy(&files, &dest) };
-        self.start_file_op(op, move |a, ok| {
+        let done = move |a: &mut AppWindow, ok: bool| {
             if ok && cut {
                 file_ops::clear_clipboard_if_unchanged(a.hwnd, seq);
             }
             a.refresh_cut_paths();
+        };
+        if crate::remote::is_remote(&dest) || files.iter().any(|f| crate::remote::is_remote(f)) {
+            // MyFiler の中へ貼り付けるなら、ほかのアプリ用に取り出すのは無駄になる
+            self.stop_clipboard_fetch();
+            self.start_remote_transfer(files, dest, cut, done);
+            return;
+        }
+        let op = if cut { file_ops::plan_move(&files, &dest) } else { file_ops::plan_copy(&files, &dest) };
+        self.start_file_op(op, move |a, ok| {
+            done(a, ok);
             a.reload_visible_panes();
         });
     }
 
     pub(super) fn delete_selected(&mut self, idx: usize, permanent: bool) {
+        if self.groups[idx].pane.in_remote() {
+            self.delete_remote(idx, permanent);
+            return;
+        }
         if self.groups[idx].pane.in_zip() {
             return;
         }
@@ -202,6 +234,10 @@ impl AppWindow {
 
     pub(super) fn create_new_folder(&mut self, idx: usize) {
         let Some(dir) = self.groups[idx].pane.writable_folder().map(|s| s.to_string()) else { return };
+        if crate::remote::is_remote(&dir) {
+            self.create_remote(idx, true);
+            return;
+        }
         let main_hwnd = self.hwnd.0 as isize;
         let tx = self.tx.clone();
         post_ui_callback(main_hwnd, &tx, move || {

@@ -1,4 +1,4 @@
-//! SSH 接続先のフォルダーの閲覧（読み取り専用）。パスは `ssh://接続先/絶対パス` で表す。
+//! SSH 接続先のフォルダーの閲覧とコピー（書き込みは ops、開いたファイルの送り返しは edit）。パスは `ssh://接続先/絶対パス` で表す。
 //! Windows 標準の ssh.exe の標準入出力で SFTP（バージョン 3）をやり取りするので、
 //! ~/.ssh/config の接続先名と鍵がそのまま使え、MyFiler は認証情報を持たない。
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -7,14 +7,40 @@ use std::io::{self, BufReader, Read, Write};
 use std::os::windows::fs::FileExt;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use crate::entry::{FileEntry, NO_FOLDER_SIZE};
 use crate::winutil::combine_path;
 
+pub mod edit;
+pub mod ops;
+
 pub const SCHEME: &str = "ssh://";
+/// ユーザーが中止したときのエラー文。表示する必要はない。
+pub const CANCELLED: &str = "中止しました";
+
+/// 別スレッドで進む処理の進み具合と、中止の指示。
+#[derive(Default)]
+pub struct Progress {
+    pub cancel: AtomicBool,
+    pub done: AtomicU64,
+    /// 分からなければ 0
+    pub total: AtomicU64,
+    pub item: Mutex<String>,
+    /// 確認画面を出している間は true
+    pub asking: AtomicBool,
+}
+
+impl Progress {
+    fn set_item(&self, name: &str) {
+        if let Ok(mut s) = self.item.lock() {
+            s.clear();
+            s.push_str(name);
+        }
+    }
+}
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 使い終わった接続を再利用のために残す数と時間。
@@ -82,6 +108,8 @@ type Res<T> = Result<T, Error>;
 #[derive(Clone, Copy, Default)]
 struct Attrs {
     size: u64,
+    uid: u32,
+    gid: u32,
     mode: u32,
     mtime: u32,
 }
@@ -134,7 +162,8 @@ impl<'a> Body<'a> {
             a.size = self.u64()?;
         }
         if flags & 2 != 0 {
-            self.take(8)?;
+            a.uid = self.u32()?;
+            a.gid = self.u32()?;
         }
         if flags & 4 != 0 {
             a.mode = self.u32()?;
@@ -158,10 +187,21 @@ const VERSION: u8 = 2;
 const OPEN: u8 = 3;
 const CLOSE: u8 = 4;
 const READ: u8 = 5;
+const WRITE: u8 = 6;
+const LSTAT: u8 = 7;
+const SETSTAT: u8 = 9;
+const FSETSTAT: u8 = 10;
 const OPENDIR: u8 = 11;
 const READDIR: u8 = 12;
+const REMOVE: u8 = 13;
+const MKDIR: u8 = 14;
+const RMDIR: u8 = 15;
 const REALPATH: u8 = 16;
 const STAT: u8 = 17;
+const RENAME: u8 = 18;
+const READLINK: u8 = 19;
+const SYMLINK: u8 = 20;
+const EXTENDED: u8 = 200;
 const STATUS: u8 = 101;
 const HANDLE: u8 = 102;
 const DATA: u8 = 103;
@@ -174,18 +214,25 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
 }
 
 struct Conn {
-    child: Child,
-    tx: Option<ChildStdin>,
-    rx: BufReader<ChildStdout>,
+    /// テスト用のサーバーなら None
+    child: Option<Child>,
+    tx: Option<Box<dyn Write + Send>>,
+    rx: BufReader<Box<dyn Read + Send>>,
     stderr: Arc<Mutex<String>>,
     next_id: u32,
+    /// サーバーが対応している拡張機能
+    posix_rename: bool,
+    copy_data: bool,
+    progress: Option<Arc<Progress>>,
 }
 
 impl Drop for Conn {
     fn drop(&mut self) {
         self.tx = None;
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -212,9 +259,25 @@ fn destination(host: &str) -> Res<(String, Option<String>)> {
     }
 }
 
+/// サーバーで cmd を実行する対話用の ssh の呼び出し方。
+pub fn terminal_command(host: &str, cmd: &str) -> Result<(String, Vec<String>), String> {
+    let (dest, port) = destination(host).map_err(Error::message)?;
+    let mut args = vec!["-t".to_string()];
+    if let Some(p) = port {
+        args.extend(["-p".to_string(), p]);
+    }
+    args.extend(["--".to_string(), dest, cmd.to_string()]);
+    Ok((ssh_exe(), args))
+}
+
 impl Conn {
     fn open(host: &str) -> Res<Self> {
         let (dest, port) = destination(host)?;
+        #[cfg(test)]
+        if dest.starts_with(ops::fake_server::HOST) {
+            let (tx, rx) = ops::fake_server::connect(&dest);
+            return Self::start(None, tx, rx, Default::default(), &dest);
+        }
         let mut cmd = Command::new(ssh_exe());
         // 入力待ちで止まらないよう、パスワードや確認の問い合わせはさせない
         for o in ["BatchMode=yes", "ConnectTimeout=10", "ServerAliveInterval=5", "ServerAliveCountMax=3"] {
@@ -247,19 +310,34 @@ impl Conn {
                 }
             }
         });
-        let mut conn = Conn { child, tx: Some(tx), rx: BufReader::with_capacity(64 * 1024, rx), stderr, next_id: 0 };
+        Self::start(Some(child), Box::new(tx), Box::new(rx), stderr, &dest)
+    }
+
+    /// SFTP のあいさつを交わす。
+    fn start(child: Option<Child>, tx: Box<dyn Write + Send>, rx: Box<dyn Read + Send>, stderr: Arc<Mutex<String>>, dest: &str) -> Res<Self> {
+        let mut conn = Conn { child, tx: Some(tx), rx: BufReader::with_capacity(64 * 1024, rx), stderr, next_id: 0, posix_rename: false, copy_data: false, progress: None };
         let hello = conn.send_raw(&[0, 0, 0, 5, INIT, 0, 0, 0, 3]).and_then(|_| conn.recv_raw());
         match hello {
-            Ok(p) if p.first() == Some(&VERSION) => Ok(conn),
+            Ok(p) if p.first() == Some(&VERSION) => {
+                let mut body = Body(p.get(5..).unwrap_or_default());
+                while let (Ok(name), Ok(_)) = (body.text(), body.text()) {
+                    match name.as_str() {
+                        "posix-rename@openssh.com" => conn.posix_rename = true,
+                        "copy-data" => conn.copy_data = true,
+                        _ => {}
+                    }
+                }
+                Ok(conn)
+            }
             Ok(_) => Err(Error::Lost("サーバーが SFTP に対応していません".into())),
-            Err(_) => Err(Error::Lost(conn.connect_error(&dest))),
+            Err(_) => Err(Error::Lost(conn.connect_error(dest))),
         }
     }
 
     /// つながらなかった理由（ssh.exe が出した文章）。
     fn connect_error(&mut self, dest: &str) -> String {
         for _ in 0..20 {
-            if matches!(self.child.try_wait(), Ok(Some(_))) { break; }
+            if self.child.as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(Some(_)))) { break; }
             std::thread::sleep(Duration::from_millis(25));
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -282,6 +360,25 @@ impl Conn {
         let mut buf = vec![0u8; len];
         self.rx.read_exact(&mut buf).map_err(lost)?;
         Ok(buf)
+    }
+
+    fn check_cancel(&self) -> Res<()> {
+        match &self.progress {
+            Some(p) if p.cancel.load(Ordering::Relaxed) => Err(Error::Local(CANCELLED.into())),
+            _ => Ok(()),
+        }
+    }
+
+    fn advance(&self, bytes: u64) {
+        if let Some(p) = &self.progress {
+            p.done.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn show_item(&self, path: &str) {
+        if let Some(p) = &self.progress {
+            p.set_item(crate::winutil::file_name(path));
+        }
     }
 
     /// 要求を送り、その番号を返す。
@@ -369,6 +466,19 @@ impl Conn {
 
     /// フォルダー直下の項目。リンクはたどった先の情報に直し、第 3 要素を true にする。
     fn list(&mut self, dir: &str, cancel: &AtomicBool) -> Res<Vec<(String, Attrs, bool)>> {
+        let mut out = self.list_raw(dir, cancel)?;
+        let links: Vec<usize> = (0..out.len()).filter(|&i| out[i].2).collect();
+        let paths: Vec<String> = links.iter().map(|&i| join(dir, &out[i].0)).collect();
+        for (i, a) in links.into_iter().zip(self.stat_many(&paths)?) {
+            if let Some(a) = a {
+                out[i].1 = a;
+            }
+        }
+        Ok(out)
+    }
+
+    /// フォルダー直下の項目。リンクはリンク自体の情報のまま返す。
+    fn list_raw(&mut self, dir: &str, cancel: &AtomicBool) -> Res<Vec<(String, Attrs, bool)>> {
         let handle = self.open_handle(OPENDIR, dir)?;
         let mut out: Vec<(String, Attrs, bool)> = Vec::new();
         let read = loop {
@@ -394,13 +504,6 @@ impl Conn {
             self.close_handle(&handle)?;
         }
         read?;
-        let links: Vec<usize> = (0..out.len()).filter(|&i| out[i].2).collect();
-        let paths: Vec<String> = links.iter().map(|&i| join(dir, &out[i].0)).collect();
-        for (i, a) in links.into_iter().zip(self.stat_many(&paths)?) {
-            if let Some(a) = a {
-                out[i].1 = a;
-            }
-        }
         Ok(out)
     }
 
@@ -447,6 +550,12 @@ impl Conn {
             }
             let data = Body(&p[5..]).bytes()?;
             *total += data.len() as u64;
+            self.advance(data.len() as u64);
+            if failed.is_none()
+                && let Err(e) = self.check_cancel()
+            {
+                failed = Some(e);
+            }
             if *total > DOWNLOAD_MAX_BYTES {
                 failed.get_or_insert(Error::Local("コピーする合計サイズが上限（4 GiB）を超えています".into()));
             } else if failed.is_none()
@@ -555,7 +664,26 @@ fn with_conn<T>(host: &str, mut f: impl FnMut(&mut Conn) -> Res<T>) -> Res<T> {
     res
 }
 
-fn keep(host: &str, conn: Conn) {
+/// 書き込み用。途中で切れても二重に実行しないよう、f は 1 度だけ実行する。
+/// 残しておいた接続は、使う前に生きているか確かめる。
+fn with_conn_once<T>(host: &str, progress: &Arc<Progress>, f: impl FnOnce(&mut Conn) -> Res<T>) -> Res<T> {
+    // 確認は何度実行しても害がないので、つなぎ直しは with_conn に任せる
+    with_conn(host, |c| c.realpath(".").map(|_| ()))?;
+    let reused = idle().lock().unwrap_or_else(|e| e.into_inner()).get_mut(host).and_then(Vec::pop);
+    let mut conn = match reused {
+        Some((c, _)) => c,
+        None => Conn::open(host)?,
+    };
+    conn.progress = Some(Arc::clone(progress));
+    let res = f(&mut conn);
+    if !matches!(res, Err(Error::Lost(_))) {
+        keep(host, conn);
+    }
+    res
+}
+
+fn keep(host: &str, mut conn: Conn) {
+    conn.progress = None;
     let mut map = idle().lock().unwrap_or_else(|e| e.into_inner());
     let list = map.entry(host.to_string()).or_default();
     if list.len() < MAX_IDLE {
@@ -666,7 +794,12 @@ fn unique_name(name: &str, used: &mut HashSet<String>) -> String {
 /// サーバー上の項目を dest_dir へコピーし、作ったファイル・フォルダーのパスを返す。
 /// フォルダーの中のリンクは、ファイルを指すものだけコピーする（循環を避けるため）。
 pub fn download(host: &str, inners: &[String], dest_dir: &str) -> Result<Vec<String>, String> {
-    let res = with_conn(host, |c| {
+    download_with(host, inners, dest_dir, &Arc::new(Progress::default()))
+}
+
+/// 進み具合を伝えながら download を行う。
+pub fn download_with(host: &str, inners: &[String], dest_dir: &str, progress: &Arc<Progress>) -> Result<Vec<String>, String> {
+    let res = with_conn_once(host, progress, |c| {
         let mut total = 0u64;
         let mut used = HashSet::new();
         let mut tops = Vec::new();
@@ -700,11 +833,14 @@ fn local(e: io::Error) -> Error {
 fn at(inner: &str, e: Error) -> Error {
     match e {
         Error::Lost(m) => Error::Lost(m),
+        Error::Local(m) if m == CANCELLED => Error::Local(m),
         e => Error::Local(format!("{}\n{}", inner, e.message())),
     }
 }
 
 fn copy_file(c: &mut Conn, inner: &str, attrs: &Attrs, to: &str, total: &mut u64) -> Res<()> {
+    c.check_cancel()?;
+    c.show_item(inner);
     let f = File::create(to).map_err(local)?;
     c.read_file(inner, &f, total).map_err(|e| at(inner, e))?;
     let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(attrs.mtime as u64));

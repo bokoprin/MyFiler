@@ -1,3 +1,4 @@
+use crate::remote::is_remote;
 use crate::winutil::{parent_dir, path_equals, path_root};
 
 pub const DROPEFFECT_NONE: u32 = 0;
@@ -13,9 +14,20 @@ pub fn decide(key_state: u32, allowed: u32, sources: &[String], target: &str) ->
         return DROPEFFECT_NONE;
     }
     let target_lower = target.to_lowercase();
+    // SSH 接続先は接続先ごとに 1 つのドライブのように扱う
+    let root_of = |p: &str| match crate::remote::split(p) {
+        Some((host, _)) => Some(host.to_string()),
+        None => path_root(p),
+    };
     for s in sources {
         if path_equals(s, target) {
             return DROPEFFECT_NONE;
+        }
+        if is_remote(s) {
+            if target.starts_with(&format!("{}/", s.trim_end_matches('/'))) {
+                return DROPEFFECT_NONE;
+            }
+            continue;
         }
         let prefix = format!("{}\\", s.trim_end_matches('\\').to_lowercase());
         if target_lower.starts_with(&prefix) {
@@ -28,10 +40,10 @@ pub fn decide(key_state: u32, allowed: u32, sources: &[String], target: &str) ->
     } else if (key_state & MK_SHIFT_KEY) != 0 {
         DROPEFFECT_MOVE
     } else {
-        let target_root = path_root(target);
+        let target_root = root_of(target);
         let same_root = target_root.is_some()
             && sources.iter().all(|s| {
-                match (path_root(s), &target_root) {
+                match (root_of(s), &target_root) {
                     (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
                     _ => false,
                 }
@@ -64,5 +76,15 @@ mod tests {
         assert_eq!(decide(0, DROPEFFECT_COPY | DROPEFFECT_MOVE, &srcs, r"C:\work"), DROPEFFECT_NONE);
         let dir_srcs = vec![r"C:\work\sub".to_string()];
         assert_eq!(decide(0, DROPEFFECT_COPY | DROPEFFECT_MOVE, &dir_srcs, r"C:\work\sub\inner"), DROPEFFECT_NONE);
+        let both = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+        let remote = vec!["ssh://dev/home/a".to_string()];
+        assert_eq!(decide(0, both, &remote, "ssh://dev/srv"), DROPEFFECT_MOVE);
+        assert_eq!(decide(MK_CONTROL_KEY, both, &remote, "ssh://dev/home"), DROPEFFECT_COPY);
+        assert_eq!(decide(0, both, &remote, "ssh://dev/home"), DROPEFFECT_NONE);
+        assert_eq!(decide(0, both, &remote, "ssh://dev/home/a/b"), DROPEFFECT_NONE);
+        assert_eq!(decide(0, both, &remote, "ssh://dev/home/A"), DROPEFFECT_MOVE);
+        assert_eq!(decide(0, both, &remote, "ssh://other/home"), DROPEFFECT_COPY);
+        assert_eq!(decide(0, both, &remote, r"C:\dest"), DROPEFFECT_COPY);
+        assert_eq!(decide(0, both, &srcs, "ssh://dev/home"), DROPEFFECT_COPY);
     }
 }

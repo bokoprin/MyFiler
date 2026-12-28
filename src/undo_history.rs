@@ -9,6 +9,7 @@ use windows::Win32::UI::Shell::{FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOFX_RECYCLEO
 use windows::core::PCWSTR;
 use crate::entry::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
 use crate::file_ops::{self, OpResult, FO_COPY, FO_DELETE, FO_MOVE, FO_RENAME};
+use crate::remote::ops;
 use crate::winutil::{combine_path, file_name, filetime_to_u64, log_error, parent_dir, path_equals, to_wide};
 
 #[derive(Clone)]
@@ -24,7 +25,16 @@ struct Step {
 struct Entry {
     label: String,
     steps: Vec<Step>,
+    /// SSH 接続先での操作なら、接続先と行ったこと
+    remote: Option<RemoteSteps>,
     reason: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct RemoteSteps {
+    pub label: String,
+    pub host: String,
+    pub steps: Vec<ops::Step>,
 }
 
 static HISTORY: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
@@ -59,6 +69,29 @@ fn estimate(entry: &Entry) -> usize {
                 + s.shell_path.as_ref().map(|x| x.len()).unwrap_or(0))
         })
         .sum::<usize>()
+        + entry.remote.as_ref().map_or(0, |r| {
+            r.steps
+                .iter()
+                .map(|s| match s {
+                    ops::Step::Created(p) | ops::Step::Trashed(p) => 80 + p.len(),
+                    ops::Step::Moved { from, to } => 80 + from.len() + to.len(),
+                })
+                .sum()
+        })
+}
+
+/// SSH 接続先での操作を記録する。
+pub fn record_remote(r: RemoteSteps) {
+    if !r.steps.is_empty() {
+        push_entry(Entry { label: r.label.clone(), steps: Vec::new(), remote: Some(r), reason: None });
+    }
+}
+
+/// 次に元に戻す操作が SSH 接続先のものなら、履歴から取り出す。
+pub fn take_remote() -> Option<RemoteSteps> {
+    let mut g = history().lock().unwrap();
+    g.last()?.remote.as_ref()?;
+    g.pop()?.remote
 }
 
 fn push_entry(entry: Entry) {
@@ -66,7 +99,7 @@ fn push_entry(entry: Entry) {
     let mut g = history().lock().unwrap();
     if estimate(&entry) > BUDGET {
         g.clear();
-        g.push(Entry { label: String::new(), steps: Vec::new(), reason: Some("履歴サイズの上限".into()) });
+        g.push(Entry { label: String::new(), steps: Vec::new(), remote: None, reason: Some("履歴サイズの上限".into()) });
         return;
     }
     g.push(entry);
@@ -78,7 +111,7 @@ fn push_entry(entry: Entry) {
 pub fn barrier(reason: &str) {
     let mut g = history().lock().unwrap();
     g.clear();
-    g.push(Entry { label: String::new(), steps: Vec::new(), reason: Some(reason.to_string()) });
+    g.push(Entry { label: String::new(), steps: Vec::new(), remote: None, reason: Some(reason.to_string()) });
 }
 
 pub fn record(kind: u32, results: &[OpResult], collision: bool) {
@@ -123,7 +156,7 @@ pub fn record(kind: u32, results: &[OpResult], collision: bool) {
         FO_DELETE => "削除",
         _ => "名前の変更",
     };
-    push_entry(Entry { label: label.into(), steps, reason: None });
+    push_entry(Entry { label: label.into(), steps, remote: None, reason: None });
 }
 
 pub fn record_created_folder(path: &str) {
@@ -131,6 +164,7 @@ pub fn record_created_folder(path: &str) {
         Ok((fp, _)) => push_entry(Entry {
             label: "フォルダーの作成".into(),
             steps: vec![Step { path: path.to_string(), restore_to: None, fingerprint: fp, shell_path: None }],
+            remote: None,
             reason: None,
         }),
         Err(e) => {

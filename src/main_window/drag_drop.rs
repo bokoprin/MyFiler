@@ -8,7 +8,7 @@ impl AppWindow {
         let pane = &self.groups[pane_idx].pane;
         if let Some(vi) = pane.hit_test_screen(pt) {
             let e = &pane.all_entries[pane.view[vi]];
-            if e.is_dir && e.location_path.is_none() && !pane.in_zip() {
+            if e.is_dir && e.location_path.is_none() && (!pane.in_zip() || pane.in_remote()) && !crate::remote::ops::in_trash(&pane.current_path) {
                 return Some(e.full_path());
             }
         }
@@ -16,13 +16,13 @@ impl AppWindow {
     }
 
     fn tree_drop_target(&self, item: isize) -> Option<String> {
-        self.tree.node_path(item).filter(|p| !computer::is_computer_path(Some(p)) && !crate::remote::is_remote(p))
+        self.tree.node_path(item).filter(|p| !computer::is_computer_path(Some(p)) && !crate::remote::ops::in_trash(p))
     }
 
     fn tab_drop_target(&self, group_idx: usize, pt: POINT) -> Option<String> {
         let group = &self.groups[group_idx];
         let path = &group.tabs[group.hit_test_screen(pt)?].path;
-        let unusable = path.is_empty() || computer::is_computer_path(Some(path)) || crate::remote::is_remote(path) || zip_support::try_split(path).is_some();
+        let unusable = path.is_empty() || computer::is_computer_path(Some(path)) || crate::remote::ops::in_trash(path) || zip_support::try_split(path).is_some();
         (!unusable).then(|| path.clone())
     }
 
@@ -119,11 +119,7 @@ struct DragCache {
     inners: Vec<String>,
     /// 展開中・失敗なら None
     paths: Option<Vec<String>>,
-    started: std::time::Instant,
 }
-
-/// サーバー上の変更には気付けないので、ドラッグし直すための短い間だけ前の結果を使う。
-const REMOTE_REUSE: std::time::Duration = std::time::Duration::from_secs(120);
 
 thread_local! {
     static DRAG_CACHE: RefCell<Option<DragCache>> = const { RefCell::new(None) };
@@ -133,30 +129,25 @@ thread_local! {
 /// 待つ間もメッセージを処理するので画面は固まらない（APP を借用していない状態で呼ぶ）。
 pub(super) fn drag_from_archive(drag: ArchiveDrag) {
     let ArchiveDrag { pane_idx, archive, inners } = drag;
-    let remote = crate::remote::is_remote(&archive);
     let stamp = std::fs::metadata(&archive).and_then(|m| m.modified()).ok();
     let cached = DRAG_CACHE.with_borrow(|c| {
         c.as_ref()
             .filter(|c| c.archive == archive && c.stamp == stamp && c.inners == inners)
-            .filter(|c| !remote || c.started.elapsed() < REMOTE_REUSE)
             .and_then(|c| c.paths.clone())
             .filter(|paths| paths.iter().all(|p| Path::new(p).exists()))
     });
     if let Some(paths) = cached {
-        if remote {
-            DRAG_CACHE.set(None);
-        }
         start_file_drag(&paths);
         return;
     }
 
     let Some((main_hwnd, tx)) = with_app(|a| {
-        set_window_text(a.groups[pane_idx].pane.lbl_status, if remote { "サーバーからコピー中..." } else { "アーカイブを展開中..." });
+        set_window_text(a.groups[pane_idx].pane.lbl_status, "アーカイブを展開中...");
         (a.hwnd.0 as isize, a.tx.clone())
     }) else {
         return;
     };
-    DRAG_CACHE.set(Some(DragCache { archive: archive.clone(), stamp, inners: inners.clone(), paths: None, started: std::time::Instant::now() }));
+    DRAG_CACHE.set(Some(DragCache { archive: archive.clone(), stamp, inners: inners.clone(), paths: None }));
     let finished = Arc::new(AtomicBool::new(false));
     let released = Arc::new(AtomicBool::new(false));
     let (finished2, released2) = (Arc::clone(&finished), Arc::clone(&released));
@@ -175,13 +166,13 @@ pub(super) fn drag_from_archive(drag: ArchiveDrag) {
                     if released2.load(Ordering::Relaxed) {
                         with_app(|a| {
                             let list = a.groups[pane_idx].pane.list;
-                            toast::show(a.hwnd, list, a.content_font, ToastKind::Info, if remote { "コピーの準備ができました" } else { "展開が終わりました" }, "もう一度ドラッグしてください");
+                            toast::show(a.hwnd, list, a.content_font, ToastKind::Info, "展開が終わりました", "もう一度ドラッグしてください");
                         });
                     }
                 }
                 Err(e) => {
                     let hwnd = HWND(main_hwnd as *mut _);
-                    msg_box(hwnd, &format!("{}できませんでした:\n{}", if remote { "コピー" } else { "展開" }, e), "MyFiler", MB_OK | MB_ICONWARNING);
+                    msg_box(hwnd, &format!("展開できませんでした:\n{}", e), "MyFiler", MB_OK | MB_ICONWARNING);
                 }
             }
         });
@@ -207,9 +198,6 @@ pub(super) fn drag_from_archive(drag: ArchiveDrag) {
     }
     let paths = DRAG_CACHE.with_borrow(|c| c.as_ref().and_then(|c| c.paths.clone()));
     if let Some(paths) = paths.filter(|_| drag_button_down()) {
-        if remote {
-            DRAG_CACHE.set(None);
-        }
         start_file_drag(&paths);
     }
 }

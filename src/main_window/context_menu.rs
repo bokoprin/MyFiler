@@ -85,7 +85,7 @@ pub(super) fn begin_rename_detached(pane_idx: usize) {
 }
 
 pub(super) fn show_custom_pane_menu_detached(owner: HWND, idx: usize, screen_pt: POINT) {
-    let Some((has_sel, sel_len, first_can_nav, in_zip, in_search, writable)) = with_app(|a| {
+    let Some((has_sel, sel_len, first_can_nav, in_zip, in_search, writable, remote, in_trash, trash_view, other_dir)) = with_app(|a| {
         let pane = &a.groups[idx].pane;
         let sel = pane.selected_entries();
         (
@@ -95,10 +95,16 @@ pub(super) fn show_custom_pane_menu_detached(owner: HWND, idx: usize, screen_pt:
             pane.in_zip(),
             pane.search.is_some(),
             pane.writable_folder().is_some(),
+            pane.in_remote(),
+            crate::remote::ops::in_trash(&pane.current_path),
+            crate::remote::ops::is_trash_view(&pane.current_path),
+            a.other_pane_idx(idx).and_then(|o| a.groups[o].pane.writable_folder().map(str::to_string)),
         )
     }) else {
         return;
     };
+    // SSH 接続先では、ごみ箱の中を除いて通常のフォルダーと同じ操作ができる
+    let in_zip = in_zip && !remote;
     let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else { return };
     let add = |id: usize, text: &str, enabled: bool| unsafe {
         if text == "-" {
@@ -119,23 +125,57 @@ pub(super) fn show_custom_pane_menu_detached(owner: HWND, idx: usize, screen_pt:
             add(3, "新しいウィンドウで開く", true);
         }
         add(0, "-", true);
+        if trash_view {
+            add(16, "元の場所に戻す", true);
+        }
         add(4, "コピー", true);
         if !in_zip {
             add(5, "切り取り", true);
-            add(6, "削除", true);
-            add(7, "名前の変更", sel_len == 1);
+            if !in_trash {
+                add(6, "削除", true);
+            }
+            if remote {
+                add(17, "完全に削除", true);
+            }
+            add(7, "名前の変更", sel_len == 1 && !in_trash);
+        }
+        if remote && other_dir.is_some() {
+            add(18, "もう一方のペインへコピー", true);
+            add(19, "もう一方のペインへ移動", true);
+        }
+        if remote {
+            add(0, "-", true);
         }
     }
     if !in_zip && !in_search {
         add(8, "貼り付け", writable);
         add(9, "新しいフォルダー", writable);
+        if remote {
+            add(20, "新しいファイル", writable);
+        }
         add(0, "-", true);
-        add(10, "フォルダーのサイズを計算", true);
+        if !remote {
+            add(10, "フォルダーのサイズを計算", true);
+        }
+    }
+    if remote {
+        add(21, "VS Code で開く", !in_trash);
+        add(22, "Neovim で開く", !in_trash);
+        add(23, "ターミナルで開く", !in_trash);
+        add(0, "-", true);
+        if !in_trash {
+            add(24, "サーバーのごみ箱を開く", true);
+        }
+        if trash_view {
+            add(25, "ごみ箱を空にする", true);
+        }
     }
     add(11, "パスをコピー", true);
-    add(15, "WSL形式のパスをコピー", true);
+    if !remote {
+        add(15, "WSL形式のパスをコピー", true);
+    }
     add(12, "最新の情報に更新", true);
-    if !in_zip {
+    if !in_zip && !remote {
         add(13, "プロパティ", true);
     }
 
@@ -173,6 +213,20 @@ pub(super) fn show_custom_pane_menu_detached(owner: HWND, idx: usize, screen_pt:
         12 => a.reload_pane(idx),
         13 => a.show_selected_properties(idx),
         14 => a.open_result_location(idx),
+        16 => a.restore_from_trash(idx),
+        17 => a.delete_selected(idx, true),
+        18 | 19 => {
+            if let Some(dir) = &other_dir {
+                let files = a.groups[idx].pane.selected_file_paths();
+                a.start_transfer(&files, dir, cmd == 19);
+            }
+        }
+        20 => a.create_remote(idx, false),
+        21 => a.open_external_app("VS Code"),
+        22 => a.open_external_app("Neovim"),
+        23 => a.open_external_app("Terminal"),
+        24 => a.open_remote_trash(idx),
+        25 => a.empty_remote_trash(idx),
         _ => {}
     });
 }
@@ -251,6 +305,11 @@ pub(super) fn show_pane_context_menu_detached(owner: HWND, idx: usize, screen_pt
         extras.push(MenuExtra::item("フォルダーのサイズを計算", true, move || {
             with_app(|a| a.start_folder_size_calc(idx));
         }));
+        if writable && file_ops::clipboard_has_remote() {
+            extras.push(MenuExtra::item("サーバーからコピーした項目を貼り付け", true, move || {
+                with_app(|a| a.paste_into(idx));
+            }));
+        }
         extras.push(MenuExtra::item("新しいフォルダー", writable, move || {
             with_app(|a| a.create_new_folder(idx));
         }));

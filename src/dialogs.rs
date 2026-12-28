@@ -46,6 +46,65 @@ const ID_CANCEL: i32 = 2;
 
 static INPUT_CLASS_REG: OnceLock<()> = OnceLock::new();
 
+/// 同名のファイルがあるときに、上書き・スキップ・中止を尋ねる。2 つ目は「以降もすべて同じ」。
+pub fn ask_overwrite(owner: HWND, c: &crate::remote::ops::Conflict) -> (crate::remote::ops::Choice, bool) {
+    use crate::remote::ops::Choice;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::UI::Controls::{
+        TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW, TDF_SIZE_TO_CONTENT,
+    };
+    type TaskDialogIndirect = unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut i32) -> i32;
+    const OVERWRITE: i32 = 101;
+    const SKIP: i32 = 102;
+
+    let describe = |(size, time): (u64, u64)| {
+        let mut s = String::new();
+        crate::winutil::write_filetime_local(&mut s, time);
+        format!("{}　{}", s, crate::format::format_size(size))
+    };
+    let head = format!("「{}」は既にあります", c.name);
+    let body = format!("場所: {}\n\n新しいファイル: {}\n既にあるファイル: {}\n\n上書きすると、元に戻せません。", c.folder, describe(c.new), describe(c.old));
+    // 新しい comctl32 はマニフェストのある exe でしか使えないので、実行時に探す
+    let proc = unsafe {
+        LoadLibraryW(windows::core::w!("comctl32.dll")).ok().and_then(|m| GetProcAddress(m, windows::core::s!("TaskDialogIndirect")))
+    };
+    let Some(proc) = proc else {
+        let text = format!("{}\n\n{}\n\nはい: 上書き　いいえ: スキップ　キャンセル: 中止", head, body);
+        let (w, t) = (to_wide(&text), to_wide("MyFiler"));
+        let r = unsafe { MessageBoxW(owner, PCWSTR(w.as_ptr()), PCWSTR(t.as_ptr()), MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) };
+        return (match r { IDYES => Choice::Overwrite, IDNO => Choice::Skip, _ => Choice::Cancel }, false);
+    };
+    let proc: TaskDialogIndirect = unsafe { std::mem::transmute(proc) };
+    let texts = ["MyFiler", &head, &body, "以降の同名ファイルも、すべて同じようにする", "上書き", "スキップ", "中止"].map(to_wide);
+    let p = |i: usize| PCWSTR(texts[i].as_ptr());
+    let buttons = [
+        TASKDIALOG_BUTTON { nButtonID: OVERWRITE, pszButtonText: p(4) },
+        TASKDIALOG_BUTTON { nButtonID: SKIP, pszButtonText: p(5) },
+        TASKDIALOG_BUTTON { nButtonID: IDCANCEL.0, pszButtonText: p(6) },
+    ];
+    let cfg = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW | TDF_SIZE_TO_CONTENT,
+        pszWindowTitle: p(0),
+        pszMainInstruction: p(1),
+        pszContent: p(2),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: SKIP,
+        pszVerificationText: p(3),
+        ..Default::default()
+    };
+    let (mut button, mut all) = (0, 0);
+    unsafe { proc(&cfg, &mut button, std::ptr::null_mut(), &mut all) };
+    let choice = match button {
+        OVERWRITE => Choice::Overwrite,
+        SKIP => Choice::Skip,
+        _ => Choice::Cancel,
+    };
+    (choice, all != 0)
+}
+
 pub fn show_input_dialog(owner: HWND, title: &str, prompt: &str, initial: &str) -> Option<String> {
     let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let cls = to_wide("MyFilerInputDlg");

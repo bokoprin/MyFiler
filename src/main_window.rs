@@ -3,12 +3,14 @@ mod drag_drop;
 mod file_commands;
 mod input_handler;
 mod navigation;
+mod remote_commands;
 mod search_commands;
 mod tab_manager;
 
 use context_menu::*;
 use drag_drop::*;
 use input_handler::*;
+use remote_commands::*;
 use std::cell::RefCell;
 use std::path::Path;
 use std::process::Command;
@@ -109,6 +111,8 @@ pub struct AppWindow {
     // 切り取り表示用のクリップボード読み取り（別スレッド）。実行中に再要求が来たら終わってから読み直す。
     cut_read_running: bool,
     cut_read_again: bool,
+    // コピーした SSH 接続先の項目を、ほかのアプリ用に取り出している処理
+    clipboard_fetch: Option<Arc<crate::remote::Progress>>,
 }
 
 thread_local! {
@@ -250,6 +254,7 @@ pub fn run(startup_path: Option<String>, settings: Settings, startup_bounds: Opt
         close_when_ops_done: false,
         cut_read_running: false,
         cut_read_again: false,
+        clipboard_fetch: None,
     });
 
     // 第1ペインのタブ復元＋先読み反映（最初の描画に間に合わせる）
@@ -1261,6 +1266,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let mut result_override: Option<LRESULT> = None;
             let mut pending_drag: Option<Vec<String>> = None;
             let mut pending_archive_drag: Option<ArchiveDrag> = None;
+            let mut pending_remote_drag: Option<RemoteDrag> = None;
             let mut pending_rename: Option<(usize, String, String)> = None;
             with_app(|a| {
                 // タブ切り替え
@@ -1370,7 +1376,9 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                             }
                             LVN_BEGINDRAG => {
                                 let pane = &a.groups[g].pane;
-                                if let Some(archive) = pane.zip_file.clone() {
+                                if pane.in_remote() {
+                                    pending_remote_drag = Some(RemoteDrag { pane_idx: g, paths: pane.selected_file_paths() }).filter(|d| !d.paths.is_empty());
+                                } else if let Some(archive) = pane.zip_file.clone() {
                                     let inners = pane.selected_inner_paths();
                                     if !inners.is_empty() {
                                         pending_archive_drag = Some(ArchiveDrag { pane_idx: g, archive, inners });
@@ -1398,7 +1406,13 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             });
             if let Some((g, old_path, new_name)) = pending_rename {
                 let invalid = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
-                if new_name.chars().any(|c| invalid.contains(&c)) {
+                if crate::remote::is_remote(&old_path) {
+                    if crate::remote::ops::valid_name(&new_name) {
+                        with_app(|a| a.rename_remote(g, old_path, new_name));
+                    } else {
+                        msg_box(hwnd, "この名前は使えません。", "名前の変更", MB_OK | MB_ICONWARNING);
+                    }
+                } else if new_name.chars().any(|c| invalid.contains(&c)) {
                     msg_box(hwnd, "ファイル名に使えない文字が含まれています。", "名前の変更", MB_OK | MB_ICONWARNING);
                 } else if file_ops::rename_item(hwnd, &old_path, &new_name) {
                     with_app(|a| {
@@ -1427,14 +1441,28 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             if let Some(drag) = pending_archive_drag {
                 drag_from_archive(drag);
             }
+            if let Some(drag) = pending_remote_drag {
+                drag_from_remote(drag);
+            }
             if let Some(r) = result_override {
                 return r;
             }
             return LRESULT(0);
         }
         WM_CLOSE => {
+            // 確認画面を出している間にもう一度閉じようとしたときは、何もしない
+            thread_local!(static CONFIRMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+            if CONFIRMING.replace(true) {
+                return LRESULT(0);
+            }
+            let close = confirm_close_edits(hwnd);
+            CONFIRMING.set(false);
+            if !close {
+                return LRESULT(0);
+            }
             let wait = with_app(|a| {
                 a.save_all_on_close();
+                a.wait_for_unsent_edits();
                 if a.active_file_ops > 0 {
                     // コピー中なら終わるまで見えない状態で待ってから閉じる
                     a.close_when_ops_done = true;

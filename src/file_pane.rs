@@ -554,7 +554,8 @@ impl FilePane {
 
     pub fn writable_folder(&self) -> Option<&str> {
         if self.current_path.is_empty()
-            || self.zip_file.is_some()
+            || (self.zip_file.is_some() && !self.in_remote())
+            || crate::remote::ops::in_trash(&self.current_path)
             || self.search.is_some()
             || computer::is_computer_path(Some(&self.current_path))
         {
@@ -564,7 +565,7 @@ impl FilePane {
         }
     }
 
-    /// アーカイブの中か、SSH 接続先のフォルダーを表示している（どちらも読み取り専用で、
+    /// アーカイブの中か、SSH 接続先のフォルダーを表示している（どちらも Windows のパスでは指せないので、
     /// 項目は一時フォルダーへ取り出してから使う）。
     pub fn in_zip(&self) -> bool {
         self.zip_file.is_some()
@@ -1030,9 +1031,9 @@ impl FilePane {
         }
         if (disp.item.mask.0 & LVIF_STATE.0) != 0 && disp.item.iSubItem == 0 {
             let is_cut = !self.cut_paths.is_empty()
-                && !self.in_zip()
+                && (!self.in_zip() || self.in_remote())
                 && entry.location_path.is_none()
-                && self.cut_paths.contains(&trim_end_sep(&entry.full_path()).to_lowercase());
+                && self.cut_paths.contains(&crate::file_ops::cut_key(&entry.full_path()));
             disp.item.state = if is_cut { LVIS_CUT } else { LIST_VIEW_ITEM_STATE_FLAGS(0) };
             disp.item.stateMask = LVIS_CUT;
         }
@@ -1164,7 +1165,8 @@ impl FilePane {
     /// インライン名前変更（F2）の準備を行い、(ListView HWND, 表示行番号, 拡張子手前のUTF-16文字数) を返す。
     /// 実際の LVM_EDITLABELW 送信は呼び出し側で APP 借用を解放した後に行う（LVN_GETDISPINFOW の同期再入を通すため）。
     pub fn prepare_rename(&mut self) -> Option<(HWND, usize, Option<usize>)> {
-        if self.in_zip() || computer::is_computer_path(Some(&self.current_path)) {
+        let fixed = if self.in_remote() { crate::remote::ops::in_trash(&self.current_path) } else { self.in_zip() };
+        if fixed || computer::is_computer_path(Some(&self.current_path)) {
             return None;
         }
         let sel = self.selected_indices();

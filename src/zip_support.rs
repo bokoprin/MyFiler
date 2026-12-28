@@ -543,11 +543,8 @@ fn extract_picked(archive_file: &str, picks: &Picks, dest_dir: &str) -> Result<(
     }
 }
 
-/// アーカイブ内（SSH ならサーバー上）の選択項目を dest_dir へ展開し、展開したトップレベルパスのリストを返す。
+/// アーカイブ内の選択項目を dest_dir へ展開し、展開したトップレベルパスのリストを返す。
 pub fn extract(archive_file: &str, inner_paths: &[String], dest_dir: &str) -> Result<Vec<String>, String> {
-    if crate::remote::is_remote(archive_file) {
-        return crate::remote::download(archive_file, inner_paths, dest_dir);
-    }
     extract_picked(archive_file, &Picks::new(inner_paths), dest_dir)?;
     let mut tops: Vec<String> = inner_paths
         .iter()
@@ -628,8 +625,17 @@ fn extract_libarchive(file: &str, picks: &Picks, dest: &mut Dest) -> Result<(), 
     first_err.map_or(Ok(()), Err)
 }
 
+const EDIT_PREFIX: &str = "edit-";
+
 fn temp_root() -> String {
     combine_path(&std::env::temp_dir().to_string_lossy(), "MyFiler")
+}
+
+/// SSH 接続先から開いて編集するファイルの置き場所。
+pub fn new_edit_dir() -> String {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    combine_path(&temp_root(), &format!("{}{}-{}-{}", EDIT_PREFIX, std::process::id(), tick_ms(), n))
 }
 
 pub fn new_temp_dir() -> String {
@@ -637,12 +643,14 @@ pub fn new_temp_dir() -> String {
 }
 
 /// 1日以上前の一時展開フォルダーを削除する（起動後にバックグラウンド実行）。
+/// 編集用のファイルは開いたままのことがあるので、30 日残す。
 pub fn cleanup_temp() {
     let root = temp_root();
     let Ok(entries) = fs::read_dir(&root) else { return };
-    let cutoff = SystemTime::now().checked_sub(Duration::from_secs(86_400));
+    let days_ago = |n: u64| SystemTime::now().checked_sub(Duration::from_secs(86_400 * n));
     for entry in entries.flatten() {
         let path = entry.path();
+        let cutoff = days_ago(if entry.file_name().to_string_lossy().starts_with(EDIT_PREFIX) { 30 } else { 1 });
         if path.is_dir()
             && let (Some(cutoff), Ok(mtime)) = (cutoff, entry.metadata().and_then(|m| m.modified()))
             && mtime < cutoff

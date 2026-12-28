@@ -1,25 +1,25 @@
 use std::sync::mpsc;
 use windows::core::{implement, HRESULT, PCWSTR};
-use windows::Win32::Foundation::{BOOL, DV_E_FORMATETC, E_NOTIMPL, GlobalFree, HGLOBAL, HWND, LPARAM, POINT, POINTL, RECT, S_FALSE, S_OK, WPARAM};
+use windows::Win32::Foundation::{BOOL, DV_E_FORMATETC, E_NOTIMPL, HWND, LPARAM, POINT, POINTL, RECT, S_FALSE, S_OK, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateFontIndirectW, DeleteObject, HFONT, LOGFONTW,
 };
 use windows::Win32::System::Com::{
     IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA,
-    DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+    DATADIR_GET, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
 use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl, RegisterDragDrop,
     RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
-use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, ILFindLastID, SHCreateDataObject, SHParseDisplayName};
+use windows::Win32::UI::Shell::{DragQueryFileW, ILFindLastID, SHCreateDataObject, SHCreateStdEnumFmtEtc, SHParseDisplayName};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetWindowTextLengthW, GetWindowTextW, PostMessageW, SendMessageW,
     SetWindowTextW, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, WM_APP, WM_SETFONT,
 };
+use crate::file_ops;
 use crate::winutil::{from_wide_slice, parent_dir, path_equals, to_wide};
 
 // ---------- アプリ内カスタムメッセージ ----------
@@ -155,14 +155,20 @@ pub fn post_ui_callback(hwnd_raw: isize, tx: &mpsc::Sender<Box<dyn FnOnce() + Se
 
 // ---------- OLE ドラッグ＆ドロップ（共通 IDropTarget / DoDragDrop） ----------
 
+fn hglobal_format(fmt: u16) -> FORMATETC {
+    FORMATETC { cfFormat: fmt, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 }
+}
+
+/// ドラッグされている項目。SSH 接続先のものなら `ssh://…` のパスを返す。
 pub fn extract_hdrop_files(data: &IDataObject) -> Option<Vec<String>> {
-    let fmt = FORMATETC {
-        cfFormat: CF_HDROP.0,
-        ptd: std::ptr::null_mut(),
-        dwAspect: DVASPECT_CONTENT.0,
-        lindex: -1,
-        tymed: TYMED_HGLOBAL.0 as u32,
-    };
+    if let Ok(medium) = unsafe { data.GetData(&hglobal_format(file_ops::remote_files_fmt() as u16)) } {
+        let files = file_ops::parse_remote_files(&file_ops::global_bytes(unsafe { medium.u.hGlobal }));
+        unsafe { windows::Win32::System::Ole::ReleaseStgMedium(&medium as *const _ as *mut _); }
+        if !files.is_empty() {
+            return Some(files);
+        }
+    }
+    let fmt = hglobal_format(CF_HDROP.0);
     let medium: STGMEDIUM = unsafe { data.GetData(&fmt).ok()? };
     let mut files = Vec::new();
     unsafe {
@@ -292,55 +298,43 @@ impl IDropSource_Impl for SimpleDropSource_Impl {
     }
 }
 
-/// 親フォルダーが異なる複数ファイル（検索結果など）用の CF_HDROP IDataObject。
+/// 親フォルダーが異なる複数ファイル（検索結果など）と、SSH 接続先の項目用の IDataObject。
 #[implement(IDataObject)]
 struct HdropDataObject {
     paths: Vec<String>,
+    /// SSH 接続先の項目なら、そのパス。paths は取り出し済みのときだけ入る。
+    remote: Vec<String>,
 }
 
 impl HdropDataObject {
-    fn is_hdrop(fmt: *const FORMATETC) -> bool {
-        if fmt.is_null() {
-            return false;
+    fn formats(&self) -> Vec<FORMATETC> {
+        let mut out = Vec::new();
+        if !self.remote.is_empty() {
+            out.push(hglobal_format(file_ops::remote_files_fmt() as u16));
         }
-        let f = unsafe { &*fmt };
-        f.cfFormat == CF_HDROP.0
-            && (f.tymed & (TYMED_HGLOBAL.0 as u32)) != 0
-            && f.lindex == -1
+        if !self.paths.is_empty() {
+            out.push(hglobal_format(CF_HDROP.0));
+        }
+        out
     }
 
-    fn build_hdrop(&self) -> windows::core::Result<HGLOBAL> {
-        let mut wide_list: Vec<u16> = Vec::new();
-        for p in &self.paths {
-            wide_list.extend(p.encode_utf16());
-            wide_list.push(0);
-        }
-        wide_list.push(0);
-        let header_size = std::mem::size_of::<DROPFILES>();
-        let total_bytes = header_size + wide_list.len() * 2;
-        unsafe {
-            let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes)?;
-            let ptr = GlobalLock(hmem) as *mut u8;
-            if ptr.is_null() {
-                let _ = GlobalFree(hmem);
-                return Err(windows::core::Error::from_win32());
-            }
-            let df = ptr as *mut DROPFILES;
-            (*df).pFiles = header_size as u32;
-            (*df).fWide = true.into();
-            std::ptr::copy_nonoverlapping(wide_list.as_ptr() as *const u8, ptr.add(header_size), wide_list.len() * 2);
-            let _ = GlobalUnlock(hmem);
-            Ok(hmem)
-        }
+    fn find(&self, fmt: *const FORMATETC) -> Option<u16> {
+        let f = unsafe { fmt.as_ref() }?;
+        self.formats()
+            .iter()
+            .find(|o| o.cfFormat == f.cfFormat && f.tymed & o.tymed != 0 && f.lindex == -1)
+            .map(|o| o.cfFormat)
     }
 }
 
 impl IDataObject_Impl for HdropDataObject_Impl {
     fn GetData(&self, pformatetcin: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
-        if !HdropDataObject::is_hdrop(pformatetcin) {
-            return Err(windows::core::Error::from(DV_E_FORMATETC));
-        }
-        let hmem = self.build_hdrop()?;
+        let fmt = self.find(pformatetcin).ok_or_else(|| windows::core::Error::from(DV_E_FORMATETC))?;
+        let hmem = file_ops::global_from(&if fmt == CF_HDROP.0 {
+            file_ops::hdrop_bytes(&self.paths)
+        } else {
+            file_ops::remote_files_bytes(&self.remote)
+        })?;
         Ok(STGMEDIUM {
             tymed: TYMED_HGLOBAL.0 as u32,
             u: STGMEDIUM_0 { hGlobal: hmem },
@@ -353,7 +347,7 @@ impl IDataObject_Impl for HdropDataObject_Impl {
     }
 
     fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
-        if HdropDataObject::is_hdrop(pformatetc) { S_OK } else { DV_E_FORMATETC }
+        if self.find(pformatetc).is_some() { S_OK } else { DV_E_FORMATETC }
     }
 
     fn GetCanonicalFormatEtc(&self, _pformatectin: *const FORMATETC, pformatetcout: *mut FORMATETC) -> HRESULT {
@@ -367,8 +361,11 @@ impl IDataObject_Impl for HdropDataObject_Impl {
         Err(windows::core::Error::from(E_NOTIMPL))
     }
 
-    fn EnumFormatEtc(&self, _dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
-        Err(windows::core::Error::from(E_NOTIMPL))
+    fn EnumFormatEtc(&self, dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
+        if dwdirection != DATADIR_GET.0 as u32 {
+            return Err(windows::core::Error::from(E_NOTIMPL));
+        }
+        unsafe { SHCreateStdEnumFmtEtc(&self.formats()) }
     }
 
     fn DAdvise(&self, _pformatetc: *const FORMATETC, _advf: u32, _padvsink: Option<&IAdviseSink>) -> windows::core::Result<u32> {
@@ -384,6 +381,46 @@ impl IDataObject_Impl for HdropDataObject_Impl {
     }
 }
 
+/// SSH 接続先の項目のドラッグ。poll はドラッグ中に繰り返し呼ばれ、true を返すとドラッグをいったん打ち切る。
+#[implement(IDropSource)]
+struct RemoteDropSource {
+    poll: Box<dyn Fn() -> bool>,
+    restart: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl IDropSource_Impl for RemoteDropSource_Impl {
+    fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> HRESULT {
+        if fescapepressed.as_bool() {
+            return HRESULT(0x0004_0101); // DRAGDROP_S_CANCEL
+        }
+        if (grfkeystate.0 & 3) == 0 {
+            return HRESULT(0x0004_0100); // DRAGDROP_S_DROP
+        }
+        if (self.poll)() {
+            self.restart.set(true);
+            return HRESULT(0x0004_0101);
+        }
+        S_OK
+    }
+
+    fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
+        HRESULT(0x0004_0102) // DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+/// SSH 接続先の項目をドラッグする。local は取り出し済みのファイル（なければ空）。
+/// poll の指示で打ち切ったら true。
+pub fn start_remote_drag(remote: &[String], local: &[String], poll: impl Fn() -> bool + 'static) -> bool {
+    let restart = std::rc::Rc::new(std::cell::Cell::new(false));
+    let data: IDataObject = HdropDataObject { paths: local.to_vec(), remote: remote.to_vec() }.into();
+    let source: IDropSource = RemoteDropSource { poll: Box::new(poll), restart: std::rc::Rc::clone(&restart) }.into();
+    let mut effect = DROPEFFECT_NONE;
+    unsafe {
+        let _ = DoDragDrop(&data, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE, &mut effect);
+    }
+    restart.get()
+}
+
 /// 選択ファイル群の OLE ドラッグを開始する（エクスプローラー・他ペイン・ツリー・タブへドロップ可能）。
 pub fn start_file_drag(paths: &[String]) {
     if paths.is_empty() {
@@ -395,7 +432,7 @@ pub fn start_file_drag(paths: &[String]) {
     });
 
     if !same_parent {
-        let data_obj: IDataObject = HdropDataObject { paths: paths.to_vec() }.into();
+        let data_obj: IDataObject = HdropDataObject { paths: paths.to_vec(), remote: Vec::new() }.into();
         let source: IDropSource = SimpleDropSource.into();
         let mut effect = DROPEFFECT_NONE;
         unsafe {
